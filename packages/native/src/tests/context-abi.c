@@ -1,3 +1,17 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#include <link.h>
+#include <string.h>
+
+/* glibc zeroes the TLS block of a library linked at start for every thread of the host. */
+static int library_tls(struct dl_phdr_info *info, size_t size, void *total) {
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum && strstr(info->dlpi_name, "libopentui"); i++)
+        if (info->dlpi_phdr[i].p_type == PT_TLS) *(size_t *)total += info->dlpi_phdr[i].p_memsz;
+    return 0;
+}
+#endif
+
 #include "opentui.h"
 #include <assert.h>
 #include <math.h>
@@ -302,6 +316,11 @@ int main(void) {
     ot_context_options options = valid;
     ot_context *first = (ot_context *)(uintptr_t)1, *second = NULL;
     assert(ot_context_abi_version() == OT_CONTEXT_ABI_VERSION);
+#ifdef __linux__
+    size_t tls = 0;
+    dl_iterate_phdr(library_tls, &tls);
+    assert(tls < 4096);
+#endif
     assert(ot_context_create(NULL, &first) == OT_INVALID_ARGUMENT && first == NULL);
     options.abi_version++;
     first = (ot_context *)(uintptr_t)1;
