@@ -125,8 +125,10 @@ const Model = struct {
             if (slot.* != null and slot.*.?.atomic and inside & bit != 0) {
                 slot.* = null;
                 inside &= ~bit;
+                model.count("atomic dropped by insert");
             }
         }
+        if (inside != 0) model.count("mark grew");
         const cells = try self.arena.alloc(Cell, old.len + bytes.len);
         @memcpy(cells[0..at], old[0..at]);
         for (bytes, 0..) |byte, index| cells[at + index] = .{ .byte = byte, .cover = inside };
@@ -140,7 +142,10 @@ const Model = struct {
         var touched: u64 = 0;
         for (old[start..end]) |cell| touched |= cell.cover;
         for (marks, 0..) |*slot, index| {
-            if (slot.* != null and slot.*.?.atomic and touched & (@as(u64, 1) << @intCast(index)) != 0) slot.* = null;
+            if (slot.* != null and slot.*.?.atomic and touched & (@as(u64, 1) << @intCast(index)) != 0) {
+                slot.* = null;
+                model.count("atomic dropped by delete");
+            }
         }
         const cells = try self.arena.alloc(Cell, old.len - (end - start));
         @memcpy(cells[0..start], old[0..start]);
@@ -161,7 +166,9 @@ const Model = struct {
             covered |= cell.cover;
         }
         for (marks, 0..) |*slot, index| {
-            if (covered & (@as(u64, 1) << @intCast(index)) == 0) slot.* = null;
+            if (covered & (@as(u64, 1) << @intCast(index)) != 0) continue;
+            if (slot.* != null) model.count("mark emptied");
+            slot.* = null;
         }
         return state;
     }
@@ -246,11 +253,14 @@ const Harness = struct {
         var m: Model = .{ .arena = arena };
         for (commands, 0..) |command, step| {
             const plain = eb.tb.marks().len == 0;
+            const root = m.root;
             _ = work.take();
             // A failed command leaves the model behind the buffer: the seed stops there, skipped or not.
             if (try apply(eb, &m, arena, command)) |property| return .{ .property = property, .step = step };
             if (plain and work.take().mark_preparations != 0) if (model.fail("empty mark work", step)) |failure| return failure;
             if (try check(eb, &m, arena)) |property| if (model.fail(property, step)) |failure| return failure;
+            // MODEL_STATS: the edits and history steps that had marks before or after them.
+            if (m.root != root and !(plain and eb.tb.marks().len == 0)) model.count(@tagName(command));
         }
         return null;
     }
