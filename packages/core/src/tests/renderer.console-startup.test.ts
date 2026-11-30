@@ -54,6 +54,7 @@ async function createTestRenderer(options: TestRendererOptions & { startupPendin
   writes.length = 0
   return {
     ...result,
+    stdout,
     writes,
     output: () => writes.join(""),
     renderOnce: async () => {
@@ -105,9 +106,19 @@ function requireSnapshotRoot(root: TextRenderable | null): TextRenderable {
   return root
 }
 
-function blockSplitStartupCursorSeed(target: TestRenderer): () => void {
-  expect((target as any).pendingSplitStartupCursorSeed).toBe(true)
-  return () => target.stdin.emit("data", Buffer.from("\x1b[1;1R"))
+// Until the startup cursor report arrives, a split-footer renderer that captures stdout draws no frame.
+async function blockSplitStartupCursorSeed(result: Awaited<ReturnType<typeof createTestRenderer>>) {
+  await result.renderOnce()
+  expect(result.output()).toBe("")
+  expect(result.renderer.getNativeStats().nativeFrameCount).toBe(0)
+  return () => result.renderer.stdin.emit("data", Buffer.from("\x1b[1;1R"))
+}
+
+// The row of the last cursor move before the last `text` in `output`: the row `text` was drawn on.
+function rowOf(output: string, text: string): number | undefined {
+  const at = output.lastIndexOf(text)
+  const move = at < 0 ? null : /.*\x1b\[(\d+);\d+H/s.exec(output.slice(0, at))
+  return move ? Number(move[1]) : undefined
 }
 
 // Rows that reach scrollback in a terminal of `rows` rows: a line feed or IND on the last row keeps the top row, while
@@ -390,8 +401,9 @@ test("CliRenderer clamps split footer height to terminal height at startup", asy
 
   expect(renderer.footerHeight).toBe(12)
   expect(renderer.height).toBe(5)
-  expect((renderer as any)._splitHeight).toBe(5)
-  expect((renderer as any).renderOffset).toBe(0)
+  renderer.root.add(new TextRenderable(renderer, { content: "top" }))
+  await result.renderOnce()
+  expect(rowOf(result.output(), "top")).toBe(1)
 })
 
 test("CliRenderer rejects captured output outside split-footer mode", async () => {
@@ -443,12 +455,11 @@ test("CliRenderer writeToScrollback enqueues snapshot commits to native", async 
   renderer = result.renderer
 
   renderer.writeToScrollback(textScrollbackWrite("api-line-1\napi-line-2\n"))
-
-  expect((renderer as any).externalOutputQueue.size).toBe(1)
+  await renderer.nativeScene.driver.idle()
+  expect(result.output()).toBe("")
 
   await result.renderOnce()
 
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
   expect(result.output()).toContain("api-line-1")
   expect(result.output()).toContain("api-line-2")
 })
@@ -535,7 +546,8 @@ test("CliRenderer writeToScrollback runs snapshot teardown after enqueueing", as
 
   expect(teardownCalls).toBe(1)
   expect(requireSnapshotRoot(snapshotRoot).isDestroyed).toBe(true)
-  expect((renderer as any).externalOutputQueue.size).toBe(1)
+  await result.renderOnce()
+  expect(result.output()).toContain("done")
 })
 
 test("CliRenderer writeToScrollback runs snapshot teardown when snapshot validation fails", async () => {
@@ -591,7 +603,7 @@ test("CliRenderer preserves append order when writeToScrollback and stdout captu
   renderer = result.renderer
 
   renderer.writeToScrollback(textScrollbackWrite("api-1\n"))
-  ;(renderer as any).stdout.write("stdout-1\n")
+  result.stdout.write("stdout-1\n")
   renderer.writeToScrollback(textScrollbackWrite("api-2\n"))
 
   await result.renderOnce()
@@ -631,25 +643,24 @@ test("CliRenderer keeps stdout captured until a deferred passthrough switch drai
   })
 
   renderer = result.renderer
-  const unblockStartupSeed = blockSplitStartupCursorSeed(renderer)
+  const unblockStartupSeed = await blockSplitStartupCursorSeed(result)
 
   try {
-    ;(renderer as any).stdout.write("older\n")
+    result.stdout.write("older\n")
     renderer.externalOutputMode = "passthrough"
-
-    expect((renderer as any)._externalOutputMode).toBe("capture-stdout")
-
-    ;(renderer as any).stdout.write("newer\n")
-
-    expect((renderer as any).externalOutputQueue.size).toBe(2)
+    result.stdout.write("newer\n")
+    await renderer.nativeScene.driver.idle()
+    expect(result.output()).toBe("")
 
     unblockStartupSeed()
     await result.renderOnce()
 
     expect(result.output()).toContain("older")
     expect(result.output().indexOf("newer")).toBeGreaterThan(result.output().indexOf("older"))
-    expect((renderer as any).externalOutputQueue.size).toBe(0)
     expect(renderer.externalOutputMode).toBe("passthrough")
+    result.writes.length = 0
+    result.stdout.write("direct\n")
+    expect(result.output()).toBe("direct\n")
   } finally {
     unblockStartupSeed()
   }
@@ -665,18 +676,17 @@ test("CliRenderer drains deferred passthrough output before leaving split-footer
   })
 
   renderer = result.renderer
-  const unblockStartupSeed = blockSplitStartupCursorSeed(renderer)
+  const unblockStartupSeed = await blockSplitStartupCursorSeed(result)
 
   try {
-    ;(renderer as any).stdout.write("before-leave\n")
+    result.stdout.write("before-leave\n")
     renderer.externalOutputMode = "passthrough"
-
-    expect((renderer as any)._externalOutputMode).toBe("capture-stdout")
+    await renderer.nativeScene.driver.idle()
+    expect(result.output()).toBe("")
 
     renderer.screenMode = "main-screen"
     await result.renderOnce()
     expect(result.output()).toContain("before-leave")
-    expect((renderer as any).externalOutputQueue.size).toBe(0)
     expect(renderer.externalOutputMode).toBe("passthrough")
     expect(renderer.screenMode).toBe("main-screen")
   } finally {
@@ -698,34 +708,28 @@ test("CliRenderer leaving split-footer aborts an in-flight startup CPR reply", a
   renderer = result.renderer
 
   const keypresses: string[] = []
+  const sequences: string[] = []
   renderer.keyInput.on("keypress", (event) => {
     keypresses.push(event.name)
   })
+  renderer.prependInputHandler((sequence) => {
+    sequences.push(sequence)
+    return false
+  })
 
-  try {
-    renderer.stdin.emit("data", Buffer.from("\x1b["))
+  renderer.stdin.emit("data", Buffer.from("\x1b["))
 
-    ;(renderer as any).stdout.write("before-leave\n")
-    renderer.externalOutputMode = "passthrough"
+  result.stdout.write("before-leave\n")
+  renderer.externalOutputMode = "passthrough"
+  renderer.screenMode = "main-screen"
+  await result.renderOnce()
 
-    expect((renderer as any)._externalOutputMode).toBe("capture-stdout")
+  // The reply no longer seeds a footer: it reaches input handlers as a plain cursor report, not as keys.
+  renderer.stdin.emit("data", Buffer.from("24;80R"))
+  clock.advance(20)
 
-    renderer.screenMode = "main-screen"
-    await result.renderOnce()
-
-    expect((renderer as any).pendingSplitStartupCursorSeed).toBe(false)
-    expect((renderer as any).splitStartupSeedTimeoutId).toBeNull()
-
-    renderer.stdin.emit("data", Buffer.from("24;80R"))
-    clock.advance(20)
-
-    expect(keypresses).toEqual([])
-  } finally {
-    if ((renderer as any).splitStartupSeedTimeoutId !== null) {
-      clock.clearTimeout((renderer as any).splitStartupSeedTimeoutId)
-      ;(renderer as any).splitStartupSeedTimeoutId = null
-    }
-  }
+  expect(keypresses).toEqual([])
+  expect(sequences).toEqual(["\x1b[24;80R"])
 })
 
 test("CliRenderer preserves split render offset when switching to passthrough", async () => {
@@ -739,17 +743,16 @@ test("CliRenderer preserves split render offset when switching to passthrough", 
   })
 
   renderer = result.renderer
-  ;(renderer as any).stdout.write("seed\n")
+  const footer = new TextRenderable(renderer, { content: "[footer]" })
+  renderer.root.add(footer)
+  result.stdout.write("seed\n")
   await result.renderOnce()
-
-  const before = (renderer as any).renderOffset
-  const pinned = (renderer as any)._terminalHeight - (renderer as any)._splitHeight
+  expect(rowOf(result.output(), "[footer]")).toBe(3)
 
   renderer.externalOutputMode = "passthrough"
-
-  expect(before).toBeGreaterThan(0)
-  expect(before).toBeLessThanOrEqual(pinned)
-  expect((renderer as any).renderOffset).toBe(before)
+  footer.content = "########"
+  await result.renderOnce()
+  expect(rowOf(result.output(), "########")).toBe(3)
 })
 
 // After the round trip the footer sits below the history rows, and the next write starts where the history ends.
@@ -774,7 +777,7 @@ test.each([
   // The last cursor move before `text` in the output: the cell where it was drawn.
   const cellOf = (text: string) => /.*(\x1b\[\d+;\d+H)/s.exec(result.output().split(text)[0]!)?.[1]
 
-  ;(renderer as any).stdout.write(text)
+  result.stdout.write(text)
   await result.renderOnce()
 
   renderer.externalOutputMode = "passthrough"
@@ -790,7 +793,7 @@ test.each([
   expect(cellOf("[footer]")).toBe(`\x1b[${rows + 1};1H`)
 
   result.writes.length = 0
-  ;(renderer as any).stdout.write("\nfour")
+  result.stdout.write("\nfour")
   await result.renderOnce()
   expect(cellOf("\r\n")).toBe(`\x1b[${rows};${col}H`)
   expect(cellOf("four")).toBe(`\x1b[${rows + 1};1H`)
@@ -807,8 +810,6 @@ test("CliRenderer does not force split repaint when switching to passthrough wit
 
   renderer = result.renderer
   const frames = renderer.getNativeStats().nativeFrameCount
-
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
 
   renderer.externalOutputMode = "passthrough"
 
@@ -921,10 +922,9 @@ for (const [name, screenMode, change, dimensions, output, history] of [
     change(renderer)
     await renderer.nativeScene.driver.idle()
 
-    // Sentinel mode (native parser) ends the pixel query batch with DA1.
-    const sentinel = (renderer as any).replySentinel ? "\x1b[c" : ""
+    // A DA1 query ends the pixel query batch: the terminal has missed no reply yet.
     const written = writes.map((write) => write.output).join("")
-    expect(written).toBe(output.replace("\x1b[14t", "\x1b[14t" + sentinel))
+    expect(written).toBe(output.replace("\x1b[14t", "\x1b[14t\x1b[c"))
     expect([10, 12, 10_001].map((rows) => scrollbackRows(written, rows))).toEqual([history, history, history])
     for (const write of writes) {
       expect(write.dimensions).toEqual([dimensions, dimensions, dimensions, dimensions])
@@ -959,7 +959,7 @@ for (const screenMode of ["alternate-screen", "split-footer"] as const) {
           throw failure
         }
         expect(() => renderer!.resize(60, 16)).toThrow(failure)
-        expect([(renderer as any)._terminalWidth, (renderer as any)._terminalHeight]).toEqual([40, 10])
+        expect([renderer.terminalWidth, renderer.terminalHeight]).toEqual([40, 10])
         expect([renderer.width, renderer.height]).toEqual([40, originalHeight])
         expect([renderer.currentRenderBuffer.width, renderer.currentRenderBuffer.height]).toEqual([40, originalHeight])
         expect(resizeEvents).toBe(0)
@@ -968,7 +968,7 @@ for (const screenMode of ["alternate-screen", "split-footer"] as const) {
       lib.sessionResizeRenderer = original
     }
     renderer.resize(60, 16)
-    expect([(renderer as any)._terminalWidth, (renderer as any)._terminalHeight]).toEqual([60, 16])
+    expect([renderer.terminalWidth, renderer.terminalHeight]).toEqual([60, 16])
     expect([renderer.width, renderer.height]).toEqual([60, screenMode === "split-footer" ? 4 : 16])
     expect([renderer.currentRenderBuffer.width, renderer.currentRenderBuffer.height]).toEqual([
       renderer.width,
@@ -1011,7 +1011,7 @@ test("CliRenderer rejects overflowing native resize before publishing geometry",
   renderer = result.renderer
   expect(() => renderer!.resize(65536, 65536)).toThrow("InvalidArgument")
   expect([renderer.width, renderer.height]).toEqual([2, 2])
-  expect([(renderer as any)._terminalWidth, (renderer as any)._terminalHeight]).toEqual([2, 2])
+  expect([renderer.terminalWidth, renderer.terminalHeight]).toEqual([2, 2])
   renderer.resize(4, 1)
   expect([renderer.width, renderer.height]).toEqual([4, 1])
   expect([renderer.currentRenderBuffer.width, renderer.currentRenderBuffer.height]).toEqual([4, 1])
@@ -1081,7 +1081,6 @@ test("CliRenderer split-footer resume forces the next footer repaint", async () 
   await renderer.resume()
   await result.renderOnce()
   expect(result.output()).toContain("footer-before-suspend")
-  expect((renderer as any).forceFullRepaintRequested).toBe(false)
 })
 
 test("CliRenderer applies suspended screen mode changes on resume", async () => {
@@ -1115,17 +1114,21 @@ test("CliRenderer resumes preserved split-footer reservation after suspended scr
   })
 
   renderer = result.renderer
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
+  await result.renderOnce()
+  expect(rowOf(result.output(), "[footer]")).toBe(7)
 
-  const offset = (renderer as any).renderOffset
   await renderer.suspend()
   result.writes.length = 0
   renderer.screenMode = "alternate-screen"
   renderer.screenMode = "split-footer"
   await renderer.resume()
-  expect((renderer as any).renderOffset).toBe(offset)
   expect(result.output()).not.toContain("\x1b[?1049h")
   expect(result.output()).not.toContain(ANSI.scrollDown(6))
   expect(result.output()).toContain("\x1b[?25l")
+  result.writes.length = 0
+  await result.renderOnce()
+  expect(rowOf(result.output(), "[footer]")).toBe(7)
 })
 
 test("CliRenderer does not flush captured split output during resize while suspended", async () => {
@@ -1142,12 +1145,14 @@ test("CliRenderer does not flush captured split output during resize while suspe
 
   await renderer.suspend()
   result.writes.length = 0
-  ;(renderer as any).stdout.write("during-suspend\n")
-  ;(renderer as any).processResize(60, 16)
+  result.stdout.write("during-suspend\n")
+  renderer.resize(60, 16)
 
   await renderer.nativeScene!.driver.idle()
   expect(result.output()).toBe("")
-  expect((renderer as any).externalOutputQueue.size).toBe(1)
+  await renderer.resume()
+  await result.renderOnce()
+  expect(result.output()).toContain("during-suspend")
 })
 
 test("CliRenderer accepts a suspended split-footer width shrink without terminal output and repaints on resume", async () => {
@@ -1191,11 +1196,11 @@ test("CliRenderer recomputes queued split tail after a blocked resize", async ()
   })
 
   renderer = result.renderer
-  const unblockStartupSeed = blockSplitStartupCursorSeed(renderer)
+  const unblockStartupSeed = await blockSplitStartupCursorSeed(result)
 
   try {
-    ;(renderer as any).stdout.write("123456789012345")
-    ;(renderer as any).processResize(20, 10)
+    result.stdout.write("123456789012345")
+    renderer.resize(20, 10)
 
     let tailColumn = -1
     renderer.writeToScrollback((ctx) => {
@@ -1236,17 +1241,14 @@ test("CliRenderer preserves captured split output when switching output mode whi
 
   await renderer.suspend()
   result.writes.length = 0
-  ;(renderer as any).stdout.write("during-suspend\n")
+  result.stdout.write("during-suspend\n")
   renderer.externalOutputMode = "passthrough"
-
+  result.stdout.write("still-captured\n")
   expect(result.output()).toBe("")
-  expect((renderer as any).externalOutputQueue.size).toBe(1)
-  expect((renderer as any)._externalOutputMode).toBe("capture-stdout")
 
   await renderer.resume()
   await result.renderOnce()
-  expect(result.output()).toContain("during-suspend")
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
+  expect(result.output().match(/during-suspend|still-captured/g)).toEqual(["during-suspend", "still-captured"])
   expect(renderer.externalOutputMode).toBe("passthrough")
 })
 
@@ -1264,15 +1266,13 @@ test("CliRenderer preserves captured split output until startup cursor seed unbl
   })
 
   renderer = result.renderer
-  ;(renderer as any).stdout.write("during-startup\n")
+  result.stdout.write("during-startup\n")
   renderer.externalOutputMode = "passthrough"
+  result.stdout.write("still-captured\n")
   expect(result.output()).toBe("")
-  expect((renderer as any).externalOutputQueue.size).toBe(1)
-  expect((renderer as any)._externalOutputMode).toBe("capture-stdout")
   clock.advance(120)
   await result.renderOnce()
-  expect(result.output()).toContain("during-startup")
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
+  expect(result.output().match(/during-startup|still-captured/g)).toEqual(["during-startup", "still-captured"])
   expect(renderer.externalOutputMode).toBe("passthrough")
 })
 
@@ -1288,15 +1288,14 @@ test("CliRenderer flushes pending split output on suspend even when startup curs
   })
 
   renderer = result.renderer
-  const unblockStartupSeed = blockSplitStartupCursorSeed(renderer)
+  const unblockStartupSeed = await blockSplitStartupCursorSeed(result)
 
   try {
-    ;(renderer as any).stdout.write("before-suspend\n")
+    result.stdout.write("before-suspend\n")
     await renderer.suspend()
 
     expect(result.output()).toContain("before-suspend")
     expect(result.output().lastIndexOf("\x1b[?25h")).toBeGreaterThan(result.output().indexOf("before-suspend"))
-    expect((renderer as any).externalOutputQueue.size).toBe(0)
   } finally {
     unblockStartupSeed()
   }
@@ -1319,7 +1318,9 @@ test("CliRenderer clears split footer surface when leaving split-footer mode", a
   renderer.screenMode = "main-screen"
   await renderer.nativeScene!.driver.idle()
   expect(result.output()).toContain(ANSI.moveCursorAndClear(7, 1))
-  expect((renderer as any).renderOffset).toBe(0)
+  result.writes.length = 0
+  await result.renderOnce()
+  expect(rowOf(result.output(), "visible-footer")).toBe(1)
 })
 
 test("CliRenderer destroy does not clear split footer surface when clearOnShutdown is false", async () => {
@@ -1334,7 +1335,7 @@ test("CliRenderer destroy does not clear split footer surface when clearOnShutdo
   })
 
   renderer = result.renderer
-  ;(renderer as any).stdout.write("before-destroy\n")
+  result.stdout.write("before-destroy\n")
 
   renderer.destroy()
   await renderer.closed
@@ -1362,8 +1363,9 @@ test("CliRenderer split-footer passthrough ignores console capture writes", asyn
   expect(capture.size).toBe(1000)
   expect(capture.claimOutput().slice(0, 4)).toBe("1\n2\n")
   expect(requestRenderSpy).toHaveBeenCalledTimes(0)
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
   requestRenderSpy.mockRestore()
+  await result.renderOnce()
+  expect(result.externalOutput.take()).toEqual([])
 })
 
 test("CliRenderer split-footer captures direct console writes when console mode is disabled", async () => {
@@ -1376,16 +1378,13 @@ test("CliRenderer split-footer captures direct console writes when console mode 
 
   renderer = result.renderer
 
-  ;(renderer as any).stdout.write("direct write\n")
+  result.stdout.write("direct write\n")
+  await result.renderOnce()
 
-  const commits = (renderer as any).externalOutputQueue.claim()
-  expect(commits.length).toBe(1)
-  expect(commits[0]?.startOnNewLine).toBe(false)
-  expect(commits[0]?.trailingNewline).toBe(true)
-  expect(commits[0]?.rowColumns).toBe(12)
-  const rendered = new TextDecoder().decode(commits[0]?.snapshot.getRealCharBytes(true))
-  expect(rendered).toContain("direct write")
-  commits[0]?.snapshot.destroy()
+  expect(result.externalOutput.take()).toMatchObject([
+    { text: "direct write", rowColumns: 12, startOnNewLine: false, trailingNewline: true },
+  ])
+  expect(result.output()).toContain("direct write")
   expect(capture.size).toBe(0)
 })
 
@@ -1409,52 +1408,35 @@ test("CliRenderer split-footer repaints footer frame with no pending commits", a
 
 test("CliRenderer split-footer forces one repaint for the complete pending batch", async () => {
   const result = await createTestRenderer({
+    width: 40,
+    height: 10,
     screenMode: "split-footer",
-    footerHeight: 6,
+    footerHeight: 4,
     externalOutputMode: "capture-stdout",
     consoleMode: "disabled",
   })
 
   renderer = result.renderer
   renderer.root.add(new TextRenderable(renderer, { content: "forced-footer" }))
+  // Pinned: new rows scroll above the footer, which is not drawn again.
+  result.stdout.write("1\n2\n3\n4\n5\n")
   await result.renderOnce()
   result.writes.length = 0
-  const commit = spyOn(renderer.nativeScene.driver, "renderSplit")
+  result.stdout.write("pinned\n")
+  await result.renderOnce()
+  expect(result.output()).toContain("pinned")
+  expect(result.output()).not.toContain("forced-footer")
 
-  ;(renderer as any).stdout.write("line-1\nline-2\n")
-  ;(renderer as any).forceFullRepaintRequested = true
-
-  try {
-    await result.renderOnce()
-    expect(commit).toHaveBeenCalledTimes(1)
-    expect(commit.mock.calls[0][1]).toHaveLength(2)
-    expect(commit.mock.calls[0][3]).toBe(true)
-    expect(result.output().match(/line-\d/g)).toEqual(["line-1", "line-2"])
-    expect(result.output().indexOf("forced-footer")).toBeGreaterThan(result.output().indexOf("line-2"))
-  } finally {
-    commit.mockRestore()
-  }
-})
-
-test("CliRenderer split-footer defers first native frame while startup cursor seed is pending", async () => {
-  const result = await createTestRenderer({
-    startupPending: true,
-    screenMode: "split-footer",
-    footerHeight: 6,
-    externalOutputMode: "capture-stdout",
-    consoleMode: "disabled",
-  })
-
-  renderer = result.renderer
-  const unblockStartupSeed = blockSplitStartupCursorSeed(renderer)
-
-  try {
-    await result.renderOnce()
-    expect(result.output()).toBe("")
-    expect(renderer.getNativeStats().nativeFrameCount).toBe(0)
-  } finally {
-    unblockStartupSeed()
-  }
+  // Resume forces a full repaint: one frame writes both rows, then the whole footer.
+  await renderer.suspend()
+  result.stdout.write("line-1\nline-2\n")
+  await renderer.resume()
+  result.writes.length = 0
+  await result.renderOnce()
+  const output = result.output()
+  expect(output.match(/line-\d/g)).toEqual(["line-1", "line-2"])
+  expect(output.indexOf("forced-footer")).toBeGreaterThan(output.indexOf("line-2"))
+  expect(output.match(/\x1b\[\?2026h/g)).toHaveLength(1)
 })
 
 test("CliRenderer split-footer starts in settling phase and then pins as output grows", async () => {
@@ -1468,27 +1450,31 @@ test("CliRenderer split-footer starts in settling phase and then pins as output 
   })
 
   renderer = result.renderer
-
-  expect((renderer as any).renderOffset).toBe(1)
-
-  ;(renderer as any).stdout.write("a\n")
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
   await result.renderOnce()
-  expect((renderer as any).renderOffset).toBe(2)
+  expect(rowOf(result.output(), "[footer]")).toBe(2)
 
-  ;(renderer as any).stdout.write("b\n")
-  await result.renderOnce()
-  expect((renderer as any).renderOffset).toBe(3)
+  // Settling: each row moves the footer down one row.
+  for (const [line, row] of [
+    ["a", 3],
+    ["b", 4],
+    ["c", 5],
+  ] as const) {
+    result.writes.length = 0
+    result.stdout.write(`${line}\n`)
+    await result.renderOnce()
+    expect(rowOf(result.output(), "[footer]")).toBe(row)
+  }
 
-  ;(renderer as any).stdout.write("c\n")
-  await result.renderOnce()
-  expect((renderer as any).renderOffset).toBe(4)
-
+  result.writes.length = 0
   for (let i = 0; i < 8; i++) {
-    ;(renderer as any).stdout.write(`line-${i}\n`)
+    result.stdout.write(`line-${i}\n`)
     await result.renderOnce()
   }
 
-  expect((renderer as any).renderOffset).toBe(6)
+  // Pinned to the bottom: rows go to the row above the footer.
+  expect(rowOf(result.output(), "[footer]")).toBe(7)
+  expect(rowOf(result.output(), "line-7")).toBe(6)
 })
 
 test("CliRenderer split-footer footerHeight changes coalesce and defer settling cleanup to the next native frame", async () => {
@@ -1510,15 +1496,16 @@ test("CliRenderer split-footer footerHeight changes coalesce and defer settling 
   renderer.footerHeight = 8
   renderer.footerHeight = 3
 
-  expect((renderer as any).renderOffset).toBe(1)
   expect(result.output()).toBe("")
 
   await result.renderOnce()
 
-  expect(result.output()).toContain("settling-footer")
+  expect(rowOf(result.output(), "settling-footer")).toBe(2)
   expect(renderer.getNativeStats().nativeFrameCount).toBe(2)
-  expect((renderer as any).pendingSplitFooterTransition).toBeNull()
   expect(renderer.height).toBe(3)
+  result.writes.length = 0
+  await result.renderOnce()
+  expect(result.output()).toBe("")
 })
 
 test("CliRenderer split-footer grow then shrink back before frame keeps grown top line", async () => {
@@ -1532,20 +1519,22 @@ test("CliRenderer split-footer grow then shrink back before frame keeps grown to
   })
 
   renderer = result.renderer
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
 
-  ;(renderer as any).stdout.write("a\n")
+  result.stdout.write("a\n")
   await result.renderOnce()
-  ;(renderer as any).stdout.write("b\n")
+  result.stdout.write("b\n")
   await result.renderOnce()
 
-  expect((renderer as any).renderOffset).toBe(3)
+  expect(rowOf(result.output(), "[footer]")).toBe(4)
+  result.writes.length = 0
 
   renderer.footerHeight = 8
   renderer.footerHeight = 4
 
   await result.renderOnce()
 
-  expect((renderer as any).renderOffset).toBe(2)
+  expect(rowOf(result.output(), "[footer]")).toBe(3)
 })
 
 test("CliRenderer split-footer pinned footerHeight shrink defers clear-stale-row cleanup to the next native frame", async () => {
@@ -1559,34 +1548,28 @@ test("CliRenderer split-footer pinned footerHeight shrink defers clear-stale-row
   })
 
   renderer = result.renderer
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
 
   for (let i = 0; i < 12; i += 1) {
-    ;(renderer as any).stdout.write(`line-${i}\n`)
+    result.stdout.write(`line-${i}\n`)
     await result.renderOnce()
   }
 
-  expect((renderer as any).renderOffset).toBe(6)
+  expect(rowOf(result.output(), "[footer]")).toBe(7)
 
   result.writes.length = 0
 
   renderer.footerHeight = 3
 
-  expect((renderer as any).renderOffset).toBe(6)
-  expect((renderer as any).pendingSplitFooterTransition).toEqual({
-    mode: "clear-stale-rows",
-    sourceTopLine: 7,
-    sourceHeight: 4,
-    targetTopLine: 7,
-    targetHeight: 3,
-    scrollLines: 0,
-  })
   expect(result.output()).toBe("")
 
   await result.renderOnce()
 
-  expect((renderer as any).renderOffset).toBe(6)
   expect(result.output()).toContain("\x1b[10;1H\x1b[2K")
-  expect((renderer as any).pendingSplitFooterTransition).toBeNull()
+  expect(rowOf(result.output(), "[footer]")).toBe(7)
+  result.writes.length = 0
+  await result.renderOnce()
+  expect(result.output()).toBe("")
 })
 
 test("CliRenderer split-footer reuses the reserved gap when reopening the footer before new output arrives", async () => {
@@ -1600,55 +1583,38 @@ test("CliRenderer split-footer reuses the reserved gap when reopening the footer
   })
 
   renderer = result.renderer
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
 
   for (let i = 0; i < 12; i += 1) {
-    ;(renderer as any).stdout.write(`line-${i}\n`)
+    result.stdout.write(`line-${i}\n`)
     await result.renderOnce()
   }
 
-  expect((renderer as any).renderOffset).toBe(6)
+  expect(rowOf(result.output(), "[footer]")).toBe(7)
   result.writes.length = 0
 
   renderer.footerHeight = 8
-
-  expect((renderer as any).pendingSplitFooterTransition).toEqual({
-    mode: "viewport-scroll",
-    sourceTopLine: 7,
-    sourceHeight: 4,
-    targetTopLine: 3,
-    targetHeight: 8,
-    scrollLines: 4,
-  })
+  expect(result.output()).toBe("")
 
   await result.renderOnce()
   // The native transition keeps the 4 rows it scrolls off, also in a terminal that grew unseen.
   expect([10, 12, 10_001].map((rows) => scrollbackRows(result.output(), rows))).toEqual([4, 4, 4])
+  expect(rowOf(result.output(), "[footer]")).toBe(3)
 
+  // Shrinking back clears the stale rows and keeps the footer top: the gap stays reserved.
+  result.writes.length = 0
   renderer.footerHeight = 4
-
-  expect((renderer as any).pendingSplitFooterTransition).toEqual({
-    mode: "clear-stale-rows",
-    sourceTopLine: 3,
-    sourceHeight: 8,
-    targetTopLine: 3,
-    targetHeight: 4,
-    scrollLines: 0,
-  })
-
   await result.renderOnce()
+  for (const row of [7, 8, 9, 10]) expect(result.output()).toContain(`\x1b[${row};1H\x1b[2K`)
+  expect(rowOf(result.output(), "[footer]")).toBe(3)
 
-  expect((renderer as any).renderOffset).toBe(2)
-
+  // Growing into the gap scrolls nothing.
+  result.writes.length = 0
   renderer.footerHeight = 7
-
-  expect((renderer as any).pendingSplitFooterTransition).toEqual({
-    mode: "clear-stale-rows",
-    sourceTopLine: 3,
-    sourceHeight: 4,
-    targetTopLine: 3,
-    targetHeight: 7,
-    scrollLines: 0,
-  })
+  await result.renderOnce()
+  expect(scrollbackRows(result.output(), 10)).toBe(0)
+  expect(result.output()).not.toContain("\x1b[2K")
+  expect(rowOf(result.output(), "[footer]")).toBe(3)
 })
 
 test.each([
@@ -1695,24 +1661,27 @@ test.each([
     })
     renderer = result.renderer
     for (let row = 0; row < rows; row++) {
-      ;(renderer as any).stdout.write(`line-${row}\n`)
+      result.stdout.write(`line-${row}\n`)
       await result.renderOnce()
     }
-    if (nextFooterHeight !== null) {
-      renderer.footerHeight = nextFooterHeight
-      expect((renderer as any).pendingSplitFooterTransition).toMatchObject({ sourceTopLine: 2, sourceHeight: 4 })
-    }
     result.writes.length = 0
+    // A footer shrink waits for the next frame.
+    if (nextFooterHeight !== null) renderer.footerHeight = nextFooterHeight
+    expect(result.output()).toBe("")
 
     result.resize(nextWidth, nextHeight)
     await renderer.nativeScene!.driver.idle()
 
     expect(result.output()).toBe(ANSI.moveCursorAndClear(clearStart, 1))
-    expect((renderer as any).pendingSplitFooterTransition).toBeNull()
+    // The scrub replaced the deferred cleanup: the next frame clears no row.
+    result.writes.length = 0
+    await result.renderOnce()
+    expect(result.output()).not.toContain("\x1b[2K")
   },
 )
 
 test("CliRenderer split-footer footerHeight changes do not queue deferred transitions while startup cursor seeding blocks the first frame", async () => {
+  const clock = new ManualClock()
   const result = await createTestRenderer({
     startupPending: true,
     width: 40,
@@ -1721,21 +1690,21 @@ test("CliRenderer split-footer footerHeight changes do not queue deferred transi
     footerHeight: 4,
     externalOutputMode: "capture-stdout",
     consoleMode: "disabled",
+    clock,
   })
 
   renderer = result.renderer
-  const unblockStartupSeed = blockSplitStartupCursorSeed(renderer)
+  await blockSplitStartupCursorSeed(result)
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
+  renderer.footerHeight = 3
 
-  try {
-    renderer.footerHeight = 3
-
-    await renderer.nativeScene!.driver.idle()
-    expect(result.output()).toBe("")
-    expect((renderer as any).pendingSplitFooterTransition).toBeNull()
-    expect((renderer as any).forceFullRepaintRequested).toBe(true)
-  } finally {
-    unblockStartupSeed()
-  }
+  await renderer.nativeScene!.driver.idle()
+  expect(result.output()).toBe("")
+  // No cursor report: the seed times out, and the first frame clears no row it never drew.
+  clock.advance(120)
+  await result.renderOnce()
+  expect(rowOf(result.output(), "[footer]")).toBe(2)
+  expect(result.output()).not.toContain("\x1b[2K")
 })
 
 test("CliRenderer entering split capture seeds from current terminal cursor row", async () => {
@@ -1753,8 +1722,10 @@ test("CliRenderer entering split capture seeds from current terminal cursor row"
 
   renderer.screenMode = "split-footer"
   renderer.externalOutputMode = "capture-stdout"
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
+  await result.renderOnce()
 
-  expect((renderer as any).renderOffset).toBe(4)
+  expect(rowOf(result.output(), "[footer]")).toBe(5)
 })
 
 // true: the way to main-screen passes through the alternate screen, which must not keep the split history parked.
@@ -1769,6 +1740,7 @@ test.each([false, true])("CliRenderer split capture after main-screen frames cle
   })
 
   renderer = result.renderer
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
 
   await result.renderOnce()
 
@@ -1776,19 +1748,15 @@ test.each([false, true])("CliRenderer split capture after main-screen frames cle
   if (alt) renderer.screenMode = "alternate-screen"
   renderer.screenMode = "main-screen"
   await result.renderOnce()
+  result.writes.length = 0
 
   renderer.screenMode = "split-footer"
   renderer.externalOutputMode = "capture-stdout"
+  await result.renderOnce()
 
-  expect((renderer as any).pendingSplitFooterTransition).toEqual({
-    mode: "clear-stale-rows",
-    sourceTopLine: 7,
-    sourceHeight: 4,
-    targetTopLine: 2,
-    targetHeight: 4,
-    scrollLines: 0,
-  })
-  expect((renderer as any).forceFullRepaintRequested).toBe(true)
+  // The main-screen frame left rows 7-10 under the old footer; the footer is drawn again from row 2.
+  for (const row of [7, 8, 9, 10]) expect(result.output()).toContain(`\x1b[${row};1H\x1b[2K`)
+  expect(rowOf(result.output(), "[footer]")).toBe(2)
 })
 
 test("CliRenderer accepts startup CPR before the query write callback and setup completion", async () => {
@@ -1853,27 +1821,23 @@ test("CliRenderer reseeds split startup offset from non-home CPR capability resp
   })
 
   renderer = result.renderer
-  expect((renderer as any).renderOffset).toBe(1)
-
-  ;(renderer as any).setPendingSplitFooterTransition({
-    mode: "clear-stale-rows",
-    sourceTopLine: 2,
-    sourceHeight: 6,
-    targetTopLine: 2,
-    targetHeight: 4,
-  })
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
+  // A capture round trip from another cursor row queues a move of the footer off row 2.
+  renderer.setCursorPosition(1, 9, true)
+  renderer.externalOutputMode = "passthrough"
+  renderer.externalOutputMode = "capture-stdout"
 
   const keypresses: string[] = []
   renderer.keyInput.on("keypress", (event) => keypresses.push(event.raw))
   renderer.stdin.emit("data", Buffer.from("\x1b[0;1R"))
-  expect((renderer as any).renderOffset).toBe(1)
-  expect((renderer as any).pendingSplitStartupCursorSeed).toBe(true)
-  expect((renderer as any).pendingSplitFooterTransition).not.toBeNull()
+  await result.renderOnce()
+  expect(result.output()).toBe("")
   renderer.stdin.emit("data", Buffer.from("\x1b[5;1R"))
+  await result.renderOnce()
   expect(keypresses).toEqual([])
-  expect((renderer as any).renderOffset).toBe(5)
-  expect((renderer as any).pendingSplitStartupCursorSeed).toBe(false)
-  expect((renderer as any).pendingSplitFooterTransition).toBeNull()
+  // The footer goes below the reported row, and the queued move is dropped: no row is cleared.
+  expect(rowOf(result.output(), "[footer]")).toBe(6)
+  expect(result.output()).not.toContain("\x1b[2K")
 })
 
 test("CliRenderer does not consume standalone CPR replies during capability window", async () => {
@@ -1887,8 +1851,13 @@ test("CliRenderer does not consume standalone CPR replies during capability wind
 
   renderer = result.renderer
 
-  const handled = (renderer as any).processCapabilitySequence("\x1b[7;11R", true)
-  expect(handled).toBe(false)
+  const sequences: string[] = []
+  renderer.prependInputHandler((sequence) => {
+    sequences.push(sequence)
+    return false
+  })
+  renderer.stdin.emit("data", Buffer.from("\x1b[7;11R"))
+  expect(sequences).toEqual(["\x1b[7;11R"])
 })
 
 test("CliRenderer preserves cursor seed rows when split starts with zero pinned offset", async () => {
@@ -1902,12 +1871,14 @@ test("CliRenderer preserves cursor seed rows when split starts with zero pinned 
   })
 
   renderer = result.renderer
-
-  expect((renderer as any).renderOffset).toBe(0)
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
+  await result.renderOnce()
+  expect(rowOf(result.output(), "[footer]")).toBe(1)
 
   renderer.footerHeight = 4
+  await result.renderOnce()
 
-  expect((renderer as any).renderOffset).toBe(1)
+  expect(rowOf(result.output(), "[footer]")).toBe(2)
 })
 
 test("CliRenderer split-footer commits only unpublished captured output chunks", async () => {
@@ -1922,10 +1893,10 @@ test("CliRenderer split-footer commits only unpublished captured output chunks",
 
   renderer = result.renderer
 
-  ;(renderer as any).stdout.write("first\n")
+  result.stdout.write("first\n")
   await result.renderOnce()
 
-  ;(renderer as any).stdout.write("second\n")
+  result.stdout.write("second\n")
   await result.renderOnce()
 
   await result.renderOnce()
@@ -1944,13 +1915,14 @@ test("CliRenderer split-footer routes captured output through snapshot native co
   })
 
   renderer = result.renderer
+  renderer.root.add(new TextRenderable(renderer, { content: "[footer]" }))
 
-  ;(renderer as any).stdout.write("line-1\nline-2\n")
+  result.stdout.write("line-1\nline-2\n")
   await result.renderOnce()
 
   expect(result.output().match(/line-\d/g)).toEqual(["line-1", "line-2"])
   expect(result.externalOutput.take().map(({ text }) => text)).toEqual(["line-1", "line-2"])
-  expect((renderer as any).renderOffset).toBe(3)
+  expect(rowOf(result.output(), "[footer]")).toBe(4)
 })
 
 test("CliRenderer split-footer native scrollback tracks wrapped tail state across commits", async () => {
@@ -1964,16 +1936,18 @@ test("CliRenderer split-footer native scrollback tracks wrapped tail state acros
   })
 
   renderer = result.renderer
+  renderer.root.add(new TextRenderable(renderer, { content: "[F]" }))
 
-  ;(renderer as any).stdout.write("abcd")
+  // A full row holds the wrap: the footer stays until the next character starts a row.
+  result.stdout.write("abcd")
+  await result.renderOnce()
+  expect(rowOf(result.output(), "[F]")).toBe(2)
+
+  result.writes.length = 0
+  result.stdout.write("e")
   await result.renderOnce()
 
-  expect((renderer as any).renderOffset).toBe(1)
-
-  ;(renderer as any).stdout.write("e")
-  await result.renderOnce()
-
-  expect((renderer as any).renderOffset).toBe(2)
+  expect(rowOf(result.output(), "[F]")).toBe(3)
 })
 
 test("CliRenderer allows env to force main-screen mode", async () => {
