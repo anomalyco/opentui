@@ -1494,7 +1494,7 @@ fn tables_return_their_columns_and_rows() {
 
 #[test]
 fn image_views_decode_and_present_images() {
-    use opentui::native::{Image, ImageFit, ImageProtocol, SessionOptions};
+    use opentui::native::{Crop, Image, ImageFit, ImageProtocol, SessionOptions};
     use opentui::widget::ImageView;
     let app = TestApp::new(4, 2);
     let red = [255u8, 0, 0, 255];
@@ -1516,6 +1516,20 @@ fn image_views_decode_and_present_images() {
     view.image(None);
     assert_eq!(view.fitted_size(60, 40, 2.0), (0, 0));
     app.render();
+
+    // Core's `crop`, in image pixels, set before a red and blue image that fills the view. A crop with a zero side or
+    // outside the image keeps the previous one; `None` shows the whole image again.
+    let image = Image::from_rgba(app.session().context(), 2, 1, &[[255, 0, 0, 255], [0, 0, 255, 255]].concat());
+    let right = Crop { left: 1, top: 0, width: 1, height: 1 };
+    view.fit(ImageFit::Fill).crop(Some(right)).image(image.ok());
+    let colors = || app.render().cells.iter().map(|cell| if cell.bg.r == 255 { 'r' } else { 'b' }).collect::<String>();
+    view.crop(Some(Crop { width: 0, ..right })).crop(Some(Crop { left: 2, ..right }));
+    assert_eq!(colors(), "bbbbbbbb");
+    assert_eq!(view.fit(ImageFit::Contain).fitted_size(60, 40, 2.0), (60, 30));
+    view.crop(None);
+    assert_eq!(view.fitted_size(60, 40, 2.0), (60, 15));
+    view.fit(ImageFit::Fill);
+    assert_eq!(colors(), "rrbbrrbb");
 
     // Three Kitty uploads of noise, which compresses to nothing, are about 12 KB each and do not fit one frame of a
     // 32 KiB Session. A frame sends those that fit and asks for the next, until none wait.

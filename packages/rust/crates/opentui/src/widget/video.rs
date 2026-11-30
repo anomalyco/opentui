@@ -1,7 +1,7 @@
 use super::{Behavior, Callbacks, Element, build, handle};
 use crate::app::{App, Cx, TimerId};
 use crate::error::{Error, Result};
-use crate::native::{ImageFit, Node, NodeKind, VideoInfo, VideoState, video_path};
+use crate::native::{Crop, ImageFit, Node, NodeKind, VideoInfo, VideoState, video_path};
 use std::cell::{Cell, RefCell};
 use std::fmt::Display;
 use std::path::Path;
@@ -297,6 +297,17 @@ impl VideoView {
 
     pub fn fit(&self, fit: ImageFit) -> Self {
         self.0.element.apply(|node| node.set_video(fit));
+        self.clone()
+    }
+
+    /// Shows only this region of each frame, in video pixels, which [`Self::fit`] then scales, or the whole frame
+    /// with `None`, as Core's `crop`. A region with a zero side, or outside the open file's frames, is ignored and the
+    /// previous crop stays. Opening a file keeps the crop; a file whose frames do not contain it shows whole frames.
+    pub fn crop(&self, crop: Option<Crop>) -> Self {
+        let source = self.0.info.get().map(|info| (info.width, info.height));
+        if crop.is_none_or(|crop| crop.fits(source)) {
+            self.0.element.apply(|node| node.set_crop(crop));
+        }
         self.clone()
     }
 

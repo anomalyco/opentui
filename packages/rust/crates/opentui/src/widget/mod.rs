@@ -73,8 +73,8 @@ pub use view::View;
 
 // Native types that widget methods take or return, so the widget layer needs no `native` imports.
 pub use crate::native::{
-    Constraint, CursorStyle, EmbeddedTerminalOptions, Image, ImageFit, ImageProtocol, MousePointer, SelectionColors,
-    TerminalCursor, VideoInfo, VideoState, WrapMode,
+    Constraint, Crop, CursorStyle, EmbeddedTerminalOptions, Image, ImageFit, ImageProtocol, MousePointer,
+    SelectionColors, TerminalCursor, VideoInfo, VideoState, WrapMode,
 };
 
 use crate::app::{AnimationTick, App, AppInner, Cx, HandlerId, Tick};

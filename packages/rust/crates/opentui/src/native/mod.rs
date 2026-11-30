@@ -49,7 +49,7 @@ pub use terminal::{
     TerminalKey, TerminalMouse, TerminalMouseAction, TerminalMouseButton, TerminalViewport,
 };
 pub use text::{
-    Image, ImageFit, ImageInfo, ImageProtocol, TextBuffer, TextBufferInfo, TextMeasure, TextView, VisualLine,
+    Crop, Image, ImageFit, ImageInfo, ImageProtocol, TextBuffer, TextBufferInfo, TextMeasure, TextView, VisualLine,
 };
 pub(crate) use video::video_path;
 pub use video::{VideoInfo, VideoState};

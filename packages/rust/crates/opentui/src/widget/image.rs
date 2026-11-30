@@ -1,7 +1,7 @@
 use super::{Behavior, Element, build, handle};
 use crate::app::App;
 use crate::error::Result;
-use crate::native::{Image, ImageFit, ImageProtocol, NodeKind};
+use crate::native::{Crop, Image, ImageFit, ImageProtocol, NodeKind};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -10,6 +10,7 @@ pub(crate) struct ImageInner {
     image: RefCell<Option<Image>>,
     fit: Cell<ImageFit>,
     protocol: Cell<ImageProtocol>,
+    crop: Cell<Option<Crop>>,
 }
 
 impl ImageInner {
@@ -17,6 +18,12 @@ impl ImageInner {
         let image = self.image.borrow().clone();
         let (fit, protocol) = (self.fit.get(), self.protocol.get());
         self.element.apply(|node| node.set_image(image.as_ref(), fit, protocol));
+    }
+
+    /// The image's width and height in pixels.
+    fn source(&self) -> Option<(u32, u32)> {
+        let info = self.image.borrow().as_ref().and_then(|image| image.info().ok());
+        info.map(|info| (info.width, info.height))
     }
 }
 
@@ -50,6 +57,7 @@ impl ImageView {
             image: RefCell::new(None),
             fit: Cell::new(ImageFit::Contain),
             protocol: Cell::new(ImageProtocol::Auto),
+            crop: Cell::new(None),
         }))
     }
 
@@ -74,6 +82,17 @@ impl ImageView {
         self.clone()
     }
 
+    /// Shows only this region of the image, in image pixels, which [`Self::fit`] then scales, or the whole image with
+    /// `None`, as Core's `crop`. A region with a zero side, or outside the image, is ignored and the previous crop
+    /// stays. A crop set before an image that does not contain it shows the whole image.
+    pub fn crop(&self, crop: Option<Crop>) -> Self {
+        if crop.is_none_or(|crop| crop.fits(self.0.source())) {
+            self.0.crop.set(crop);
+            self.0.element.apply(|node| node.set_crop(crop));
+        }
+        self.clone()
+    }
+
     /// The terminal's cell aspect, which native paint fits the image with: the app Session's
     /// [`Session::cell_aspect`](crate::native::Session::cell_aspect), or 2 outside an app. Core's `cellAspectRatio`.
     pub fn cell_aspect(&self) -> f64 {
@@ -84,14 +103,18 @@ impl ImageView {
     /// they are wide ([`Self::cell_aspect`] for the terminal's), as Core's `ImageRenderable.getFittedSize` computes
     /// it: [`ImageFit::Contain`] keeps the aspect ratio inside the area, [`ImageFit::Cover`] keeps it while covering
     /// the area, so one side may be larger, and [`ImageFit::Fill`] takes the area. Each side is at least 1, and the
-    /// size is not limited to the image's pixels. `(0, 0)` without an image or for an empty area.
+    /// size is not limited to the image's pixels. The image is its [`Self::crop`] when the image contains it. `(0, 0)`
+    /// without an image or for an empty area.
     pub fn fitted_size(&self, width: u32, height: u32, cell_aspect: f64) -> (u32, u32) {
-        let info = self.0.image.borrow().as_ref().and_then(|image| image.info().ok());
-        let Some(info) = info.filter(|info| info.width > 0 && info.height > 0 && width > 0 && height > 0) else {
+        let source = self.0.source();
+        let crop = self.0.crop.get().filter(|crop| crop.fits(source)).map(|crop| (crop.width, crop.height));
+        let Some((image_width, image_height)) =
+            crop.or(source).filter(|&(w, h)| w > 0 && h > 0 && width > 0 && height > 0)
+        else {
             return (0, 0);
         };
         let (width, height) = (f64::from(width), f64::from(height));
-        let aspect = f64::from(info.width) / f64::from(info.height) * cell_aspect;
+        let aspect = f64::from(image_width) / f64::from(image_height) * cell_aspect;
         let scale = match self.0.fit.get() {
             ImageFit::Fill => return (width as u32, height as u32),
             ImageFit::Contain => (width / aspect).min(height),

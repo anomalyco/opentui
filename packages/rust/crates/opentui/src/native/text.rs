@@ -428,6 +428,27 @@ pub enum ImageProtocol {
     Blocks,
 }
 
+/// A region of an image or video frame in source pixels, which [`Node::set_crop`] shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Crop {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Crop {
+    /// Whether the region has pixels and lies inside a `width` x `height` source, or any source with `None`.
+    pub(crate) fn fits(self, source: Option<(u32, u32)>) -> bool {
+        let inside = |start: u32, size: u32, limit: u32| u64::from(start) + u64::from(size) <= u64::from(limit);
+        self.width > 0
+            && self.height > 0
+            && source.is_none_or(|(width, height)| {
+                inside(self.left, self.width, width) && inside(self.top, self.height, height)
+            })
+    }
+}
+
 /// Decoded image metadata.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageInfo {
@@ -510,6 +531,17 @@ impl Node {
                 protocol,
                 std::ptr::null(),
             )
+        })
+    }
+
+    /// Shows only a region of an image or video node's source, which its fit then scales, or the whole source with
+    /// `None` or an all-zero region. Any other region with a zero side returns
+    /// [`Status::InvalidArgument`](crate::Status); one outside the source shows the whole source. Setting the image or
+    /// video keeps it.
+    pub fn set_crop(&self, crop: Option<Crop>) -> Result<()> {
+        let Crop { left, top, width, height } = crop.unwrap_or_default();
+        check("ot_scene_set_crop", unsafe {
+            sys::ot_scene_set_crop(self.context_raw(), &self.handle(), left, top, width, height)
         })
     }
 }
