@@ -1,6 +1,6 @@
 {
   "name": "@opentui/ssh",
-  "version": "0.9.10",
+  "version": "0.9.11",
   "description": "Serve OpenTUI apps over SSH",
   "license": "MIT",
   "repository": {
