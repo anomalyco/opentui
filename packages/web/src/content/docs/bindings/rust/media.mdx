@@ -25,6 +25,9 @@ Give the view a size, and the image scales into it as `ImageView::fit` says.
 The view ignores a region with a zero side, or one outside the image, and keeps the previous crop.
 `VideoView::crop` does the same for each frame of a video.
 
+`app.session().resolution()` is the terminal's size in pixels, or `None` until the terminal reports it.
+After a resize it is `None` again until the terminal answers.
+
 ## Video
 
 `VideoView` plays an MP4 file (H.264 video and AAC audio), with sound, looping, and seeking.
