@@ -1,6 +1,6 @@
 {
   "name": "@opentui/solid",
-  "version": "0.9.9",
+  "version": "0.9.10",
   "description": "SolidJS renderer for OpenTUI",
   "repository": {
     "type": "git",

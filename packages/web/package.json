@@ -1,6 +1,6 @@
 {
   "name": "@opentui/web",
-  "version": "0.9.9",
+  "version": "0.9.10",
   "private": true,
   "type": "module",
   "scripts": {
