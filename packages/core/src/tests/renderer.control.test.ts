@@ -156,7 +156,13 @@ for (const [columns, rows, requested, width, height] of stoppedResizes) {
     try {
       let captureSpans: () => { cols: number; rows: number }
       const clock = new ManualClock()
-      ;({ renderer, renderOnce, captureSpans } = await createTestRenderer({ stdout, width: 80, height: 24, clock }))
+      ;({ renderer, renderOnce, captureSpans } = await createTestRenderer({
+        stdout,
+        width: 80,
+        height: 24,
+        clock,
+        environment: { COLORTERM: "truecolor" },
+      }))
       await renderer.setupTerminal()
       await renderer.suspend()
       Object.assign(terminal, { columns, rows })
