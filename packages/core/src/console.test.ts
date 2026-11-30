@@ -112,9 +112,7 @@ describe("selection and copy", () => {
 
   test("copied text keeps the indent of continuation lines and skips rows past the last line", async () => {
     const { copies, select, copy } = await openConsole()
-    const error = new Error("Parent")
-    error.stack = "Child"
-    console.log(error)
+    console.log("Parent\nChild")
 
     select([1, 2], [8, 2])
     copy()
@@ -122,7 +120,7 @@ describe("selection and copy", () => {
     copy()
 
     expect(copies[0]).toBe("  Child")
-    expect(copies[1]).toMatch(/^\[\d\d:\d\d:\d\d\] \[LOG\] Error: Parent\n  Child$/)
+    expect(copies[1]).toMatch(/^\[\d\d:\d\d:\d\d\] \[LOG\] Parent\n  Child$/)
   })
 
   test("the copy button copies the selection once", async () => {
@@ -315,16 +313,22 @@ describe("log wrapping", () => {
     return lines.map((line, index) => (index === 0 ? line : line.slice(2)))
   }
 
-  test("escapes control characters except newlines and tabs", async () => {
+  test("formats like console.log and escapes control characters except newlines and tabs", async () => {
     const opened = await openConsole({}, 80, 64)
-    // util.inspect already escapes strings; Error messages and stacks are written raw.
-    const error = new Error("a\x1b[31mb\r\nc\td\x00\x7f\x9b")
-    error.stack = undefined
-    console.log(error)
+    console.log("a\x1b[31mb\r\n\nc\t\td\x00\x7f\x9b")
 
     const lines = await displayLines(opened)
-    expect(lines[0]).toMatch(/^\[\d\d:\d\d:\d\d\] \[LOG\] Error: a\\x1b\[31mb$/)
-    expect(lines.slice(1)).toEqual(["c\td\\x00\\x7f\\x9b"])
+    expect(lines[0]).toMatch(/^\[\d\d:\d\d:\d\d\] \[LOG\] a\\x1b\[31mb$/)
+    expect(lines.slice(1)).toEqual(["", "c    d\\x00\\x7f\\x9b"])
+
+    opened.con.clear()
+    for (const method of ["info", "warn", "error", "debug"] as const) {
+      console[method]("%s=%d %j %%", "x", 5, { a: 1 }, { a: { b: { c: { d: 1 } } } })
+    }
+    const rows = (await opened.frameRows()).slice(1, 5)
+    expect(rows.map((row) => row.match(/\[[A-Z]+\] .*/)![0].trimEnd())).toEqual(
+      ["INFO", "WARN", "ERROR", "DEBUG"].map((level) => `[${level}] x=5 {"a":1} % { a: { b: { c: [Object] } } }`),
+    )
   })
 
   test("wraps by display cells at grapheme boundaries without dropping text at every width", async () => {
