@@ -6,6 +6,8 @@ const runtime = @import("runtime.zig");
 pub const std_options: std.Options = .{
     .log_level = .debug,
     .logFn = handleStdLog,
+    // std.Thread puts this stack in TLS, and the host zeroes it for each of its threads.
+    .signal_stack_size = null,
 };
 
 fn handleStdLog(
