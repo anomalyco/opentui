@@ -46,7 +46,7 @@ use crate::error::{Error, Result, Status};
 use crate::host::{Host, HostOptions};
 use crate::input::{Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use crate::native::{
-    Context, Control, CursorUpdate, Draft, FrameOptions, HostRequest, MousePointer, ProgramStatus, Pump, Remote,
+    Context, Control, CursorUpdate, Draft, FrameOptions, Hooks, HostRequest, MousePointer, ProgramStatus, Pump, Remote,
     RenderOutcome, RendererState, SelectionColors, Session, WidthMethod,
 };
 use crate::post::{Area, PostState};
@@ -266,6 +266,7 @@ struct AppHandlers {
     color_scheme: Callbacks<()>,
     palette: Callbacks<TerminalPalette>,
     frame_dropped: Callbacks<FrameDropped>,
+    layout_changed: Callbacks<(u32, u32)>,
 }
 
 /// Handlers for one message type. Shared, so delivering a message holds no borrow of the map while they run.
@@ -896,6 +897,14 @@ impl App {
         self.0.handlers.frame_dropped.add(move |cx, dropped: &FrameDropped| handler(cx, *dropped))
     }
 
+    /// Called in a frame whose layout changed, after layout and before anything draws, with the root's width and
+    /// height, as Core's `layout-changed` event on the root: when a widget is added, removed, or resized, or the
+    /// terminal resizes, but not for a scroll or a frame whose layout stayed the same.
+    pub fn on_layout_changed(&self, mut handler: impl FnMut(&mut Cx<'_>, u32, u32) + 'static) -> HandlerId {
+        self.root().element().add_hooks(Hooks::LAYOUT_CHANGED);
+        self.0.handlers.layout_changed.add(move |cx, &(width, height): &(u32, u32)| handler(cx, width, height))
+    }
+
     /// Handles messages of type `M` sent with [`AppProxy::send`]. Every handler for `M` gets each message.
     pub fn on_message<M: 'static>(&self, mut handler: impl FnMut(&mut Cx<'_>, &M) + 'static) -> HandlerId {
         self.0.messages.borrow_mut().entry(TypeId::of::<M>()).or_default().add(move |cx, message: &dyn Any| {
@@ -920,6 +929,7 @@ impl App {
             || handlers.color_scheme.remove(id)
             || handlers.palette.remove(id)
             || handlers.frame_dropped.remove(id)
+            || handlers.layout_changed.remove(id)
             || self.0.messages.borrow().values().any(|messages| messages.remove(id))
             || self.0.headless.get().is_some_and(|headless| headless.remove(id))
     }
@@ -1593,7 +1603,10 @@ impl App {
                     widget.element().handlers.resize.emit(&mut cx, &rect);
                 }
             }
-            HostRequest::LayoutChanged { .. } | HostRequest::Scroll { .. } => {}
+            HostRequest::LayoutChanged { width, height } => {
+                self.0.handlers.layout_changed.emit(&mut Cx::new(self), &(width, height));
+            }
+            HostRequest::Scroll { .. } => {}
             HostRequest::Record { slots, recorder } => {
                 let (context, width_method) = (self.0.session.context().clone(), self.width_method());
                 for slot in slots {
@@ -1772,6 +1785,7 @@ impl App {
         handlers.color_scheme.clear();
         handlers.palette.clear();
         handlers.frame_dropped.clear();
+        handlers.layout_changed.clear();
         if let Some(headless) = self.0.headless.get() {
             headless.clear();
         }

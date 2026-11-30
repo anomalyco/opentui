@@ -1375,12 +1375,37 @@ fn resizing_relays_out_and_notifies() {
         let sizes = sizes.clone();
         move |_cx, width, height| sizes.borrow_mut().push((width, height))
     });
+    let layouts = Rc::new(RefCell::new(Vec::new()));
+    app.on_layout_changed({
+        let layouts = layouts.clone();
+        move |_cx, width, height| layouts.borrow_mut().push((width, height))
+    });
+    // The root's sizes in frames whose layout changed since the last call, once each.
+    let changed = || {
+        app.render();
+        let mut layouts = std::mem::take(&mut *layouts.borrow_mut());
+        layouts.dedup();
+        layouts
+    };
     app.root().add(&Text::new(&app, "a fairly long line"));
     assert_eq!(rows(&app), ["a fairly", "long line"]);
+    assert_eq!(changed(), [(10, 2)]);
     app.resize(20, 1);
     assert_eq!(rows(&app), ["a fairly long line"]);
     assert_eq!(*sizes.borrow(), [(20, 1)]);
     assert_eq!(app.size(), (20, 1));
+    assert_eq!(changed(), [(20, 1)]);
+    // As Core's `layout-changed`: not for a frame with the same layout or a scroll, and for a change without a resize.
+    assert_eq!(changed(), []);
+    let scroll = ScrollBox::new(&app).size(20, 1);
+    app.root().clear();
+    app.root().add(&scroll.add(&Text::new(&app, "1\n2\n3")));
+    assert_eq!(changed(), [(20, 1)]);
+    app.scroll(0, 0, true);
+    assert!(rows(&app)[0].starts_with('2'));
+    assert_eq!(changed(), []);
+    scroll.size(10, 1);
+    assert_eq!(changed(), [(20, 1)]);
 }
 
 #[test]
