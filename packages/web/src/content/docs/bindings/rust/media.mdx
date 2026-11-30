@@ -28,6 +28,30 @@ The view ignores a region with a zero side, or one outside the image, and keeps 
 `app.session().resolution()` is the terminal's size in pixels, or `None` until the terminal reports it.
 After a resize it is `None` again until the terminal answers.
 
+### Kitty image transport
+
+Kitty graphics send pixels base64-encoded in escape sequences by default.
+`App::set_kitty_image_transport` chooses another way:
+
+- `KittyImageTransport::Zlib` compresses the pixels when that makes them smaller.
+- `KittyImageTransport::File` writes them to a temporary file that the terminal reads, which suits video frames.
+
+```rust
+use opentui::native::KittyImageTransport;
+
+app.set_kitty_image_transport(KittyImageTransport::File);
+```
+
+File transport waits for the terminal to show that it reads the app's files:
+
+- When the app runs, or when you choose file transport while it runs, the app sends the terminal a probe. Images go inline until the terminal answers.
+- If the terminal answers with an error, or does not answer within five seconds, images stay inline.
+- A remote app, such as one served over SSH, never uses file transport. Neither does an app inside tmux or another multiplexer, or one on Windows.
+- Suspending the app ends file transport for the rest of the run, as an error or timeout does. File transport first chosen while the app is suspended sends its probe when the app resumes.
+- The app deletes files the terminal has not read when it ends.
+
+`App::kitty_image_transport_status` returns the requested transport, the one the last upload used, the state of file transport, and why an upload went inline.
+
 ## Video
 
 `VideoView` plays an MP4 file (H.264 video and AAC audio), with sound, looping, and seeking.

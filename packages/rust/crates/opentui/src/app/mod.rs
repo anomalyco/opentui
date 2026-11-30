@@ -46,8 +46,9 @@ use crate::error::{Error, Result, Status};
 use crate::host::{Host, HostOptions};
 use crate::input::{Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use crate::native::{
-    Context, Control, CursorUpdate, Draft, FrameOptions, Hooks, HostRequest, MousePointer, ProgramStatus, Pump, Remote,
-    RenderOutcome, RendererState, SelectionColors, Session, WidthMethod,
+    Context, Control, CursorUpdate, Draft, FrameOptions, Hooks, HostRequest, KittyImageTransport,
+    KittyImageTransportStatus, MousePointer, ProgramStatus, Pump, Remote, RenderOutcome, RendererState,
+    SelectionColors, Session, WidthMethod,
 };
 use crate::post::{Area, PostState};
 use crate::remote::RemoteTerminal;
@@ -838,6 +839,21 @@ impl App {
             return self.headless_write(HeadlessWrite::Notification { message, title });
         }
         self.0.terminal_active.get() && self.report(self.0.session.notify(message, title)).unwrap_or(false)
+    }
+
+    /// Chooses how Kitty graphics send image pixels, as Core's `kittyImageTransport` does; raw by default.
+    /// [`KittyImageTransport::File`] writes them to temporary files the terminal reads, once it answers the probe
+    /// [`Self::run`] sends, or this call while the app runs. Until then, and on a remote terminal or in a multiplexer,
+    /// images go inline: [`Self::kitty_image_transport_status`] tells which.
+    pub fn set_kitty_image_transport(&self, transport: KittyImageTransport) {
+        self.report(self.0.session.set_kitty_image_transport(transport));
+        self.request_redraw();
+    }
+
+    /// The requested Kitty image transport, the one the last upload used, and the state of file transport, as Core's
+    /// `kittyImageTransportStatus`.
+    pub fn kitty_image_transport_status(&self) -> KittyImageTransportStatus {
+        self.0.session.kitty_image_transport().unwrap_or_default()
     }
 
     /// Runs `task` after the current event finishes, before the next frame. A task still queued when the app ends, or
