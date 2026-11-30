@@ -246,6 +246,7 @@ pub const WaylandSymbols = struct {
     wl_data_device_interface: *const WlInterface,
 };
 
+/// The libxcb calls x11.zig makes. xcb.zig implements them in Zig; tests replace single calls.
 pub const XcbSymbols = struct {
     xcb_connect_to_fd: *const fn (c_int, ?*XcbAuthInfo) callconv(.c) ?*XcbConnection,
     xcb_connection_has_error: *const fn (*XcbConnection) callconv(.c) c_int,
@@ -283,14 +284,13 @@ fn CachedLibrary(comptime Symbols: type) type {
 
 var cache_mutex: sync.Mutex = .{};
 var wayland_cache: CachedLibrary(WaylandSymbols) = .{};
-var xcb_cache: CachedLibrary(XcbSymbols) = .{};
 
 pub fn initialize(env: Environment) Libraries {
     return selectLibraries(env, ProductionLoader{});
 }
 
 /// Why a backend is unavailable. Services and connections retry, so the process says each once.
-pub const Report = enum(u3) { wayland_library, x11_library, wayland_connect, wayland_protocol, x11_connect };
+pub const Report = enum(u3) { wayland_library, wayland_connect, wayland_protocol, x11_connect };
 // The last failure of each backend, recorded where it happens and cleared on a new attempt. A
 // library failure and a connection failure of one backend exclude each other, so one slot holds it.
 const Cause = struct { report: Report = .wayland_library, length: u16 = 0, text: [1024]u8 = undefined };
@@ -342,53 +342,42 @@ pub fn waylandSymbols() ?*const WaylandSymbols {
     return null;
 }
 
-pub fn xcbSymbols() ?*const XcbSymbols {
-    cache_mutex.lock();
-    defer cache_mutex.unlock();
-    if (xcb_cache.symbols) |*symbols| return symbols;
-    return null;
-}
-
 fn selectLibraries(env: Environment, loader: anytype) Libraries {
     if (!env.has_wayland_display) clearCause(.wayland);
     if (!env.has_x11_display) clearCause(.x11);
     return .{
-        .wayland = env.has_wayland_display and loader.load(.wayland),
-        .x11 = env.has_x11_display and loader.load(.x11),
+        .wayland = env.has_wayland_display and loader.load(),
+        // xcb.zig speaks the X11 protocol itself, so X11 loads no library.
+        .x11 = env.has_x11_display,
         .is_wsl = env.is_wsl,
     };
 }
 
 // Called while the loader's message is valid: until this thread's next dl* call.
-fn recordLoad(kind: Mechanism, missing_symbol: bool, detail: []const u8) bool {
-    const name = if (kind == .wayland) "libwayland-client.so.0" else "libxcb.so.1";
-    const report: Report = if (kind == .wayland) .wayland_library else .x11_library;
+fn recordLoad(missing_symbol: bool, detail: []const u8) bool {
+    const name = "libwayland-client.so.0";
     if (missing_symbol) {
-        recordCause(kind, report, "{s} has no symbol {s}", .{ name, detail });
+        recordCause(.wayland, .wayland_library, "{s} has no symbol {s}", .{ name, detail });
     } else {
-        recordCause(kind, report, "cannot load {s}: {s}", .{ name, detail });
+        recordCause(.wayland, .wayland_library, "cannot load {s}: {s}", .{ name, detail });
     }
     return false;
 }
 
 const ProductionLoader = struct {
-    fn load(_: ProductionLoader, kind: Mechanism) bool {
+    fn load(_: ProductionLoader) bool {
         cache_mutex.lock();
         defer cache_mutex.unlock();
-        return switch (kind) {
-            .wayland => loadCachedLibrary(WaylandSymbols, &wayland_cache, .wayland),
-            .x11 => loadCachedLibrary(XcbSymbols, &xcb_cache, .x11),
-        };
+        return loadCachedLibrary(WaylandSymbols, &wayland_cache);
     }
 };
 
-fn loadCachedLibrary(comptime Symbols: type, cache: *CachedLibrary(Symbols), kind: Mechanism) bool {
+fn loadCachedLibrary(comptime Symbols: type, cache: *CachedLibrary(Symbols)) bool {
     if (cache.symbols != null) return true;
-    const name = if (kind == .wayland) "libwayland-client.so.0" else "libxcb.so.1";
-    var library = std.DynLib.open(name) catch {
-        return recordLoad(kind, false, std.mem.span(std.c.dlerror() orelse "no loader message"));
+    var library = std.DynLib.open("libwayland-client.so.0") catch {
+        return recordLoad(false, std.mem.span(std.c.dlerror() orelse "no loader message"));
     };
-    const symbols = loadSymbols(Symbols, &library, kind) orelse {
+    const symbols = loadSymbols(Symbols, &library) orelse {
         library.close();
         return false;
     };
@@ -397,7 +386,7 @@ fn loadCachedLibrary(comptime Symbols: type, cache: *CachedLibrary(Symbols), kin
     return true;
 }
 
-fn loadSymbols(comptime Symbols: type, library: *std.DynLib, kind: Mechanism) ?Symbols {
+fn loadSymbols(comptime Symbols: type, library: *std.DynLib) ?Symbols {
     var symbols: Symbols = undefined;
     const info = @typeInfo(Symbols).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
@@ -405,7 +394,7 @@ fn loadSymbols(comptime Symbols: type, library: *std.DynLib, kind: Mechanism) ?S
             // Optional fields name symbols missing from older library versions.
             .optional => |optional| @field(symbols, name) = library.lookup(optional.child, name),
             else => @field(symbols, name) = library.lookup(Field, name) orelse {
-                _ = recordLoad(kind, true, name);
+                _ = recordLoad(true, name);
                 return null;
             },
         }
@@ -430,15 +419,15 @@ fn isWslKernelRelease(release: []const u8) bool {
 
 const FakeLoader = struct {
     const Outcome = union(enum) { loaded, open_failed: []const u8, symbol_missing: []const u8 };
-    loads: std.EnumArray(Mechanism, Outcome),
-    attempts: std.EnumArray(Mechanism, u32) = .initFill(0),
+    outcome: Outcome,
+    attempts: u32 = 0,
 
-    fn load(self: *FakeLoader, kind: Mechanism) bool {
-        self.attempts.getPtr(kind).* += 1;
-        return switch (self.loads.get(kind)) {
+    fn load(self: *FakeLoader) bool {
+        self.attempts += 1;
+        return switch (self.outcome) {
             .loaded => true,
-            .open_failed => |reason| recordLoad(kind, false, reason),
-            .symbol_missing => |symbol| recordLoad(kind, true, symbol),
+            .open_failed => |reason| recordLoad(false, reason),
+            .symbol_missing => |symbol| recordLoad(true, symbol),
         };
     }
 };
@@ -478,23 +467,21 @@ test "clipboard linux routing loads only applicable and available libraries" {
     const TestCase = struct {
         environment: Environment,
         wayland: FakeLoader.Outcome = missing,
-        x11: FakeLoader.Outcome = missing,
         expected: Libraries,
-        attempts: [2]u32,
+        attempts: u32,
         reports: []const u8 = "",
     };
     const cases = [_]TestCase{
-        .{ .environment = .{ .is_wsl = true, .has_wayland_display = false, .has_x11_display = false }, .wayland = .loaded, .x11 = .loaded, .expected = .{ .is_wsl = true }, .attempts = .{ 0, 0 } },
-        .{ .environment = .{ .is_wsl = false, .has_wayland_display = true, .has_x11_display = false }, .wayland = .loaded, .expected = .{ .wayland = true }, .attempts = .{ 1, 0 } },
-        .{ .environment = .{ .is_wsl = false, .has_wayland_display = false, .has_x11_display = true }, .x11 = .loaded, .expected = .{ .x11 = true }, .attempts = .{ 0, 1 } },
-        .{ .environment = .{ .is_wsl = true, .has_wayland_display = true, .has_x11_display = true }, .wayland = .loaded, .x11 = .loaded, .expected = .{ .wayland = true, .x11 = true, .is_wsl = true }, .attempts = .{ 1, 1 } },
-        .{ .environment = .{ .is_wsl = false, .has_wayland_display = true, .has_x11_display = true }, .x11 = .loaded, .expected = .{ .x11 = true }, .attempts = .{ 1, 1 }, .reports = "Clipboard: cannot load libwayland-client.so.0: missing.so: cannot open shared object file\n" },
-        // Hyprland under a Nix wrapper: libxcb is missing but never needed.
-        .{ .environment = .{ .is_wsl = false, .has_wayland_display = true, .has_x11_display = true }, .wayland = .loaded, .expected = .{ .wayland = true }, .attempts = .{ 1, 1 }, .reports = "Clipboard: cannot load libxcb.so.1: missing.so: cannot open shared object file\n" },
-        .{ .environment = .{ .is_wsl = false, .has_wayland_display = true, .has_x11_display = true }, .wayland = .{ .symbol_missing = "wl_proxy_destroy" }, .expected = .{}, .attempts = .{ 1, 1 }, .reports = "Clipboard: libwayland-client.so.0 has no symbol wl_proxy_destroy\nClipboard: cannot load libxcb.so.1: missing.so: cannot open shared object file\n" },
+        .{ .environment = .{ .is_wsl = true, .has_wayland_display = false, .has_x11_display = false }, .wayland = .loaded, .expected = .{ .is_wsl = true }, .attempts = 0 },
+        .{ .environment = .{ .is_wsl = false, .has_wayland_display = true, .has_x11_display = false }, .wayland = .loaded, .expected = .{ .wayland = true }, .attempts = 1 },
+        // GNOME under a Nix wrapper: X11 is selected with no library to load.
+        .{ .environment = .{ .is_wsl = false, .has_wayland_display = false, .has_x11_display = true }, .expected = .{ .x11 = true }, .attempts = 0 },
+        .{ .environment = .{ .is_wsl = true, .has_wayland_display = true, .has_x11_display = true }, .wayland = .loaded, .expected = .{ .wayland = true, .x11 = true, .is_wsl = true }, .attempts = 1 },
+        .{ .environment = .{ .is_wsl = false, .has_wayland_display = true, .has_x11_display = true }, .expected = .{ .x11 = true }, .attempts = 1, .reports = "Clipboard: cannot load libwayland-client.so.0: missing.so: cannot open shared object file\n" },
+        .{ .environment = .{ .is_wsl = false, .has_wayland_display = true, .has_x11_display = true }, .wayland = .{ .symbol_missing = "wl_proxy_destroy" }, .expected = .{ .x11 = true }, .attempts = 1, .reports = "Clipboard: libwayland-client.so.0 has no symbol wl_proxy_destroy\n" },
     };
     for (cases) |case| {
-        var loader: FakeLoader = .{ .loads = .init(.{ .wayland = case.wayland, .x11 = case.x11 }) };
+        var loader: FakeLoader = .{ .outcome = case.wayland };
         test_log.begin();
         defer _ = test_log.end();
         // A service in an environment without a display leaves no cause for that backend.
@@ -502,11 +489,10 @@ test "clipboard linux routing loads only applicable and available libraries" {
         if (!case.environment.has_x11_display) recordCause(.x11, .x11_connect, "stale", .{});
         const libraries = selectLibraries(case.environment, &loader);
         try std.testing.expectEqual(case.expected, libraries);
-        try std.testing.expectEqual(case.attempts[0], loader.attempts.get(.wayland));
-        try std.testing.expectEqual(case.attempts[1], loader.attempts.get(.x11));
+        try std.testing.expectEqual(case.attempts, loader.attempts);
         const wayland_failed = case.environment.has_wayland_display and !libraries.wayland;
         try std.testing.expectEqual(if (wayland_failed) Report.wayland_library else null, testCauseReport(.wayland));
-        try std.testing.expectEqual(if (case.environment.has_x11_display and !libraries.x11) Report.x11_library else null, testCauseReport(.x11));
+        try std.testing.expectEqual(null, testCauseReport(.x11));
         _ = selectLibraries(case.environment, &loader);
         try std.testing.expectEqualStrings("", test_log.buffer[0..test_log.length]);
         reportUnavailable();
