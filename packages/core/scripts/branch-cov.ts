@@ -159,13 +159,18 @@ for (const script of scripts) {
   if (!map) throw new Error(`branch-cov: ${path.relative(repoRoot, file)}: Bun gave no source map`)
   const segments = decodeMappings(JSON.parse(Buffer.from(map[1], "base64").toString()).mappings)
   const jsStarts = lineStartsOf(js)
-  // The first segment at or after the arm on its line (Bun starts each line with a segment for
-  // the previous line's end, and has none on a `get` keyword), else the last one before it.
+  // The first segment at or after the arm on its line, stepped back to the arm's column (Bun starts
+  // each line with a segment for the previous line's end, and has none on `get`, or before 1.4.4 on
+  // `function` after `export`), else the last segment before it.
   const toOriginal = (off: number) => {
     const { line, col } = offsetToLineCol(jsStarts, off)
-    let seg = segments[line - 1]?.find((s) => s[0] >= col - 1)
-    for (let l = line - 2; !seg && l >= 0; l--) seg = segments[l].at(-1)
-    return seg ? { line: seg[1] + 1, col: seg[2] + 1 } : null
+    const seg = segments[line - 1]?.find((s) => s[0] >= col - 1)
+    if (seg) return { line: seg[1] + 1, col: Math.max(1, seg[2] + 1 - (seg[0] - (col - 1))) }
+    for (let l = line - 2; l >= 0; l--) {
+      const last = segments[l].at(-1)
+      if (last) return { line: last[1] + 1, col: last[2] + 1 }
+    }
+    return null
   }
   const stat = perFile.get(file) ?? perFile.set(file, { arms: 0, missed: [] }).get(file)!
   const rel = path.relative(repoRoot, file)
@@ -173,21 +178,57 @@ for (const script of scripts) {
   // overrides it (innermost wins), so a zero-count range is "uncovered" only on the bytes that no
   // positive-count nested range covers. Resolve the effective count per byte, then report each
   // maximal zero-count run as one arm.
+  //
+  // Bun before 1.4.4 reports every basic block (covered blocks inside a block with the same count,
+  // zero blocks split at a `;`, the module twice); 1.4.4 reports only blocks whose count differs
+  // from the enclosing one. So arms are counted from what ran, not from the number of ranges: each
+  // function that ran, each block whose count differs from the enclosing one (touching blocks with
+  // the same count are one), and each uncovered run.
+  // It also lists a never-run function one byte into some class declarations (`xport class X {`);
+  // no real range starts inside a word.
+  const functions = script.functions.filter((fn) => {
+    const s = fn.ranges[0].startOffset
+    return !(s > 0 && /[\w$]/.test(js[s - 1]) && /[\w$]/.test(js[s]))
+  })
+  const fnStarts = new Set(functions.map((fn) => fn.ranges[0].startOffset))
   const all: Range[] = []
-  for (const fn of script.functions) all.push(...fn.ranges)
+  for (const fn of functions) all.push(...fn.ranges)
   const effective = new Int32Array(js.length).fill(-1)
+  const nonCode = (a: number, b: number) => /^[\s{}();,]*$/.test(js.slice(a, b))
+  const ran = new Set<number>()
+  const blocks: Range[] = []
   // Larger ranges first, so smaller (inner) ranges overwrite.
   all.sort((a, b) => b.endOffset - b.startOffset - (a.endOffset - a.startOffset))
-  for (const r of all) effective.fill(r.count, r.startOffset, Math.min(r.endOffset, js.length))
-  stat.arms = all.filter((r) => r.count >= 0).length
+  for (const r of all) {
+    if (fnStarts.has(r.startOffset)) {
+      if (r.count > 0) ran.add(r.startOffset)
+    } else if (r.count > 0 && r.count !== effective[r.startOffset]) blocks.push(r)
+    effective.fill(r.count, r.startOffset, Math.min(r.endOffset, js.length))
+  }
+  blocks.sort((a, b) => a.startOffset - b.startOffset)
+  let reached = ran.size
+  for (let k = 0; k < blocks.length; k++) {
+    const prev = blocks[k - 1]
+    const touches = prev && prev.endOffset <= blocks[k].startOffset && nonCode(prev.endOffset, blocks[k].startOffset)
+    if (touches && prev.count === blocks[k].count) continue
+    reached++
+  }
+  const missedBefore = stat.missed.length
   let i = 0
   while (i < effective.length) {
     if (effective[i] !== 0) {
       i++
       continue
     }
+    // A run goes on across bytes that hold no code (an older Bun splits blocks at a `;`).
     let j = i
-    while (j < effective.length && effective[j] === 0) j++
+    for (;;) {
+      while (j < effective.length && effective[j] === 0) j++
+      let k = j
+      while (k < effective.length && effective[k] !== 0 && /[\s{}();,]/.test(js[k])) k++
+      if (k === j || effective[k] !== 0) break
+      j = k
+    }
     let start = i
     while (start < j && /[\s{}();,]/.test(js[start])) start++
     if (start < j) {
@@ -203,6 +244,7 @@ for (const script of scripts) {
     }
     i = j
   }
+  stat.arms += reached + stat.missed.length - missedBefore
 }
 
 // 5. Report.
