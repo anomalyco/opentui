@@ -879,13 +879,10 @@ test("split-footer custom stdout: native bytes bypass stdout capture", async () 
   stdout.clear()
 
   renderer.setTerminalTitle("split-footer custom stdout")
-
-  // Renderer-owned ANSI must go straight to the sink, not back through the
-  // split-footer stdout-capture queue.
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
-
   await flushWritable(stdout)
 
+  // Renderer-owned ANSI goes straight to the sink. Through the stdout-capture queue it would reach scrollback as text,
+  // with the OSC removed.
   expect(stdout.bytes().toString("binary")).toContain("\x1b]0;split-footer custom stdout\x07")
 })
 
@@ -1993,15 +1990,15 @@ test("split-footer custom stdout publishes captured commits after in-flight cont
   renderer.setTerminalTitle("held-control")
   await settleUntil(() => stdout.pendingWrite)
 
+  const buffered = stdout.writableLength
   stdout.write("captured\n")
+  expect(stdout.writableLength).toBe(buffered)
   const rendering = (renderer as any).loop()
-  expect((renderer as any).externalOutputQueue.size).toBe(1)
 
   stdout.release()
   await rendering
   await renderer.idle()
   await driver.idle()
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
   const output = stdout.bytes().toString("binary")
   expect(output).toContain("held-control")
   expect(output.indexOf("captured")).toBeGreaterThan(output.indexOf("held-control"))
@@ -2021,7 +2018,6 @@ test("split-footer coalesces render requests while waiting for Session idle", as
 
   const idle = holdOutputIdle(renderer)
   destroyFns.unshift(idle.restore)
-  const rendererAny = renderer as any
   const batches = rejectNextSplit(renderer, NativeSessionRenderStatus.Skipped)
 
   stdout.write("first\n")
@@ -2036,14 +2032,13 @@ test("split-footer coalesces render requests while waiting for Session idle", as
 
   expect(batches).toHaveLength(1)
   expect(idle.calls()).toBe(1)
-  expect(rendererAny.externalOutputQueue.size).toBe(2)
+  expect(stdout.text()).not.toMatch(/first|second/)
 
   await idle.release()
   clock.advance(0)
   await finishRender(renderer)
 
   expect(batches).toHaveLength(2)
-  expect(rendererAny.externalOutputQueue.size).toBe(0)
   expect(
     stdout
       .bytes()
@@ -2072,15 +2067,12 @@ test.each(
     const errors = spyOn(console, "error").mockImplementation(() => {})
     destroyFns.unshift(() => errors.mockRestore())
     const batches = rejectNextSplit(renderer, NativeSessionRenderStatus[status])
-    const queue = (renderer as any).externalOutputQueue
     const captured = Array.from({ length: lines }, (_, line) => `captured-${line}`)
 
     stdout.write(captured.map((line) => `${line}\n`).join(""))
-    expect(queue.size).toBe(lines)
     await (renderer as any).loop()
     // The whole batch stays queued, and nothing reaches the terminal.
     expect(batches).toEqual([lines])
-    expect(queue.size).toBe(lines)
     if (!memory) expect((stdout as CollectingStdout).bytes()).toHaveLength(0)
 
     // A skip retries after Session idle; a failure waits for a later render request.
@@ -2094,8 +2086,13 @@ test.each(
       await (renderer as any).loop()
     }
     await renderer.nativeScene.driver.idle()
+    // The retry sends the whole batch once; a later frame sends none of it again.
     expect(batches).toEqual([lines, lines])
-    expect(queue.size).toBe(0)
+    renderer.requestRender()
+    clock.advance(1000)
+    await finishRender(renderer)
+    await renderer.nativeScene.driver.idle()
+    expect(batches.filter((size) => size > 0)).toEqual([lines, lines])
     if (!memory) expect((stdout as CollectingStdout).text().match(/captured-\d/g)).toEqual(captured)
     expect(errors).toHaveBeenCalledTimes(status === "Failed" ? 1 : 0)
   },
@@ -2122,8 +2119,9 @@ test("capture-to-passthrough flushes queued split-footer commits after held Sess
   renderer.setTerminalTitle("held-before-mode-switch")
   await settleUntil(() => stdout.pendingWrite)
 
+  const buffered = stdout.writableLength
   stdout.write("captured-before-mode-switch\n")
-  expect((renderer as any).externalOutputQueue.size).toBeGreaterThan(0)
+  expect(stdout.writableLength).toBe(buffered)
 
   renderer.externalOutputMode = "passthrough"
   stdout.release()
@@ -2131,7 +2129,6 @@ test("capture-to-passthrough flushes queued split-footer commits after held Sess
   await renderer.nativeScene.driver.idle()
 
   expect(stdout.bytes().toString("binary")).toContain("captured-before-mode-switch")
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
   expect(renderer.externalOutputMode).toBe("passthrough")
 })
 
@@ -2159,7 +2156,8 @@ test("destroy resolves idle waiters when an output-idle render was scheduled", a
   rejectNextSplit(renderer, NativeSessionRenderStatus.Skipped)
   stdout.write("captured-before-idle-destroy\n")
   await (renderer as any).loop()
-  expect((renderer as any).outputIdleRenderScheduled).toBe(true)
+  // The skipped frame waits for output idle to retry.
+  expect(renderer.getSchedulerState().hasScheduledRender).toBe(true)
 
   let idleResolved = false
   const idlePromise = renderer.idle().then(() => {
@@ -2173,7 +2171,6 @@ test("destroy resolves idle waiters when an output-idle render was scheduled", a
 
   await renderer.closed
   expect(stdout.bytes().toString("binary")).toContain("captured-before-idle-destroy")
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
 })
 
 test("suspend resolves idle waiters when an output-idle render was scheduled", async () => {
@@ -2201,7 +2198,8 @@ test("suspend resolves idle waiters when an output-idle render was scheduled", a
   rejectNextSplit(renderer, NativeSessionRenderStatus.Skipped)
   stdout.write("captured-before-suspend\n")
   await (renderer as any).loop()
-  expect((renderer as any).outputIdleRenderScheduled).toBe(true)
+  // The skipped frame waits for output idle to retry.
+  expect(renderer.getSchedulerState().hasScheduledRender).toBe(true)
 
   let idleResolved = false
   const idlePromise = renderer.idle().then(() => {
