@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 
 // `Bun.Transpiler` merges these `export const` lines and the runtime does not, so offsets mapped
-// through its text drift past the arm no test reaches. `g` never runs, and `debugger` must not pause.
+// through its text drift past the arm no test reaches. `g`, `K.a` and `K.b` never run, and `debugger` must not pause.
 test("branch-cov reports unreached arms after adjacent const declarations", () => {
   // Bun reports scripts by their real path (macOS's temp dir is behind a symlink).
   const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "ot-branch-cov-test-")))
@@ -14,7 +14,7 @@ test("branch-cov reports unreached arms after adjacent const declarations", () =
     const spec = path.join(dir, "min.test.ts")
     writeFileSync(
       src,
-      'export const A = /a/g\nexport const B = /b/g\nexport const C = /c/g\n\nexport function f(x: number) {\n  if (x > 0) {\n    debugger\n    return "positive"\n  }\n  return "other"\n}\n\nexport function g(x: number) {\n  return x\n}\n',
+      'export const A = /a/g\nexport const B = /b/g\nexport const C = /c/g\n\nexport function f(x: number) {\n  if (x > 0) {\n    debugger\n    return "positive"\n  }\n  return "other"\n}\n\nexport function g(x: number) {\n  return x\n}\n\nexport class K {\n  a() {}\n  b() {}\n}\n',
     )
     writeFileSync(
       spec,
@@ -31,10 +31,12 @@ test("branch-cov reports unreached arms after adjacent const declarations", () =
     expect(
       r.stdout.match(/(\d+\/\d+ arms reached|UNCOVERED \S+  .*)/g)?.map((l) => l.replace(/\S*[\\/]min/, "min")),
     ).toEqual([
-      "2/4 arms reached",
+      "2/6 arms reached",
       'UNCOVERED min.ts:10:3  return "other"',
       "UNCOVERED min.ts:13:8  export function g(x: number) {",
-      "2/4 arms reached",
+      "UNCOVERED min.ts:18:3  a() {}",
+      "UNCOVERED min.ts:19:3  b() {}",
+      "2/6 arms reached",
     ])
   } finally {
     rmSync(dir, { recursive: true, force: true })

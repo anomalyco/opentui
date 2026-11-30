@@ -16,6 +16,8 @@
 // `file:line:col`. These are the branch arms: `if`/`else`, `?:`, `&&`, `||`, `??`, `case`,
 // `catch`, early `return`, and never-called functions.
 //
+// Counts depend on the Bun version (older engines have fewer blocks); compare runs on the same Bun.
+//
 // Exit code 0; the agent decides what to do with each arm (delete, assert, or cover).
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -220,13 +222,14 @@ for (const script of scripts) {
       i++
       continue
     }
-    // A run goes on across bytes that hold no code (an older Bun splits blocks at a `;`).
+    // A run goes on across bytes that hold no code (an older Bun splits blocks at a `;`), but not
+    // into the next function: each never-run function is its own arm.
     let j = i
     for (;;) {
       while (j < effective.length && effective[j] === 0) j++
       let k = j
       while (k < effective.length && effective[k] !== 0 && /[\s{}();,]/.test(js[k])) k++
-      if (k === j || effective[k] !== 0) break
+      if (k === j || effective[k] !== 0 || fnStarts.has(k)) break
       j = k
     }
     let start = i
