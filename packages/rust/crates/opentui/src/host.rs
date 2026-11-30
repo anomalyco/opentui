@@ -1351,6 +1351,9 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            // On Windows native code refuses file transport before any probe, as the native tests expect.
+            let probed = !cfg!(windows) && expected != State::Disabled;
+            let expected = if cfg!(windows) && expected != State::Disabled { State::Unsupported } else { expected };
             let dir = std::env::temp_dir().join(format!("opentui-kitty-probe-{}-{row}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let files = || std::fs::read_dir(&dir).unwrap().count();
@@ -1372,7 +1375,7 @@ mod tests {
             }
             let output = String::from_utf8_lossy(&link.take_output(usize::MAX)).into_owned();
             let ids = probe(&output);
-            assert_eq!(ids.is_some(), expected != State::Disabled, "row {row}: {output:?}");
+            assert_eq!(ids.is_some(), probed, "row {row}: {output:?}");
             assert_eq!(files(), usize::from(ids.is_some()), "row {row}");
             let (query, upload) = ids.unwrap_or_default();
             match answer {
@@ -1398,7 +1401,7 @@ mod tests {
             }
             let status = host.session().kitty_image_transport().unwrap();
             assert_eq!((status.requested, status.file_state), (later.unwrap_or(setup), expected), "row {row}");
-            assert_eq!(files(), usize::from(answer == Answer::Close), "row {row}");
+            assert_eq!(files(), usize::from(probed && answer == Answer::Close), "row {row}");
             host.shutdown().unwrap();
             assert_eq!(files(), 0, "row {row}: close left the probe's file");
             drop(session);
