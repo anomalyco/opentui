@@ -1032,6 +1032,13 @@ impl Session {
         Ok(())
     }
 
+    /// The terminal's width and height in pixels from [`Self::set_image_resolution`], as Core's `renderer.resolution`:
+    /// `None` until the terminal reports it, and again after each resize until it answers once more.
+    pub fn resolution(&self) -> Option<(u32, u32)> {
+        let [_, _, width, height] = self.0.resolution.get();
+        (width > 0).then_some((width, height))
+    }
+
     /// How many times taller than wide a cell is, from the size [`Self::set_image_resolution`] set, as native image
     /// fitting and Core's `ImageRenderable.cellAspectRatio` compute it: 2 without a size.
     pub fn cell_aspect(&self) -> f64 {

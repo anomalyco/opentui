@@ -5,7 +5,7 @@
 use opentui::Status;
 use opentui::prelude::*;
 use opentui::testing::TestApp;
-use opentui::widget::{ImageFit, VideoEvent, VideoInfo, VideoView};
+use opentui::widget::{Crop, ImageFit, VideoEvent, VideoInfo, VideoView};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -64,7 +64,8 @@ fn times(events: &[VideoEvent]) -> usize {
 fn opening_reports_metadata_and_paints_the_first_frame_while_paused() {
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
-    let Some(info) = open(&video.audio(false), WITH_AUDIO) else { return };
+    let corner = Crop { left: 0, top: 0, width: 16, height: 9 };
+    let Some(info) = open(&video.audio(false).crop(Some(corner)), WITH_AUDIO) else { return };
     // Without audio playback opens no device, and the file still reports its track.
     assert_eq!((info.width, info.height, info.fps, info.has_audio), (160, 90, 24.0, true));
     assert!(info.duration > Duration::from_millis(1900), "{:?}", info.duration);
@@ -83,6 +84,14 @@ fn opening_reports_metadata_and_paints_the_first_frame_while_paused() {
         capture.cells.iter().filter(|cell| cell.symbol != " " || cell.bg != app.theme().background).count()
     };
     assert_eq!((painted(ImageFit::Fill), painted(ImageFit::Contain) < 24), (24, true));
+    // Core's `crop`, in video pixels, set before the file opened: a corner of the paused frame fills the view, one
+    // outside the frame keeps it, and `None` shows the whole frame again.
+    let cells = || app.render().cells.iter().map(|cell| cell.bg).collect::<Vec<_>>();
+    let corner_cells = cells();
+    video.crop(Some(Crop { left: 145, ..corner }));
+    assert_eq!(cells(), corner_cells);
+    video.crop(None);
+    assert_ne!(cells(), corner_cells);
 }
 
 #[test]

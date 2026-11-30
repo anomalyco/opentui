@@ -1375,12 +1375,37 @@ fn resizing_relays_out_and_notifies() {
         let sizes = sizes.clone();
         move |_cx, width, height| sizes.borrow_mut().push((width, height))
     });
+    let layouts = Rc::new(RefCell::new(Vec::new()));
+    app.on_layout_changed({
+        let layouts = layouts.clone();
+        move |_cx, width, height| layouts.borrow_mut().push((width, height))
+    });
+    // The root's sizes in frames whose layout changed since the last call, once each.
+    let changed = || {
+        app.render();
+        let mut layouts = std::mem::take(&mut *layouts.borrow_mut());
+        layouts.dedup();
+        layouts
+    };
     app.root().add(&Text::new(&app, "a fairly long line"));
     assert_eq!(rows(&app), ["a fairly", "long line"]);
+    assert_eq!(changed(), [(10, 2)]);
     app.resize(20, 1);
     assert_eq!(rows(&app), ["a fairly long line"]);
     assert_eq!(*sizes.borrow(), [(20, 1)]);
     assert_eq!(app.size(), (20, 1));
+    assert_eq!(changed(), [(20, 1)]);
+    // As Core's `layout-changed`: not for a frame with the same layout or a scroll, and for a change without a resize.
+    assert_eq!(changed(), []);
+    let scroll = ScrollBox::new(&app).size(20, 1);
+    app.root().clear();
+    app.root().add(&scroll.add(&Text::new(&app, "1\n2\n3")));
+    assert_eq!(changed(), [(20, 1)]);
+    app.scroll(0, 0, true);
+    assert!(rows(&app)[0].starts_with('2'));
+    assert_eq!(changed(), []);
+    scroll.size(10, 1);
+    assert_eq!(changed(), [(20, 1)]);
 }
 
 #[test]
@@ -1494,7 +1519,7 @@ fn tables_return_their_columns_and_rows() {
 
 #[test]
 fn image_views_decode_and_present_images() {
-    use opentui::native::{Image, ImageFit, ImageProtocol, SessionOptions};
+    use opentui::native::{Crop, Image, ImageFit, ImageProtocol, SessionOptions};
     use opentui::widget::ImageView;
     let app = TestApp::new(4, 2);
     let red = [255u8, 0, 0, 255];
@@ -1516,6 +1541,20 @@ fn image_views_decode_and_present_images() {
     view.image(None);
     assert_eq!(view.fitted_size(60, 40, 2.0), (0, 0));
     app.render();
+
+    // Core's `crop`, in image pixels, set before a red and blue image that fills the view. A crop with a zero side or
+    // outside the image keeps the previous one; `None` shows the whole image again.
+    let image = Image::from_rgba(app.session().context(), 2, 1, &[[255, 0, 0, 255], [0, 0, 255, 255]].concat());
+    let right = Crop { left: 1, top: 0, width: 1, height: 1 };
+    view.fit(ImageFit::Fill).crop(Some(right)).image(image.ok());
+    let colors = || app.render().cells.iter().map(|cell| if cell.bg.r == 255 { 'r' } else { 'b' }).collect::<String>();
+    view.crop(Some(Crop { width: 0, ..right })).crop(Some(Crop { left: 2, ..right }));
+    assert_eq!(colors(), "bbbbbbbb");
+    assert_eq!(view.fit(ImageFit::Contain).fitted_size(60, 40, 2.0), (60, 30));
+    view.crop(None);
+    assert_eq!(view.fitted_size(60, 40, 2.0), (60, 15));
+    view.fit(ImageFit::Fill);
+    assert_eq!(colors(), "rrbbrrbb");
 
     // Three Kitty uploads of noise, which compresses to nothing, are about 12 KB each and do not fit one frame of a
     // 32 KiB Session. A frame sends those that fit and asks for the next, until none wait.

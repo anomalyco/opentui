@@ -51,6 +51,9 @@ The `Widget` trait has the layout methods:
 - alignment: `justify` and `align_items`
 - placement: `absolute` with `position`, and `visible`
 
+`App::on_layout_changed` calls back with the root's width and height in each frame whose layout changed, before the frame draws.
+That includes a widget added, removed, or resized, and a terminal resize, but not a scroll.
+
 ## Widgets
 
 | Widget         | What it is                                                                                         |

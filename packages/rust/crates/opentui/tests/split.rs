@@ -260,11 +260,16 @@ fn a_footer_image_takes_its_cell_size_from_the_whole_terminal() {
     image.set_layout(LayoutProperty::FixedHeight(Length::Cells(4.0))).expect("size the image");
     let pixels = Image::from_rgba(harness.host().context(), 400, 400, &[255; 400 * 400 * 4]).expect("make pixels");
     image.set_image(Some(&pixels), ImageFit::Cover, ImageProtocol::Kitty).expect("show the pixels");
+    assert_eq!(harness.host().session().resolution(), None);
     harness.link.send_input(b"\x1b[4;480;800t");
     harness.frame();
+    assert_eq!(harness.host().session().resolution(), Some((800, 480)));
     let output = shown(&harness.link.take_output(usize::MAX));
     let sizes: Vec<&str> = output.split(",s=").skip(1).map(|size| size.split(",i=").next().unwrap_or("")).collect();
     assert_eq!(sizes, ["160,v=80"]);
+    // As Core's `renderer.resolution`, a resize forgets it until the terminal answers again.
+    harness.resize(100, 24);
+    assert_eq!(harness.host().session().resolution(), None);
     harness.shutdown();
 }
 
