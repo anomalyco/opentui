@@ -2854,6 +2854,7 @@ fn moves_into_an_atomic_extmark_go_to_its_nearer_edge() {
     // not a stop; Up from the end of a wrapped mark does not stay there. The cursor is set before the marks.
     for (text, columns, marks, from, keys, to, after) in [
         ("xx @a@b@c yy", 20, &[(3, 5), (5, 7), (7, 9)][..], 2, &["right", "delete", "backspace"][..], 3, "xx @c yy"),
+        ("abab", 20, &[(1, 2), (2, 4)], 1, &["right"], 2, "abab"),
         ("abcdefghijklmno", 20, &[(1, 8), (3, 6)], 3, &["delete"], 3, "abcghijklmno"),
         ("abcdefghijklmno", 20, &[(1, 8), (3, 6)], 6, &["backspace"], 3, "abcghijklmno"),
         ("a日b", 20, &[], 2, &[], 1, "a日b"),

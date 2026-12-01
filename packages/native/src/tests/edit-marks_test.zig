@@ -4,7 +4,7 @@
 //! drops a mark left without cells or an atomic mark it touched. Its history copies whole states
 //! and reuses nodes exactly as `rope.zig` does, so undo and redo must restore the paired marks.
 //! Cursor moves under the atomic rules must end on a stop that no atomic mark surrounds
-//! (invariant 7), Left and Right among atomic marks that neither overlap nor touch must land
+//! (invariant 7), Left and Right among atomic marks that do not overlap must land
 //! where the header's rule says, and the atomic deletes must delete what the model's rule picks. Inserts
 //! include controls, which take the cells of their notation. At a line start that begins with
 //! zero-width text, typing goes after it and an insert with a line break before it (#2110).
@@ -681,28 +681,29 @@ fn surrounds(atomic: []const [2]u32, offset: u32) bool {
     return false;
 }
 
-/// Whether no two atomic marks overlap or touch. Touching marks are left to the other checks: Right
-/// from the start of a one-cell mark that touches the next passes both (work file, New defects).
+/// Whether no two atomic marks overlap.
 fn apart(atomic: []const [2]u32) bool {
-    for (atomic, 0..) |a, i| for (atomic[i + 1 ..]) |b| if (a[0] <= b[1] and b[0] <= a[1]) return false;
+    for (atomic, 0..) |a, i| for (atomic[i + 1 ..]) |b| if (a[0] < b[1] and b[0] < a[1]) return false;
     return true;
 }
 
-/// Where the header's rule takes Left or Right from stop `from` outside atomic marks that neither
-/// overlap nor touch: Right from a mark's start, or from one cell before it, to its end; Left from
-/// its end one unit before its start; otherwise one unit.
+/// Where the header's rule takes Left or Right from stop `from` outside atomic marks that do not
+/// overlap: Right from a mark's start, or from one cell before it, to its end; Left from its end
+/// one unit before its start, or to its start when a mark touches it there; otherwise one unit.
 fn atomicStep(stops: []const [2]u32, atomic: []const [2]u32, from: u32, right: bool) u32 {
     const index = for (stops, 0..) |stop, i| {
         if (stop[1] == from) break i;
     } else unreachable;
     if (right) {
-        for (atomic) |span| if (span[0] >= from and span[0] <= from + 1 and from + 1 < span[1]) return span[1];
+        for (atomic) |span| if (span[0] == from) return span[1];
+        for (atomic) |span| if (span[0] == from + 1) return span[1];
         return stops[@min(index + 1, stops.len - 1)][1];
     }
     for (atomic) |span| if (span[1] == from and span[0] < from) {
         const at = for (stops, 0..) |stop, i| {
             if (stop[1] == span[0]) break i;
         } else unreachable;
+        for (atomic) |other| if (other[1] == span[0]) return span[0];
         return stops[at -| 1][1];
     };
     return stops[index -| 1][1];
@@ -1004,6 +1005,7 @@ test "atomic marks: cursor rules match the hosts' tables" {
         .{ .text = "abcdefghij", .marks = &.{ .{ 2, 4 }, .{ 5, 7 } }, .from = 4, .move = .right, .to = 7 },
         // Chips that touch (a prompt whose separator spaces were deleted) are stepped over and deleted one at a time.
         .{ .text = "abcdefghij", .marks = &.{ .{ 1, 3 }, .{ 3, 5 } }, .from = 0, .move = .right, .to = 3 },
+        .{ .text = "abab", .marks = &.{ .{ 1, 2 }, .{ 2, 4 } }, .from = 1, .move = .right, .to = 2 },
         .{ .text = "xx @a@b@c yy", .marks = &.{ .{ 3, 5 }, .{ 5, 7 }, .{ 7, 9 } }, .from = 2, .move = .right, .to = 5 },
         .{ .text = "xx @a@b@c yy", .marks = &.{ .{ 3, 5 }, .{ 5, 7 }, .{ 7, 9 } }, .from = 9, .move = .left, .to = 7 },
         .{ .text = "xx @a@b@c yy", .marks = &.{ .{ 3, 5 }, .{ 5, 7 }, .{ 7, 9 } }, .from = 5, .move = .backspace, .to = 3, .after = "xx @b@c yy" },
