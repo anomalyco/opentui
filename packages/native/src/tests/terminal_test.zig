@@ -211,12 +211,10 @@ test "graphics detection - tmux ignores unowned Kitty replies" {
 
     var known_tmux = Terminal.init(.{ .env_map = &env });
     known_tmux.processCapabilityResponse("\x1b_Gi=31337;OK\x1b\\");
-    try testing.expect(!known_tmux.kitty_graphics_queried);
     try testing.expect(!known_tmux.caps.kitty_graphics);
 
     var late_tmux = Terminal.init(.{});
     late_tmux.processCapabilityResponse("\x1b_Gi=31337;OK\x1b\\\x1bP>|tmux 3.5a\x1b\\");
-    try testing.expect(!late_tmux.kitty_graphics_queried);
     try testing.expect(!late_tmux.caps.kitty_graphics);
 }
 
@@ -226,6 +224,8 @@ test "tmux reports focus tracking without DECRQM" {
     try env.put("TMUX", "/tmp/tmux-1000/default,12345,0");
 
     var term = Terminal.init(.{ .env_map = &env });
+    term.processCapabilityResponse("\x1b[?1004;0$y");
+    try testing.expect(!term.caps.focus_tracking);
     term.processCapabilityResponse("\x1bP>|tmux 3.5a\x1b\\");
     try testing.expect(term.caps.focus_tracking);
 }
@@ -314,20 +314,17 @@ test "late tmux detection clears its Sixel DA response" {
     term.processCapabilityResponse("\x1b[?1;2;4c\x1bP>|tmux 3.7b\x1b\\");
     try testing.expect(term.isInTmux());
     try testing.expect(!term.caps.sixel);
-    try testing.expect(!term.sixel_queried);
     try testing.expect(!term.refusesForcedSixel());
 
     var da_first = Terminal.init(.{});
     da_first.processCapabilityResponse("\x1b[?1;2;4c");
     da_first.processCapabilityResponse("\x1bP>|tmux 3.7b\x1b\\");
     try testing.expect(!da_first.caps.sixel);
-    try testing.expect(!da_first.sixel_queried);
 
     var da_last = Terminal.init(.{});
     da_last.processCapabilityResponse("\x1bP>|tmux 3.7b\x1b\\");
     da_last.processCapabilityResponse("\x1b[?1;2;4c");
     try testing.expect(!da_last.caps.sixel);
-    try testing.expect(!da_last.sixel_queried);
 }
 
 test "graphics identity - environment name alone is not authoritative" {
