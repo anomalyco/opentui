@@ -9,13 +9,20 @@ const md = @import("../context-markdown-abi.zig");
 const context_mod = @import("../context.zig");
 const markdown = @import("../markdown.zig");
 const model = @import("model.zig");
-const soup = @import("markdown_test.zig").soup;
+const output_abi = @import("../context-output-abi.zig");
+const markdown_test = @import("markdown_test.zig");
+const soup = markdown_test.soup;
 
 const Fixture = struct {
     context: *abi.ContextHandle,
     session: c.ot_handle,
     root: c.ot_handle,
+    /// The style the doc draws with, and a second table whose colours differ (a style swap
+    /// exchanges them).
     style: c.ot_handle,
+    other: c.ot_handle,
+    /// A buffer the size of the screen that drafts are copied into.
+    copy: c.ot_handle,
     doc: c.ot_handle,
     next_num: u32 = 1,
 
@@ -30,18 +37,27 @@ const Fixture = struct {
         // 60 rows: the model's frames hold the leaves of its 48-call documents (MODEL_STATS counts
         // the frames that do not).
         try context.core.attachSessionRenderer(session, 40, 60, .{ .remote_mode = .remote });
-        var self: Fixture = .{ .context = context, .session = abi.handleToC(session), .root = undefined, .style = undefined, .doc = undefined };
+        var self: Fixture = .{ .context = context, .session = abi.handleToC(session), .root = undefined, .style = undefined, .other = undefined, .copy = undefined, .doc = undefined };
         try expectOk(abi.ot_scene_create_node(context, &self.session, c.OT_SCENE_ROOT, self.next_num, &self.root));
         self.next_num += 1;
-        try expectOk(abi.ot_syntax_style_create(context, &self.style));
-        // Names of each kind of field, so a wrong scope shows as a wrong style.
-        for ([_]struct { []const u8, u32, [4]u16 }{
-            .{ "markup.strong", 1, .{ 9, 0, 0, 255 } },    .{ "markup.italic", 4, .{ 0, 0, 0, 0 } },
-            .{ "markup.raw", 0, .{ 0, 9, 0, 255 } },       .{ "markup.link.label", 8, .{ 0, 0, 9, 255 } },
-            .{ "markup.heading.1", 1, .{ 7, 7, 0, 255 } }, .{ "markup.strikethrough", 128, .{ 0, 0, 0, 0 } },
-            .{ "string.escape", 0, .{ 5, 5, 5, 255 } },    .{ "markup.link", 0, .{ 6, 0, 0, 255 } },
-            .{ "markup.link.url", 0, .{ 3, 3, 3, 255 } },
-        }) |entry| try self.register(entry[0], entry[1], entry[2]);
+        var buffer_options = std.mem.zeroes(c.ot_buffer_options);
+        buffer_options.struct_size = @sizeOf(c.ot_buffer_options);
+        buffer_options.abi_version = c.OT_CONTEXT_ABI_VERSION;
+        buffer_options.width = 40;
+        buffer_options.height = 60;
+        try expectOk(abi.ot_buffer_create(context, &buffer_options, &self.copy));
+        for ([_]u16{ 1, 0 }) |shift| {
+            try expectOk(abi.ot_syntax_style_create(context, &self.style));
+            // Names of each kind of field, so a wrong scope shows as a wrong style.
+            for ([_]struct { []const u8, u32, [4]u16 }{
+                .{ "markup.strong", 1, .{ 9, 0, 0, 255 } },    .{ "markup.italic", 4, .{ 0, 0, 0, 0 } },
+                .{ "markup.raw", 0, .{ 0, 9, 0, 255 } },       .{ "markup.link.label", 8, .{ 0, 0, 9, 255 } },
+                .{ "markup.heading.1", 1, .{ 7, 7, 0, 255 } }, .{ "markup.strikethrough", 128, .{ 0, 0, 0, 0 } },
+                .{ "string.escape", 0, .{ 5, 5, 5, 255 } },    .{ "markup.link", 0, .{ 6, 0, 0, 255 } },
+                .{ "markup.link.url", 0, .{ 3, 3, 3, 255 } },
+            }) |entry| try self.register(entry[0], entry[1], if (entry[2][3] == 0) entry[2] else .{ entry[2][0] + shift, entry[2][1], entry[2][2], 255 });
+            if (shift == 1) self.other = self.style;
+        }
         var options = set.options(self.style);
         try expectOk(md.ot_markdown_create(context, &options, &self.doc));
         return self;
@@ -209,6 +225,9 @@ const Mirror = struct {
     leaves: std.ArrayListUnmanaged(?Fixture.Leaf) = .empty,
     /// The top-level blocks the last call committed (no later byte changes them).
     committed: u32 = 0,
+    /// A theme change since the last read: read_leaf's colours changed, but the doc lists only
+    /// the leaves the host copied, so the next read reads every leaf again.
+    restyled: bool = false,
 
     /// Takes in the changes after a call; returns them.
     fn update(self: *Mirror, f: *Fixture, arena: std.mem.Allocator, result: c.ot_markdown_result) ![]c.ot_markdown_block {
@@ -228,6 +247,10 @@ const Mirror = struct {
             self.blocks.items[block.index] = block;
             self.leaves.items[block.index] = if (isLeaf(block.kind)) try f.readLeaf(arena, block.index) else null;
         }
+        if (self.restyled) for (self.blocks.items, self.leaves.items) |block, *leaf| {
+            if (isLeaf(block.kind)) leaf.* = try f.readLeaf(arena, block.index);
+        };
+        self.restyled = false;
         return changes;
     }
 
@@ -1053,6 +1076,9 @@ const AbiCommand = union(enum) {
     /// A call the doc rejects: invalid UTF-8, an append past a lowered source limit, unknown
     /// flags, or a hook filter of 17 items.
     reject: u8,
+    /// A theme change: even n registers markup.strong again with foreground 9 + n / 2 % 3 in
+    /// the style the doc draws with; odd n swaps the doc to the other style table.
+    theme: u8,
 };
 
 /// What a host does with what it learns from read_changes: a text node for each paragraph
@@ -1064,6 +1090,8 @@ const Host = struct {
     /// An option change since the last read: the doc does not list a leaf whose output did not
     /// change, so the host gives each known leaf to its writer itself (Core's syncLeaves).
     options_changed: bool = false,
+    /// The nodes under the root, in order.
+    attached: []const c.ot_handle = &.{},
 
     fn take(self: *Host, f: *Fixture, arena: std.mem.Allocator, set: OptionSet, removed_from_index: u32, blocks: []const c.ot_markdown_block, known: []const c.ot_markdown_block) !void {
         if (removed_from_index != std.math.maxInt(u32)) {
@@ -1125,43 +1153,79 @@ const Host = struct {
         for (indexes, out) |index, *node| node.* = self.nodes.get(index).?;
         return out;
     }
+
+    /// Puts the nodes under the root in block order, moving them only when the order changed.
+    fn attach(self: *Host, f: *Fixture, arena: std.mem.Allocator) !void {
+        const nodes = try self.ordered(arena);
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(nodes), std.mem.sliceAsBytes(self.attached))) return;
+        for (nodes, 0..) |node, i| try expectOk(abi.ot_scene_move_node(f.context, &node, &f.root, @intCast(i)));
+        self.attached = nodes;
+    }
 };
 
-/// A painted frame read back through a frame lease: rows of text, and per cell the
+/// A painted frame read back from a copy of the draft: rows of text, and per cell the
 /// foreground, background, attributes and link URL (ids are per context; URLs are not).
-const Frame = struct {
+pub const Frame = struct {
     text: []const u8,
     fg: []const u16,
     bg: []const u16,
     attributes: []const u32,
     urls: []const u8,
+    /// The cells as stored, grapheme and link ids included: frames of one context compare these.
+    chars: []const u32,
+    raw: []const u32,
 
     fn eql(a: Frame, b: Frame) bool {
         return std.mem.eql(u8, a.text, b.text) and std.mem.eql(u16, a.fg, b.fg) and std.mem.eql(u16, a.bg, b.bg) and
             std.mem.eql(u32, a.attributes, b.attributes) and std.mem.eql(u8, a.urls, b.urls);
     }
 
-    fn paint(f: *Fixture, arena: std.mem.Allocator, nodes: []const c.ot_handle) !Frame {
-        for (nodes, 0..) |node, i| try expectOk(abi.ot_scene_move_node(f.context, &node, &f.root, @intCast(i)));
+    pub fn sameCells(a: Frame, b: Frame) bool {
+        return std.mem.eql(u32, a.chars, b.chars) and std.mem.eql(u16, a.fg, b.fg) and std.mem.eql(u16, a.bg, b.bg) and
+            std.mem.eql(u32, a.raw, b.raw);
+    }
+
+    /// Paints the scene and reads the draft back, then presents it (output drained) or cancels
+    /// it. After a cancelled draft the next frame repaints every row (UNRETAINED); after a
+    /// presented one it repaints only what changed. `resolve` also reads text and link URLs,
+    /// which frames of two contexts need. `f` holds the context, the session and `copy`, a
+    /// buffer the size of the screen.
+    pub fn present(f: anytype, arena: std.mem.Allocator, commit: bool, resolve: bool) !Frame {
         var request = std.mem.zeroes(c.ot_scene_frame_request);
         request.struct_size = @sizeOf(c.ot_scene_frame_request);
         request.abi_version = c.OT_CONTEXT_ABI_VERSION;
         try expectOk(abi.ot_scene_paint(f.context, &f.session, &[4]u16{ 0, 0, 0, 255 }, 0, 0, &request));
-        defer expectOk(abi.ot_scene_frame_cancel(f.context, &f.session, request.frame_id)) catch unreachable;
+        try expectOk(output_abi.ot_scene_frame_copy_buffer(f.context, &f.session, &request, &f.copy));
+        if (commit) {
+            var status: u32 = undefined;
+            try expectOk(abi.ot_scene_frame_commit(f.context, &f.session, &request, 0, &status));
+            try std.testing.expect(status == c.OT_RENDER_PRESENTED or status == c.OT_RENDER_PENDING);
+            var chunk: [4096]u8 = undefined;
+            while (true) {
+                var ticket: c.ot_output_ticket = undefined;
+                try expectOk(abi.ot_session_read_output(f.context, &f.session, &chunk, chunk.len, &ticket));
+                if (ticket.byte_count == 0) break;
+                try expectOk(abi.ot_session_complete_output(f.context, &f.session, &ticket, 1));
+            }
+        } else try expectOk(abi.ot_scene_frame_cancel(f.context, &f.session, request.frame_id));
         var snapshot = std.mem.zeroes(c.ot_buffer_lease_snapshot);
         snapshot.struct_size = @sizeOf(c.ot_buffer_lease_snapshot);
         snapshot.abi_version = c.OT_CONTEXT_ABI_VERSION;
-        try expectOk(abi.ot_scene_frame_acquire_buffer_lease(f.context, &f.session, &request, c.OT_SESSION_BUFFER_NEXT, &snapshot));
+        try expectOk(abi.ot_buffer_acquire_lease(f.context, &f.copy, &snapshot));
         defer expectOk(abi.ot_buffer_lease_release(f.context, &snapshot.lease)) catch unreachable;
+        const cells = snapshot.width * snapshot.height;
+        const fg: [*]const u16 = @ptrFromInt(@as(usize, @intCast(snapshot.fg_ptr)));
+        const bg: [*]const u16 = @ptrFromInt(@as(usize, @intCast(snapshot.bg_ptr)));
+        const raw: [*]const u32 = @ptrFromInt(@as(usize, @intCast(snapshot.attributes_ptr)));
+        const chars: [*]const u32 = @ptrFromInt(@as(usize, @intCast(snapshot.char_ptr)));
+        var frame: Frame = .{ .text = &.{}, .fg = try arena.dupe(u16, fg[0 .. 4 * cells]), .bg = try arena.dupe(u16, bg[0 .. 4 * cells]), .attributes = &.{}, .urls = &.{}, .chars = try arena.dupe(u32, chars[0..cells]), .raw = try arena.dupe(u32, raw[0..cells]) };
+        if (!resolve) return frame;
         var size: u32 = 0;
         try expectOk(abi.ot_buffer_lease_get_real_char_size(f.context, &snapshot.lease, 1, &size));
         const text = try arena.alloc(u8, size);
         var written: u32 = 0;
         try expectOk(abi.ot_buffer_lease_write_resolved_chars(f.context, &snapshot.lease, text.ptr, size, 1, null, 0, &written));
-        const cells = snapshot.width * snapshot.height;
-        const fg: [*]const u16 = @ptrFromInt(@as(usize, @intCast(snapshot.fg_ptr)));
-        const bg: [*]const u16 = @ptrFromInt(@as(usize, @intCast(snapshot.bg_ptr)));
-        const raw: [*]const u32 = @ptrFromInt(@as(usize, @intCast(snapshot.attributes_ptr)));
+        frame.text = text[0..written];
         const attributes = try arena.alloc(u32, cells);
         const base_mask: u32 = (1 << c.OT_ATTR_LINK_SHIFT) - 1;
         var urls: std.ArrayListUnmanaged(u8) = .empty;
@@ -1172,7 +1236,9 @@ const Frame = struct {
             if (value >> c.OT_ATTR_LINK_SHIFT != 0) try expectOk(abi.ot_context_get_link_url(f.context, value >> c.OT_ATTR_LINK_SHIFT, &url, url.len, &count));
             try urls.print(arena, "{s}\n", .{url[0..count]});
         }
-        return .{ .text = text[0..written], .fg = try arena.dupe(u16, fg[0 .. 4 * cells]), .bg = try arena.dupe(u16, bg[0 .. 4 * cells]), .attributes = attributes, .urls = urls.items };
+        frame.attributes = attributes;
+        frame.urls = urls.items;
+        return frame;
     }
 
     /// The frame of a fresh doc with the same options, given the whole source (finished when
@@ -1188,7 +1254,8 @@ const Frame = struct {
         defer for (host.nodes.values()) |node| expectOk(abi.ot_scene_destroy_node(twin.context, &node)) catch unreachable;
         const blocks = try twin.changes(arena);
         try host.take(twin, arena, set, std.math.maxInt(u32), blocks, blocks);
-        return paint(twin, arena, try host.ordered(arena));
+        try host.attach(twin, arena);
+        return present(twin, arena, false, true);
     }
 };
 
@@ -1210,6 +1277,72 @@ fn sameStructure(a: c.ot_markdown_block, b: c.ot_markdown_block) bool {
         a.source_end_byte == b.source_end_byte and a.info_start_byte == b.info_start_byte and a.info_end_byte == b.info_end_byte;
 }
 
+/// What the host drew at a read (P7), and what B's exemptions need of that read.
+const Drawn = struct {
+    text: []const u8,
+    line_start: usize,
+    /// Where a definition that completes later can start: the earliest paragraph open at that
+    /// read or reaching the line before its pending line (a paragraph decides its leading
+    /// definitions when it closes, and only paragraphs hold them), or that line.
+    open_from: usize,
+    /// A prose leaf drawn open or on the pending line held a backtick (with math, `$` or
+    /// `\(`): a code span or inline math drawn closed may revert to text, and its content's
+    /// escapes and entities then decode.
+    code: bool,
+
+    /// B's exemptions to P7 for the next frame, decided from what a host reads
+    /// (markdown_test.zig's p7Exempt reads the parser before each call): the code exemption
+    /// above; a definition, which turns `[a][b]` into `a` (the ABI lists no definitions, so
+    /// any `]:` from open_from on, where a definition can still complete); and a display math block that starts at or past the earlier pending line
+    /// (D102: its line switches once).
+    fn exempt(self: Drawn, known: []const c.ot_markdown_block, source: []const u8) ?[]const u8 {
+        if (self.code) return "P7 exempt: code or math drawn";
+        if (std.mem.indexOf(u8, source[self.open_from..], "]:") != null) return "P7 exempt: a definition may complete";
+        for (known) |block| {
+            if (block.flags & c.OT_MD_BLOCK_MATH != 0 and block.source_start_byte >= self.line_start) return "P7 exempt: display math starts";
+        }
+        return null;
+    }
+};
+
+fn holdsCode(leaf_source: []const u8, math: bool) bool {
+    if (std.mem.indexOfScalar(u8, leaf_source, '`') != null) return true;
+    return math and (std.mem.indexOfScalar(u8, leaf_source, '$') != null or std.mem.indexOf(u8, leaf_source, "\\(") != null);
+}
+
+fn codeDrawn(known: []const c.ot_markdown_block, source: []const u8, line_start: usize, math: bool) bool {
+    for (known) |block| {
+        if (block.kind != c.OT_MD_PARAGRAPH and block.kind != c.OT_MD_HEADING and block.kind != c.OT_MD_TABLE_CELL) continue;
+        if (block.flags & c.OT_MD_BLOCK_OPEN == 0 and block.source_end_byte <= line_start) continue;
+        if (holdsCode(source[block.source_start_byte..@min(source.len, block.source_end_byte)], math)) return true;
+    }
+    return false;
+}
+
+/// The host's blocks as markdown_test.zig's frame reads them.
+fn frameBlocks(arena: std.mem.Allocator, known: []const c.ot_markdown_block) ![]const markdown_test.FrameBlock {
+    const out = try arena.alloc(markdown_test.FrameBlock, known.len);
+    for (out, known) |*frame, block| frame.* = .{
+        .kind = @fromBackingInt(@intCast(@as(u8, @intCast(block.kind)))),
+        .parent = block.parent_index,
+        .open = block.flags & c.OT_MD_BLOCK_OPEN != 0,
+        .tight = block.flags & c.OT_MD_BLOCK_TIGHT != 0,
+        .blank_after = block.flags & c.OT_MD_BLOCK_BLANK_AFTER != 0,
+        .ordered = block.flags & c.OT_MD_BLOCK_ORDERED != 0,
+        .start = block.number,
+    };
+    return out;
+}
+
+/// Each leaf as the host read it when read_changes last listed it.
+const MirrorLeaves = struct {
+    mirror: *const Mirror,
+
+    pub fn leaf(self: MirrorLeaves, _: std.mem.Allocator, index: u32) !Fixture.Leaf {
+        return self.mirror.leaves.items[index].?;
+    }
+};
+
 const AbiModel = struct {
     pub const Command = AbiCommand;
 
@@ -1226,6 +1359,14 @@ const AbiModel = struct {
         committed: u32 = 0,
         /// P3: the leading closed blocks at the last read; null after a fresh parse.
         closed: ?[]const c.ot_markdown_block = &.{},
+        /// P7: what the host drew at its last read; null after a fresh parse or an option change.
+        drawn: ?Drawn = null,
+        /// (c): the last accepted call was an append (other calls lay the pending line out
+        /// their own way); the display math block the last read saw start on the pending line.
+        appended: bool = false,
+        math_start: ?u32 = null,
+        /// P19: the last frame presented.
+        shown: ?Frame = null,
 
         /// A read with room for every change: the host takes them in, then the properties
         /// that compare what it holds and shows.
@@ -1268,9 +1409,41 @@ const AbiModel = struct {
                 const holds = s.set.flags & c.OT_MD_HOOK != 0 and (s.set.filter.len == 0 or (found != null and found.? < block.source_end_byte));
                 if (holds != (block.flags & c.OT_MD_BLOCK_HOOKED != 0)) if (model.fail("P18 filter latch equals substring", step)) |failure| return failure;
             }
+            const math = s.set.flags & c.OT_MD_MATH != 0;
+            // P7: no frame loses drawn text. B's exemptions are decided from what the host holds.
+            const text = try markdown_test.renderBlocks(arena, try frameBlocks(arena, known), MirrorLeaves{ .mirror = &s.mirror });
+            if (s.drawn) |drawn| {
+                if (drawn.exempt(known, source)) |reason| {
+                    model.count(reason);
+                } else if (!markdown_test.framesGrow(drawn.text, text, math)) {
+                    if (model.environment(arena, "MODEL_SEED") != null) std.debug.print("frame '{s}' then '{s}'\n", .{ drawn.text, text });
+                    if (model.fail("P7 no frame loses drawn text", step)) |failure| return failure;
+                } else model.count("P7 frames compared");
+            }
+            const previous_line = if (line_start == 0) 0 else lineStart(source[0 .. line_start - 1], false);
+            var open_from = previous_line;
+            for (known) |block| {
+                if (block.kind == c.OT_MD_PARAGRAPH and (block.flags & c.OT_MD_BLOCK_OPEN != 0 or block.source_end_byte > previous_line)) open_from = @min(open_from, block.source_start_byte);
+            }
+            s.drawn = .{ .text = text, .line_start = line_start, .open_from = open_from, .code = codeDrawn(known, source, line_start, math) };
+            // (c) after appends: the pending line's layout is one the completed line extends, and
+            // a display math block once shown never reverts to text.
+            if (s.appended and !s.finished) {
+                if (s.math_start) |start| {
+                    var found = false;
+                    for (known) |block| found = found or (block.flags & c.OT_MD_BLOCK_MATH != 0 and block.source_start_byte == start);
+                    if (!found and start < source.len) if (model.fail("(c) a math block never reverts to text", step)) |failure| return failure;
+                }
+                if (!try s.layoutAgrees(arena, source, line_start)) if (model.fail("(c) pending layout equals the completed line's", step)) |failure| return failure;
+            }
+            s.math_start = null;
+            for (known) |block| {
+                if (block.flags & c.OT_MD_BLOCK_MATH != 0 and block.source_start_byte >= line_start) s.math_start = block.source_start_byte;
+            }
             // P6: the painted frame equals a fresh twin's, colours included; settled once finished.
-            const nodes = try s.host.ordered(arena);
-            const frame = try Frame.paint(&s.f, arena, nodes);
+            try s.host.attach(&s.f, arena);
+            const nodes = s.host.attached;
+            const frame = try Frame.present(&s.f, arena, true, true);
             if (nodes.len > 0) {
                 var layout = std.mem.zeroes(c.ot_scene_layout);
                 layout.struct_size = @sizeOf(c.ot_scene_layout);
@@ -1284,6 +1457,67 @@ const AbiModel = struct {
                 if (model.environment(arena, "MODEL_SEED") != null) std.debug.print("frame:\n{s}\nfresh twin:\n{s}\n", .{ frame.text, want.text });
                 if (model.fail("P6 frame equals a fresh twin's", step)) |failure| return failure;
             }
+            s.shown = frame;
+            return null;
+        }
+
+        /// (c) through the ABI. A fresh doc of the source and "\n" lists the blocks the host
+        /// holds, kinds and parents equal, and each prose leaf's display only grows (P7's
+        /// comparison), but for B's exemptions: a leaf holding a backtick (with math, `$` or
+        /// `\(`), a `]:` in P7's definition window (it may complete a definition), and a completed
+        /// line that starts display math (it switches once, at its end). A pending line no block
+        /// reaches past its start is held (it shows nothing new) and passes.
+        fn layoutAgrees(s: *State, arena: std.mem.Allocator, source: []const u8, line_start: usize) !bool {
+            const known = s.mirror.blocks.items;
+            if (line_start == source.len or source[source.len - 1] == '\r') return true;
+            var laid_out = false;
+            for (known) |block| laid_out = laid_out or block.source_end_byte > line_start;
+            if (!laid_out) return true;
+            model.count("(c) pending layouts compared");
+            const whole = try std.mem.concat(arena, u8, &.{ source, "\n" });
+            var options = s.set.options(s.twin.style);
+            try expectOk(md.ot_markdown_create(s.twin.context, &options, &s.twin.doc));
+            defer expectOk(md.ot_markdown_destroy(s.twin.context, &s.twin.doc)) catch unreachable;
+            _ = try s.twin.append(whole);
+            const exact = try s.twin.changes(arena);
+            for (exact) |block| {
+                if (block.flags & c.OT_MD_BLOCK_MATH != 0 and block.source_start_byte >= line_start) return true;
+            }
+            if (exact.len != known.len) return false;
+            const math = s.set.flags & c.OT_MD_MATH != 0;
+            const defines = std.mem.indexOf(u8, source[s.drawn.?.open_from..], "]:") != null;
+            for (known, exact, s.mirror.leaves.items) |a, b, leaf| {
+                if (a.kind != b.kind or a.parent_index != b.parent_index) return false;
+                if (defines or !(a.kind == c.OT_MD_PARAGRAPH or a.kind == c.OT_MD_HEADING or a.kind == c.OT_MD_TABLE_CELL)) continue;
+                if (holdsCode(source[a.source_start_byte..@min(source.len, a.source_end_byte)], math)) continue;
+                const completed = try s.twin.readLeaf(arena, b.index);
+                if (!markdown_test.framesGrow(leaf.?.bytes, completed.bytes, math)) return false;
+            }
+            return true;
+        }
+
+        /// P19: an input change shows in the next frame. A frame that repaints only what
+        /// changed since the last presented one equals a full repaint; a call that changes
+        /// nothing (`changes` null) repaints no row.
+        fn shows(s: *State, arena: std.mem.Allocator, changes: ?[]const u8, step: usize) !?model.Failure {
+            const kind = changes orelse {
+                const frame = try Frame.present(&s.f, arena, true, false);
+                var stats = std.mem.zeroes(c.ot_scene_stats);
+                stats.struct_size = @sizeOf(c.ot_scene_stats);
+                stats.abi_version = c.OT_CONTEXT_ABI_VERSION;
+                try expectOk(abi.ot_scene_get_stats(s.f.context, &s.f.session, &stats));
+                model.count("P19 calls that change nothing");
+                if (stats.damage_rows != 0 or stats.full_path_reasons != 0 or (s.shown != null and !frame.sameCells(s.shown.?))) {
+                    if (model.fail("P19 a call that changes nothing repaints nothing", step)) |failure| return failure;
+                }
+                s.shown = frame;
+                return null;
+            };
+            const retained = try Frame.present(&s.f, arena, false, false);
+            const full = try Frame.present(&s.f, arena, true, false);
+            if (s.shown) |shown| if (!shown.sameCells(full)) model.count(kind);
+            if (!retained.sameCells(full)) if (model.fail("P19 an input change shows in the next frame", step)) |failure| return failure;
+            s.shown = full;
             return null;
         }
 
@@ -1337,12 +1571,13 @@ const AbiModel = struct {
         var commands: std.ArrayListUnmanaged(Command) = .empty;
         try commands.append(arena, .{ .options = random.uintLessThan(u8, option_sets.len) });
         while (commands.items.len < steps) {
-            const roll = random.uintLessThan(u8, 16);
+            const roll = random.uintLessThan(u8, 17);
             try commands.append(arena, switch (roll) {
                 0 => .finish,
                 1 => .{ .set = random.uintAtMost(u16, 1000) },
                 2 => .{ .options = random.uintLessThan(u8, option_sets.len) },
                 3 => .{ .reject = random.uintLessThan(u8, 4) },
+                4 => .{ .theme = random.uintLessThan(u8, 6) },
                 else => append: {
                     // Half the appends one piece, as a stream sends them; the rest two to four.
                     var bytes: std.ArrayListUnmanaged(u8) = .empty;
@@ -1393,6 +1628,7 @@ const AbiModel = struct {
                 2 => "unknown flags",
                 else => "17 filter items",
             }}) catch {},
+            .theme => |n| if (n % 2 == 1) writer.writeAll("swap the style") catch {} else writer.print("register markup.strong with foreground {d}", .{9 + n / 2 % 3}) catch {},
         }
     }
 
@@ -1433,7 +1669,25 @@ const AbiModel = struct {
                 },
                 .reject => |kind| {
                     if (try s.reject(arena, kind, step)) |failure| return failure;
+                    // A lowered source limit parses the source again.
+                    if (kind == 1) s.appended = false;
+                    if (try s.shows(arena, null, step)) |failure| return failure;
                     continue;
+                },
+                .theme => |n| {
+                    s.host.options_changed = true;
+                    s.mirror.restyled = true;
+                    if (n % 2 == 1) {
+                        model.count("theme: style swap");
+                        for ([_]*Fixture{ &s.f, &s.twin }) |fixture| std.mem.swap(c.ot_handle, &fixture.style, &fixture.other);
+                        var options = s.set.options(s.f.style);
+                        try expectOk(md.ot_markdown_set_options(s.f.context, &s.f.doc, &options, &result));
+                    } else {
+                        model.count("theme: style edit");
+                        const fg: [4]u16 = .{ 9 + n / 2 % 3, 0, 0, 255 };
+                        for ([_]*Fixture{ &s.f, &s.twin }) |fixture| try fixture.register("markup.strong", 1, fg);
+                        result = s.last;
+                    }
                 },
                 .read => |kind| {
                     var count: u32 = 0;
@@ -1448,14 +1702,28 @@ const AbiModel = struct {
                         const untouched = std.mem.allEqual(u8, std.mem.sliceAsBytes(blocks), 0xAA);
                         if (!untouched or again != count) if (model.fail("P5 a short read acknowledges nothing", step)) |failure| return failure;
                     }
-                    if (kind == 2) if (try s.read(arena, step)) |failure| return failure;
+                    if (kind == 2) {
+                        if (try s.read(arena, step)) |failure| return failure;
+                    } else if (try s.shows(arena, null, step)) |failure| return failure;
                     continue;
                 },
             }
+            s.appended = command == .append;
+            if (command == .options) s.drawn = null;
+            const kind: []const u8 = switch (command) {
+                .append => "P19 new frame after append",
+                .finish => "P19 new frame after finish",
+                .set => "P19 new frame after set",
+                .options => "P19 new frame after options",
+                .theme => "P19 new frame after a theme change",
+                .read, .reject => unreachable,
+            };
+            if (try s.shows(arena, kind, step)) |failure| return failure;
             s.last = .{ .changed_block_count = result.changed_block_count, .committed_top_level_count = result.committed_top_level_count, .removed_from_index = result.removed_from_index };
             if (fresh_parse) {
                 s.committed = 0;
                 s.closed = null;
+                s.drawn = null;
             }
             // P4: the committed count only grows, but for a fresh parse.
             if (result.committed_top_level_count < s.committed) if (model.fail("P4 committed count monotone", step)) |failure| return failure;
@@ -1465,7 +1733,7 @@ const AbiModel = struct {
     }
 };
 
-test "Markdown ABI model: append, set, finish, options, reads and rejections keep P1-P4', P6, P14 and P18" {
+test "Markdown ABI model: append, set, finish, options, themes, reads and rejections keep P1-P4', P6, P7, P14, P18, P19 and (c)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var abi_model: AbiModel = .{};
@@ -1474,6 +1742,19 @@ test "Markdown ABI model: append, set, finish, options, reads and rejections kee
     for ([_][]const AbiCommand{
         &.{ .{ .append = "$_" }, .{ .read = 2 }, .{ .append = "x" }, .{ .read = 2 }, .{ .append = "_" }, .{ .read = 2 }, .finish, .{ .read = 2 } },
         &.{ .{ .append = "$_" }, .{ .read = 2 }, .{ .append = "](/u)_```\n" }, .{ .append = "@" }, .{ .read = 2 } },
+        // P19 on nodes the doc writes: a style edit, a style swap and a math option change each
+        // repaint them before the host reads anything.
+        &.{ .{ .options = 3 }, .{ .append = "# **h** $x$\n" }, .{ .read = 2 }, .{ .theme = 0 }, .{ .theme = 1 }, .{ .options = 7 }, .{ .read = 2 } },
+        // P7: a pending line's pipes are held, since the next line may make it a table header
+        // whose frame draws no `|`.
+        &.{ .{ .append = "x |" }, .{ .read = 2 }, .{ .append = " y |\n| --- | --- |\n" }, .{ .read = 2 } },
+        // P7's definition exemption: a paragraph whose last line holds a pipe decides its leading
+        // definition only when it closes, two lines after the definition's own line.
+        &.{ .{ .append = "[x][x](\n  \n[x]: /u\n\t|\n" }, .{ .read = 2 }, .{ .append = "```\n" }, .{ .read = 2 } },
+        // The same paragraph ended by a pending heading is listed closed; its definition is still in the window.
+        &.{ .{ .append = "[x][x](\n  \n[x]: /u\n\t|\n" }, .{ .read = 2 }, .{ .append = "# h" }, .{ .read = 2 }, .{ .append = "\n" }, .{ .read = 2 } },
+        // P7: a `]:` in an earlier list item opens no definition window (only paragraphs hold them).
+        &.{ .{ .append = "- a]: b\n- c\n- x |" }, .{ .read = 2 }, .{ .append = " y |\n  | --- | --- |\n" }, .{ .read = 2 } },
     }) |word| {
         if (try abi_model.run(arena_state.allocator(), word)) |failure| {
             std.debug.print("{s} at call {d}\n", .{ failure.property, failure.step });
