@@ -139,6 +139,7 @@ fn shrink(comptime Context: type, context: *Context, arena: std.mem.Allocator, i
         simpler: while (true) {
             const saved = command.*;
             for (try context.simplify(arena, saved)) |candidate| {
+                if (std.meta.eql(candidate, saved)) continue;
                 command.* = candidate;
                 if (try failsWith(Context, context, arena, result, identity)) continue :simpler;
             }
