@@ -1153,7 +1153,8 @@ pub const EditBuffer = struct {
     /// to its end. Each steps over one chip; a move ends outside every mark.
     pub fn moveAtomic(self: *EditBuffer, right: bool) !void {
         const c = self.cursor.offset;
-        const mark = if (right) self.oldestAtomic(c + 1, c, std.math.maxInt(u32)) else if (c > 0) self.oldestAtomic(c - 1, 0, c) else null;
+        const max = std.math.maxInt(u32);
+        const mark = if (right) self.oldestAtomic(c, c, max) orelse self.oldestAtomic(c + 1, c, max) else if (c > 0) self.oldestAtomic(c - 1, 0, c) else null;
         if (mark) |m| {
             try self.setCursorByOffset(if (right) m.end else self.unitBefore(m.start));
         } else if (right) self.moveRight() else self.moveLeft();
