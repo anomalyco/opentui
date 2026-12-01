@@ -389,7 +389,7 @@
     [
       "DA1 without Sixel inside tmux",
       ["\u001b[?1;2c"],
-      ["-sixel"],
+      ["-sixel", "+focus_tracking"],
       { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
     ],
     [

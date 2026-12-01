@@ -187,6 +187,8 @@ const Host = struct {
                     try expectOk(ot.ot_session_read_output(self.context, &self.session, &bytes, bytes.len, &ticket));
                     const set = std.mem.findLast(u8, bytes[0..ticket.byte_count], "\x1b[?1004h");
                     const reset = std.mem.findLast(u8, bytes[0..ticket.byte_count], "\x1b[?1004l");
+                    // A reset is only owed for a mode the session turned on.
+                    if (reset) |at| if (!self.focus_mode and (set == null or at < set.?)) return error.FocusResetWhileOff;
                     if (set != null or reset != null) self.focus_mode = reset == null or (set != null and set.? > reset.?);
                     try expectOk(ot.ot_session_complete_output(self.context, &self.session, &ticket, 1));
                 },
