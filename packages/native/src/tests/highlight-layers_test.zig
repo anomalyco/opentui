@@ -26,6 +26,8 @@ const editor_abi = @import("../context-editor-abi.zig");
 const text_abi = @import("../context-text-abi.zig");
 const context_mod = @import("../context.zig");
 const Value = std.json.Value;
+const harness = @import("model.zig");
+const markdown_abi = @import("markdown_abi_test.zig");
 
 const red = ansi.rgbColor(255, 0, 0, 255);
 const green = ansi.rgbColor(0, 255, 0, 255);
@@ -1401,6 +1403,239 @@ test "layers: a layer set during an update reply takes the same rounds on text a
         status.* = abi.ot_scene_frame_step_with_geometry(handle, &id, &output, &options, null, 0, &output, &geometry);
     }
     try testing.expectEqual(statuses[0], statuses[1]);
+}
+
+// P19 through the C ABI: every input change to a highlighted buffer shows in the next frame.
+// After each accepted call a frame that repaints only what changed since the last presented
+// one equals a full repaint; after a rejected call the next frame repaints no row. Each list
+// runs on a text buffer drawn by a text view node and on an edit buffer drawn by an editor.
+const LayerScene = struct {
+    pub const Command = union(enum) {
+        /// set_layer of layer_ids[layer] over thousandths of the text, with up to 4 runs.
+        set_layer: struct { layer: u8, from: u16, to: u16, runs: [4][2]u16, count: u8, group_set: u8 },
+        /// set_layer with a run that ends before it starts: rejected.
+        reject,
+        /// The CLEAR_ALL highlight operation.
+        clear_all,
+        /// set_text of the text and a piece (the layers empty); a text buffer appends instead.
+        add: u8,
+        /// Registers name n % 3 again with foreground n in the bound style.
+        theme: u8,
+        /// Binds the other style.
+        swap,
+        /// set_defaults with foreground n.
+        defaults: u8,
+    };
+
+    const layer_ids = [_]u32{ 1, 2, 3, 4, 5 };
+    /// A rejected text or edit buffer call moves its views' paint epoch before it validates
+    /// (Editor.checkMutable), so the next frame repaints the view's rows, cells unchanged. Set
+    /// false once fixed: the fixed row below then checks it.
+    const rejected_call_repaints = true;
+    const names = [_][]const u8{ "a", "b", "c" };
+    const pieces = [_][]const u8{ "let x", " = 1", "\n", "word ", "\tz" };
+
+    pub fn generate(_: *LayerScene, arena: std.mem.Allocator, random: std.Random, steps: usize) ![]Command {
+        const commands = try arena.alloc(Command, steps);
+        for (commands) |*command| command.* = switch (random.uintLessThan(u8, 16)) {
+            0...6 => layer: {
+                var runs: [4][2]u16 = undefined;
+                for (&runs) |*pair| pair.* = .{ random.uintAtMost(u16, 1000), random.uintAtMost(u16, 1000) };
+                break :layer .{ .set_layer = .{ .layer = random.uintLessThan(u8, layer_ids.len), .from = random.uintAtMost(u16, 1000), .to = random.uintAtMost(u16, 1000), .runs = runs, .count = random.uintAtMost(u8, 4), .group_set = random.uintLessThan(u8, 3) } };
+            },
+            7 => .reject,
+            8 => .clear_all,
+            9, 10 => .{ .add = random.uintLessThan(u8, pieces.len) },
+            11, 12 => .{ .theme = random.int(u8) },
+            13 => .swap,
+            else => .{ .defaults = random.int(u8) },
+        };
+        return commands;
+    }
+
+    pub fn simplify(_: *LayerScene, _: std.mem.Allocator, _: Command) ![]const Command {
+        return &.{};
+    }
+
+    pub fn format(_: *LayerScene, command: Command, writer: *std.Io.Writer) void {
+        writer.print("{any}", .{command}) catch {};
+    }
+
+    pub fn run(self: *LayerScene, arena: std.mem.Allocator, commands: []const Command) !?harness.Failure {
+        if (try self.runOn(arena, commands, true)) |failure| return failure;
+        return self.runOn(arena, commands, false);
+    }
+
+    fn runOn(_: *LayerScene, arena: std.mem.Allocator, commands: []const Command, on_text: bool) !?harness.Failure {
+        var screen: Screen = undefined;
+        try screen.init(on_text);
+        defer screen.deinit();
+        var shown: markdown_abi.Frame = try markdown_abi.Frame.present(&screen, arena, true, false);
+        for (commands, 0..) |command, step| {
+            harness.count(@tagName(command));
+            const text = try screen.text(arena, on_text);
+            const status: c.ot_status = switch (command) {
+                .set_layer => |set| layer: {
+                    // Sorted, non-overlapping runs inside [start, end): every byte is a boundary.
+                    const start = text.len * set.from / 1000;
+                    const end = @max(start, text.len * set.to / 1000);
+                    var points: [8]usize = undefined;
+                    for (set.runs[0..set.count], 0..) |pair, i| points[2 * i ..][0..2].* = .{ start + (end - start) * pair[0] / 1000, start + (end - start) * pair[1] / 1000 };
+                    std.mem.sort(usize, points[0 .. 2 * set.count], {}, std.sort.asc(usize));
+                    var runs: [4]c.ot_highlight_run = undefined;
+                    var count: u32 = 0;
+                    for (0..set.count) |i| {
+                        if (points[2 * i] == points[2 * i + 1]) continue;
+                        runs[count] = .{ .start_byte = @intCast(points[2 * i]), .end_byte = @intCast(points[2 * i + 1]), .group_set = screen.group_sets[set.group_set] };
+                        count += 1;
+                    }
+                    break :layer Calls.setLayer(screen.context, on_text, &screen.buffer, layer_ids[set.layer], @intCast(start), @intCast(end), &runs, count);
+                },
+                .reject => Calls.setLayer(screen.context, on_text, &screen.buffer, 1, 0, @intCast(text.len), &.{.{ .start_byte = 1, .end_byte = 0, .group_set = screen.group_sets[0] }}, 1),
+                .clear_all => Calls.highlight(screen.context, on_text, &screen.buffer, c.OT_EDIT_HIGHLIGHT_CLEAR_ALL),
+                .add => |n| if (on_text)
+                    text_abi.ot_text_buffer_append(screen.context, &screen.buffer, pieces[n].ptr, @intCast(pieces[n].len))
+                else
+                    Calls.setText(screen.context, on_text, &screen.buffer, try std.mem.concat(arena, u8, &.{ text, pieces[n] })),
+                .theme => |n| screen.register(screen.styles[0], names[n % 3], n),
+                .swap => swap: {
+                    std.mem.swap(c.ot_handle, &screen.styles[0], &screen.styles[1]);
+                    break :swap if (on_text) text_abi.ot_text_buffer_set_syntax_style(screen.context, &screen.buffer, &screen.styles[0]) else abi.ot_edit_buffer_set_syntax_style(screen.context, &screen.buffer, &screen.styles[0]);
+                },
+                .defaults => |n| defaults: {
+                    var style = std.mem.zeroes(c.ot_editor_style);
+                    style.struct_size = @sizeOf(c.ot_editor_style);
+                    style.abi_version = c.OT_CONTEXT_ABI_VERSION;
+                    style.flags = c.OT_EDITOR_STYLE_FOREGROUND;
+                    style.foreground = .{ n, 255 - n, 0, 255 };
+                    break :defaults if (on_text) text_abi.ot_text_buffer_set_defaults(screen.context, &screen.buffer, 1, &style) else editor_abi.ot_edit_buffer_set_defaults(screen.context, &screen.buffer, 1, &style);
+                },
+            };
+            if (status != c.OT_OK) {
+                // A rejected call (a bad run, or a fifth layer) changes nothing on screen.
+                if (status != c.OT_INVALID_ARGUMENT and status != c.OT_OBJECT_LIMIT) return error.UnexpectedStatus;
+                harness.count("P19 rejected calls");
+                const frame = try markdown_abi.Frame.present(&screen, arena, true, false);
+                var stats = std.mem.zeroes(c.ot_scene_stats);
+                stats.struct_size = @sizeOf(c.ot_scene_stats);
+                stats.abi_version = c.OT_CONTEXT_ABI_VERSION;
+                try testing.expectEqual(c.OT_OK, abi.ot_scene_get_stats(screen.context, &screen.session, &stats));
+                // Known defect: a rejected call repaints the view's rows (same cells), since the
+                // view's paint epoch moves before the call is validated (rejected_call_repaints).
+                if (stats.damage_rows != 0) harness.count("P19 rejected calls that repaint (known)");
+                if ((stats.damage_rows != 0 and !rejected_call_repaints) or stats.full_path_reasons != 0 or !frame.sameCells(shown)) {
+                    if (harness.fail("P19 a call that changes nothing repaints nothing", step)) |failure| return failure;
+                }
+                shown = frame;
+                continue;
+            }
+            const retained = try markdown_abi.Frame.present(&screen, arena, false, false);
+            const full = try markdown_abi.Frame.present(&screen, arena, true, false);
+            if (!shown.sameCells(full)) harness.count(switch (command) {
+                .set_layer => "P19 new frame after set_layer",
+                .clear_all => "P19 new frame after clear_all",
+                .add => "P19 new frame after add",
+                .theme => "P19 new frame after theme",
+                .swap => "P19 new frame after swap",
+                .defaults => "P19 new frame after defaults",
+                .reject => unreachable,
+            });
+            if (!retained.sameCells(full)) if (harness.fail("P19 an input change shows in the next frame", step)) |failure| return failure;
+            shown = full;
+        }
+        return null;
+    }
+
+    /// A session with one text view or editor node over a highlighted buffer, two styles
+    /// that give the names different colours, and a buffer the frames are copied into.
+    const Screen = struct {
+        context: *abi.ContextHandle,
+        session: c.ot_handle,
+        copy: c.ot_handle,
+        buffer: c.ot_handle,
+        styles: [2]c.ot_handle,
+        group_sets: [3]u32,
+
+        fn init(self: *Screen, on_text: bool) !void {
+            self.context = try abi.createTestContext(.{ .object_capacity = 16, .render_cells_max = 240 });
+            errdefer _ = abi.ot_context_destroy(self.context);
+            const ok = struct {
+                fn ok(status: c.ot_status) !void {
+                    try testing.expectEqual(c.OT_OK, status);
+                }
+            }.ok;
+            const session = try self.context.core.createSession(.{});
+            try self.context.core.attachSessionRenderer(session, 20, 12, .{ .remote_mode = .remote });
+            self.session = abi.handleToC(session);
+            var root: c.ot_handle = undefined;
+            var node: c.ot_handle = undefined;
+            try ok(abi.ot_scene_create_node(self.context, &self.session, c.OT_SCENE_ROOT, 1, &root));
+            try ok(abi.ot_scene_create_node(self.context, &self.session, if (on_text) c.OT_SCENE_TEXT_VIEW else c.OT_SCENE_EDITOR, 2, &node));
+            try ok(abi.ot_scene_move_node(self.context, &node, &root, 0));
+            var options = std.mem.zeroes(c.ot_buffer_options);
+            options.struct_size = @sizeOf(c.ot_buffer_options);
+            options.abi_version = c.OT_CONTEXT_ABI_VERSION;
+            options.width = 20;
+            options.height = 12;
+            try ok(abi.ot_buffer_create(self.context, &options, &self.copy));
+            var buffer_options = std.mem.zeroes(c.ot_edit_buffer_options);
+            buffer_options.struct_size = @sizeOf(c.ot_edit_buffer_options);
+            buffer_options.abi_version = c.OT_CONTEXT_ABI_VERSION;
+            var view: c.ot_handle = undefined;
+            if (on_text) {
+                try ok(text_abi.ot_text_buffer_create(self.context, &buffer_options, &self.buffer));
+                try ok(text_abi.ot_text_buffer_view_create(self.context, &self.buffer, &view));
+                try ok(text_abi.ot_scene_set_text_view(self.context, &node, &view));
+            } else {
+                try ok(abi.ot_edit_buffer_create(self.context, &buffer_options, &self.buffer));
+                try ok(abi.ot_editor_view_create(self.context, &self.buffer, 20, 12, &view));
+                try ok(abi.ot_scene_set_editor_view(self.context, &node, &view));
+            }
+            for (&self.styles, 0..) |*style, shift| {
+                try ok(abi.ot_syntax_style_create(self.context, style));
+                for (names, 0..) |name, i| try ok(self.register(style.*, name, @intCast(40 * i + shift)));
+            }
+            for (&self.group_sets, names) |*id, name| try ok(abi.ot_context_group_set(self.context, name.ptr, 1, &.{1}, 1, id));
+            try ok(if (on_text) text_abi.ot_text_buffer_set_syntax_style(self.context, &self.buffer, &self.styles[0]) else abi.ot_edit_buffer_set_syntax_style(self.context, &self.buffer, &self.styles[0]));
+            try ok(Calls.setText(self.context, on_text, &self.buffer, "let x = 1\nfoo bar\n\tbaz"));
+        }
+
+        fn deinit(self: *Screen) void {
+            testing.expectEqual(c.OT_OK, abi.ot_context_destroy(self.context)) catch unreachable;
+        }
+
+        fn text(self: *Screen, arena: std.mem.Allocator, on_text: bool) ![]const u8 {
+            var empty: [0]u8 = .{};
+            var count: u32 = 0;
+            try testing.expectEqual(c.OT_OK, Calls.getText(self.context, on_text, &self.buffer, &empty, &count));
+            const bytes = try arena.alloc(u8, count);
+            if (count > 0) try testing.expectEqual(c.OT_OK, Calls.getText(self.context, on_text, &self.buffer, bytes, &count));
+            return bytes;
+        }
+
+        fn register(self: *Screen, style: c.ot_handle, name: []const u8, fg: u8) c.ot_status {
+            var definition = std.mem.zeroes(c.ot_editor_style);
+            definition.struct_size = @sizeOf(c.ot_editor_style);
+            definition.abi_version = c.OT_CONTEXT_ABI_VERSION;
+            definition.flags = c.OT_EDITOR_STYLE_FOREGROUND;
+            definition.foreground = .{ fg, 0, 255 - fg, 255 };
+            var id: u32 = 0;
+            return editor_abi.ot_syntax_style_register(self.context, &style, name.ptr, @intCast(name.len), &definition, &id);
+        }
+    };
+};
+
+test "layers: P19 an input change to a highlighted buffer shows in the next frame (seeded)" {
+    var scene: LayerScene = .{};
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    // A rejected call alone (rejected_call_repaints).
+    if (try scene.run(arena_state.allocator(), &.{.reject})) |failure| {
+        std.debug.print("{s} at call {d}\n", .{ failure.property, failure.step });
+        return error.ModelFailure;
+    }
+    // CI: 64 seeds of 32 calls, each on both buffers.
+    try harness.check(LayerScene, &scene, .{ .seeds = 64, .steps = 32 });
 }
 
 // Invariant 3: one layer of k runs, or k mutually overlapping records, on one line costs one

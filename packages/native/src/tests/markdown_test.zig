@@ -241,8 +241,28 @@ fn streamAgreesParts(arena: std.mem.Allocator, name: []const u8, parts: []const 
 /// `- ` and right-aligned ` 1. ` markers, box-drawn tables sized to their cells, and a link's
 /// target after its text. Only what the frame rows use; a test instrument, not M3's renderer.
 pub fn renderFrame(arena: std.mem.Allocator, doc: *const Doc) ![]const u8 {
+    const blocks = try arena.alloc(FrameBlock, doc.blocks.items.len);
+    for (blocks, doc.blocks.items) |*out, b| out.* = .{ .kind = b.kind, .parent = b.parent_index, .open = b.flags.open, .tight = b.flags.tight, .blank_after = b.flags.blank_after, .ordered = b.flags.ordered, .start = b.payload[0] };
+    return renderBlocks(arena, blocks, DocLeaves{ .doc = doc });
+}
+
+/// What renderFrame reads of a block: a host learns the same from read_changes.
+pub const FrameBlock = struct { kind: markdown.Kind, parent: u32, open: bool, tight: bool, blank_after: bool, ordered: bool, start: u32 };
+
+const DocLeaves = struct {
+    doc: *const Doc,
+
+    fn leaf(self: DocLeaves, arena: std.mem.Allocator, index: u32) !struct { bytes: []const u8, chunks: []const markdown.Chunk, urls: []const u8 } {
+        const l = try self.doc.readLeaf(arena, index);
+        return .{ .bytes = l.bytes.items, .chunks = l.chunks.items, .urls = l.urls.items };
+    }
+};
+
+/// renderFrame of `blocks`, each leaf read with `leaves.leaf(arena, index)`: its display bytes,
+/// chunks and URLs, as read_leaf gives them.
+pub fn renderBlocks(arena: std.mem.Allocator, blocks: []const FrameBlock, leaves: anytype) ![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
-    try frameChildren(arena, doc, markdown.none, "\n\n", &out);
+    try frameChildren(arena, blocks, leaves, markdown.none, "\n\n", &out);
     // Trailing spaces on each line, and trailing blank lines, are not drawn.
     var trimmed: std.ArrayListUnmanaged(u8) = .empty;
     var lines = std.mem.splitScalar(u8, out.items, '\n');
@@ -274,11 +294,11 @@ fn trimSpaceEnd(line: []const u8) []const u8 {
     return line[0..end];
 }
 
-fn frameChildren(arena: std.mem.Allocator, doc: *const Doc, parent: u32, separator: []const u8, out: *std.ArrayListUnmanaged(u8)) anyerror!void {
+fn frameChildren(arena: std.mem.Allocator, blocks: []const FrameBlock, leaves: anytype, parent: u32, separator: []const u8, out: *std.ArrayListUnmanaged(u8)) anyerror!void {
     var number: u32 = 0;
-    for (doc.blocks.items, 0..) |b, i| {
-        if (b.parent_index != parent) continue;
-        const text = try frameBlock(arena, doc, @intCast(i), number);
+    for (blocks, 0..) |b, i| {
+        if (b.parent != parent) continue;
+        const text = try frameBlock(arena, blocks, leaves, @intCast(i), number);
         number += 1;
         if (text.len == 0) continue;
         if (out.items.len > 0) try out.appendSlice(arena, separator);
@@ -286,32 +306,32 @@ fn frameChildren(arena: std.mem.Allocator, doc: *const Doc, parent: u32, separat
     }
 }
 
-fn frameBlock(arena: std.mem.Allocator, doc: *const Doc, index: u32, position: u32) ![]const u8 {
-    const b = doc.blocks.items[index];
+fn frameBlock(arena: std.mem.Allocator, blocks: []const FrameBlock, leaves: anytype, index: u32, position: u32) ![]const u8 {
+    const b = blocks[index];
     var out: std.ArrayListUnmanaged(u8) = .empty;
     switch (b.kind) {
-        .paragraph, .heading => try frameLeaf(arena, doc, index, &out),
+        .paragraph, .heading => try frameLeaf(arena, leaves, index, &out),
         .code, .html => {
-            const leaf = try doc.readLeaf(arena, index);
-            try out.appendSlice(arena, std.mem.trimEnd(u8, leaf.bytes.items, "\n"));
+            const leaf = try leaves.leaf(arena, index);
+            try out.appendSlice(arena, std.mem.trimEnd(u8, leaf.bytes, "\n"));
         },
         .rule => try out.appendSlice(arena, "───"),
-        .quote => try frameChildren(arena, doc, index, "\n\n", &out),
+        .quote => try frameChildren(arena, blocks, leaves, index, "\n\n", &out),
         .list => {
-            var tight = b.flags.tight;
-            if (b.flags.open) {
+            var tight = b.tight;
+            if (b.open) {
                 tight = true;
-                for (doc.blocks.items) |child| {
-                    if (child.parent_index == index and child.flags.blank_after) tight = false;
+                for (blocks) |child| {
+                    if (child.parent == index and child.blank_after) tight = false;
                 }
             }
-            try frameChildren(arena, doc, index, if (tight) "\n" else "\n\n", &out);
+            try frameChildren(arena, blocks, leaves, index, if (tight) "\n" else "\n\n", &out);
         },
         .item => {
-            const list = doc.blocks.items[b.parent_index];
-            const marker = if (list.flags.ordered) try std.fmt.allocPrint(arena, "{d: >2}. ", .{list.payload[0] + position}) else "- ";
+            const list = blocks[b.parent];
+            const marker = if (list.ordered) try std.fmt.allocPrint(arena, "{d: >2}. ", .{list.start + position}) else "- ";
             var body: std.ArrayListUnmanaged(u8) = .empty;
-            try frameChildren(arena, doc, index, "\n\n", &body);
+            try frameChildren(arena, blocks, leaves, index, "\n\n", &body);
             var lines = std.mem.splitScalar(u8, body.items, '\n');
             var first = true;
             while (lines.next()) |line| {
@@ -321,21 +341,21 @@ fn frameBlock(arena: std.mem.Allocator, doc: *const Doc, index: u32, position: u
                 first = false;
             }
         },
-        .table => try frameTable(arena, doc, index, &out),
+        .table => try frameTable(arena, blocks, leaves, index, &out),
         .table_row, .table_cell => unreachable,
     }
     return out.items;
 }
 
 /// A prose leaf's text, each link's target after it.
-fn frameLeaf(arena: std.mem.Allocator, doc: *const Doc, index: u32, out: *std.ArrayListUnmanaged(u8)) !void {
-    const leaf = try doc.readLeaf(arena, index);
+fn frameLeaf(arena: std.mem.Allocator, leaves: anytype, index: u32, out: *std.ArrayListUnmanaged(u8)) !void {
+    const leaf = try leaves.leaf(arena, index);
     var at: usize = 0;
-    for (leaf.chunks.items, 0..) |chunk, n| {
-        try out.appendSlice(arena, leaf.bytes.items[at .. at + chunk.byte_count]);
+    for (leaf.chunks, 0..) |chunk, n| {
+        try out.appendSlice(arena, leaf.bytes[at .. at + chunk.byte_count]);
         at += chunk.byte_count;
-        const url = leaf.urls.items[chunk.link_offset .. chunk.link_offset + chunk.link_byte_count];
-        const next_same = n + 1 < leaf.chunks.items.len and leaf.chunks.items[n + 1].link_byte_count == chunk.link_byte_count and leaf.chunks.items[n + 1].link_offset == chunk.link_offset;
+        const url = leaf.urls[chunk.link_offset .. chunk.link_offset + chunk.link_byte_count];
+        const next_same = n + 1 < leaf.chunks.len and leaf.chunks[n + 1].link_byte_count == chunk.link_byte_count and leaf.chunks[n + 1].link_offset == chunk.link_offset;
         if (url.len > 0 and !next_same) try out.print(arena, " ({s})", .{url});
     }
 }
@@ -346,16 +366,16 @@ fn blanks(arena: std.mem.Allocator, count: usize) ![]const u8 {
     return bytes;
 }
 
-fn frameTable(arena: std.mem.Allocator, doc: *const Doc, index: u32, out: *std.ArrayListUnmanaged(u8)) !void {
+fn frameTable(arena: std.mem.Allocator, blocks: []const FrameBlock, leaves: anytype, index: u32, out: *std.ArrayListUnmanaged(u8)) !void {
     var rows: std.ArrayListUnmanaged([]const []const u8) = .empty;
     var widths: std.ArrayListUnmanaged(usize) = .empty;
-    for (doc.blocks.items, 0..) |row, r| {
-        if (row.parent_index != index) continue;
+    for (blocks, 0..) |row, r| {
+        if (row.parent != index) continue;
         var cells: std.ArrayListUnmanaged([]const u8) = .empty;
-        for (doc.blocks.items, 0..) |cell, c| {
-            if (cell.parent_index != r) continue;
+        for (blocks, 0..) |cell, c| {
+            if (cell.parent != r) continue;
             var cell_text: std.ArrayListUnmanaged(u8) = .empty;
-            try frameLeaf(arena, doc, @intCast(c), &cell_text);
+            try frameLeaf(arena, leaves, @intCast(c), &cell_text);
             const text = cell_text.items;
             if (cells.items.len >= widths.items.len) try widths.append(arena, 0);
             widths.items[cells.items.len] = @max(widths.items[cells.items.len], try std.unicode.utf8CountCodepoints(text));
@@ -1630,7 +1650,7 @@ fn p7Exempt(doc: *const Doc) P7Exempt {
 /// resolves), an autolink's drawn target (a link that resolves around it takes it: links do not
 /// nest; its text stays drawn), and math delimiters (`$`, and with math on `\(` and `\)`,
 /// concealed when math closes).
-fn framesGrow(previous: []const u8, next: []const u8, math: bool) bool {
+pub fn framesGrow(previous: []const u8, next: []const u8, math: bool) bool {
     var at: usize = 0;
     var i: usize = 0;
     while (i < previous.len) : (i += 1) {
