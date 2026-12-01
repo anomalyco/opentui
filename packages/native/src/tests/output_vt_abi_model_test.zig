@@ -1,11 +1,12 @@
 //! The output path through the C ABI alone, so the same model can later check another library
-//! that exports opentui.h. A seeded script draws cells into an offscreen buffer, moves the cursor, resizes,
-//! switches between the main screen, the alternate screen and a split footer, writes lines into
-//! split scrollback, and presents frames. Two Sessions run the script: a candidate that encodes
-//! frames incrementally and a reference that forces every frame to repaint in full. Each feeds
-//! its bytes to a Ghostty VT. After every frame both VTs show the frame's cells, at the colour
-//! depth the Session writes for, and its cursor; the main screen's history holds the lines that
-//! split mode scrolled away; and the two VTs agree.
+//! that exports opentui.h. A seeded script draws cells into an offscreen buffer over linked scene
+//! text, moves the cursor, resizes the terminal's width and height, switches between the main
+//! screen, the alternate screen and a split footer, writes lines into split scrollback, and
+//! presents frames. Two Sessions run the script: a candidate that encodes frames incrementally
+//! and a reference that forces every frame to repaint in full. Each feeds its bytes to a Ghostty
+//! VT. After every frame both VTs show the frame's cells, at the colour depth the Session writes
+//! for, with their links, and its cursor; the main screen's history holds the lines that split
+//! mode scrolled away; and the two VTs agree.
 const std = @import("std");
 const c = @import("context_abi_c");
 const model = @import("model.zig");
@@ -27,11 +28,16 @@ const ot = struct {
     pub const ot_buffer_resize = abi.ot_buffer_resize;
     pub const ot_context_create = abi.ot_context_create;
     pub const ot_context_destroy = abi.ot_context_destroy;
+    pub const ot_context_get_link_url = abi.ot_context_get_link_url;
     pub const ot_scene_create_node = abi.ot_scene_create_node;
     pub const ot_scene_frame_commit = abi.ot_scene_frame_commit;
     pub const ot_scene_frame_copy_buffer = output.ot_scene_frame_copy_buffer;
     pub const ot_scene_frame_draw_buffer = abi.ot_scene_frame_draw_buffer;
+    pub const ot_scene_move_node = abi.ot_scene_move_node;
     pub const ot_scene_paint = abi.ot_scene_paint;
+    pub const ot_scene_set_style = abi.ot_scene_set_style;
+    pub const ot_scene_set_styled_text = abi.ot_scene_set_styled_text;
+    pub const ot_scene_set_text_options = abi.ot_scene_set_text_options;
     pub const ot_session_attach_renderer_with_env = abi.ot_session_attach_renderer_with_env;
     pub const ot_session_cancel = abi.ot_session_cancel;
     pub const ot_session_complete_output = abi.ot_session_complete_output;
@@ -49,12 +55,11 @@ const ot = struct {
 };
 
 const reference = 1;
-/// Terminal rows stay fixed: a row change moves VT history in ways only the host's transition
-/// logic (outside the library) accounts for.
-const rows: u32 = 8;
+const heights = [_]u32{ 8, 6, 11 };
 const widths = [_]u32{ 12, 16, 10 };
 const footers = [_]u32{ 2, 3 };
 const black = [4]u16{ 0, 0, 0, 255 };
+const transparent = [4]u16{ 0, 0, 0, 0 };
 
 fn rgb(r: u16, g: u16, b: u16) [4]u16 {
     return .{ r, g, b, 255 };
@@ -80,6 +85,13 @@ const lines = [_]struct { []const u8, u32 }{
     .{ "one", 3 }, .{ "two 2", 5 }, .{ "\u{754c}3", 3 }, .{ "e\u{301}4", 2 }, .{ "five55", 6 }, .{ "\u{1F600}!", 3 },
 };
 
+/// Linked scene text in two chunks, each with its own link or none: wide, combining and
+/// emoji graphemes on both sides of the boundary.
+const links = [_][2][]const u8{
+    .{ "li", "nk" }, .{ "\u{754c}", "\u{754c}x" }, .{ "ab", "\u{1F600}cd" }, .{ "e\u{301}", "\u{754c}z" },
+};
+const urls = [_][]const u8{ "https://a.example/1", "https://b.example/22" };
+
 const Depth = enum { truecolor, ansi256 };
 const Mode = enum { main, alternate, split };
 
@@ -89,6 +101,12 @@ const Op = union(enum) {
     fill: struct { x: u8, y: u8, w: u8, h: u8, bg: u8 },
     cursor: struct { x: u8, y: u8, visible: bool },
     resize: u8,
+    rows: u8,
+    /// Linked text at x, y, or only new URLs for the last linked text; a URL index past the end
+    /// leaves that chunk unlinked.
+    link: struct { x: u8, y: u8, text: u8, urls: [2]u8, moves: bool },
+    /// From split output with lines showing to the alternate screen and back, a frame on each.
+    peek,
     screen: struct { mode: Mode, footer: u8 },
     output: u8,
     frame: bool,
@@ -124,6 +142,8 @@ const Cells = struct {
     fg: [][4]u16,
     bg: [][4]u16,
     attributes: []u32,
+    /// Each cell's link URL, read through the Context.
+    urls: []?[]const u8,
 };
 
 /// The xterm palette the header defines (OT_COLOR_ANSI_n, cube and gray ramp).
@@ -199,6 +219,27 @@ fn rowText(arena: std.mem.Allocator, screen: *vt.Screen, y: usize) ![]const u8 {
     return std.mem.trimEnd(u8, text.items, " ");
 }
 
+/// The URL of the VT cell's OSC 8 link, or null.
+fn cellUrl(cell: vt.PageList.Cell) ?[]const u8 {
+    if (!cell.cell.hyperlink) return null;
+    const page = cell.node.page();
+    const id = page.lookupHyperlink(cell.cell) orelse return null;
+    return page.hyperlink_set.get(page.memory, id).uri.slice(page.memory);
+}
+
+fn sameUrl(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a != null and b != null) std.mem.eql(u8, a.?, b.?) else a == null and b == null;
+}
+
+/// Whether a screen row holds text; Ghostty trims rows without it when it loses rows.
+fn rowHasText(screen: *vt.Screen, y: u32) bool {
+    for (0..screen.pages.cols) |x| {
+        const cell = screen.pages.getCell(.{ .active = .{ .x = @intCast(x), .y = @intCast(y) } }) orelse continue;
+        if (cell.cell.hasText()) return true;
+    }
+    return false;
+}
+
 fn historyRows(screen: *vt.Screen) usize {
     return screen.pages.total_rows - screen.pages.rows;
 }
@@ -207,6 +248,8 @@ fn historyRows(screen: *vt.Screen) usize {
 const Twin = struct {
     session: c.ot_handle,
     source: c.ot_handle,
+    /// Scene text that shows through the source's transparent cells.
+    link: c.ot_handle,
     terminal: *vt.Terminal,
     stream: vt.TerminalStream,
 
@@ -232,13 +275,17 @@ const Harness = struct {
             const x = random.int(u8);
             const y = random.int(u8);
             command.* = switch (random.uintLessThan(u8, 100)) {
-                0...21 => .{ .text = .{ .x = x, .y = y, .text = random.uintLessThan(u8, texts.len), .fg = random.uintLessThan(u8, colors.len), .bg = random.uintLessThan(u8, colors.len), .attributes = random.int(u8) } },
-                22...31 => .{ .cell = .{ .x = x, .y = y, .char = random.intRangeAtMost(u8, '!', '~'), .fg = random.uintLessThan(u8, colors.len), .bg = random.uintLessThan(u8, colors.len), .attributes = random.int(u8) } },
-                32...37 => .{ .fill = .{ .x = x, .y = y, .w = random.uintLessThan(u8, 8), .h = random.uintLessThan(u8, 4), .bg = random.uintLessThan(u8, colors.len) } },
-                38...43 => .{ .cursor = .{ .x = x, .y = y, .visible = random.uintLessThan(u8, 3) != 0 } },
-                44...46 => .{ .resize = random.uintLessThan(u8, widths.len) },
-                47...54 => .{ .screen = .{ .mode = random.enumValue(Mode), .footer = random.uintLessThan(u8, footers.len) } },
-                55...69 => .{ .output = random.uintLessThan(u8, lines.len) },
+                0...18 => .{ .text = .{ .x = x, .y = y, .text = random.uintLessThan(u8, texts.len), .fg = random.uintLessThan(u8, colors.len), .bg = random.uintLessThan(u8, colors.len), .attributes = random.int(u8) } },
+                19...27 => .{ .cell = .{ .x = x, .y = y, .char = random.intRangeAtMost(u8, '!', '~'), .fg = random.uintLessThan(u8, colors.len), .bg = random.uintLessThan(u8, colors.len), .attributes = random.int(u8) } },
+                28...32 => .{ .fill = .{ .x = x, .y = y, .w = random.uintLessThan(u8, 8), .h = random.uintLessThan(u8, 4), .bg = random.uintLessThan(u8, colors.len) } },
+                33...37 => .{ .cursor = .{ .x = x, .y = y, .visible = random.uintLessThan(u8, 3) != 0 } },
+                38...40 => .{ .resize = random.uintLessThan(u8, widths.len) },
+                41...45 => .{ .rows = random.uintLessThan(u8, heights.len) },
+                // Split output lasts longer: half the switches go to split mode.
+                46...51 => .{ .screen = .{ .mode = ([_]Mode{ .main, .alternate, .split, .split })[random.uintLessThan(u8, 4)], .footer = random.uintLessThan(u8, footers.len) } },
+                52...66 => .{ .output = random.uintLessThan(u8, lines.len) },
+                67...71 => .{ .link = .{ .x = x, .y = y, .text = random.uintLessThan(u8, links.len), .urls = .{ random.uintLessThan(u8, urls.len + 1), random.uintLessThan(u8, urls.len + 1) }, .moves = random.boolean() } },
+                72...75 => .peek,
                 else => .{ .frame = random.uintLessThan(u8, 8) == 0 },
             };
         }
@@ -294,31 +341,39 @@ const Run = struct {
     width_method: u32 = 0,
     mode: Mode = .main,
     width: u32 = widths[0],
+    rows: u32 = heights[0],
+    /// The host repaints in full after the terminal's height changes in split mode.
+    force: bool = false,
+    /// Where the last linked text went, and which text.
+    link: [3]u8 = .{ 0, 0, 0 },
     footer: u32 = footers[0],
     cursor: ?[2]u32 = null,
     /// Every line written into split scrollback that the VT still holds above the footer or in
     /// its history, oldest first.
     history: std.ArrayList([]const u8) = .empty,
-    /// Lines published since the split scrollback was last reset, and whether the last one left
-    /// the output cursor on a fresh line.
-    published: u32 = 0,
+    /// Rows above the footer that the split scrollback counts since its last reset, the fresh
+    /// line included: output that scrolls past the pinned row leaves the count, a terminal that
+    /// loses rows does not. And whether the last line left the output cursor on a fresh line.
+    rows_shown: u32 = 0,
     tail: bool = false,
     /// Split scrollback kept while the alternate screen shows.
     parked: bool = false,
+    /// The last command returned from the alternate screen to split output that shows lines.
+    unparked: bool = false,
     pending: std.ArrayList(u8) = .empty,
     now_ns: u64 = 0,
 
     fn height(self: *const Run) u32 {
-        return if (self.mode == .split) self.footer else rows;
+        return if (self.mode == .split) self.footer else self.rows;
     }
 
     fn pinned(self: *const Run) u32 {
-        return rows - self.footer;
+        return self.rows - self.footer;
     }
 
     /// Rows above the footer that hold split output, the fresh tail line included.
     fn visible(self: *const Run) u32 {
-        return @min(self.published + @intFromBool(self.tail), self.pinned());
+        return @min(self.rows_shown, self.pinned());
     }
 
     /// Lines of history that show above the footer (the tail line is not one).
@@ -336,8 +391,8 @@ const Run = struct {
         try ok(ot.ot_session_create(self.context, &options, &twin.session));
         var environment: std.ArrayList(u8) = .empty;
         const entries: []const [2][]const u8 = switch (self.depth) {
-            .truecolor => &.{ .{ "TERM", "xterm-256color" }, .{ "COLORTERM", "truecolor" } },
-            .ansi256 => &.{.{ "TERM", "xterm-256color" }},
+            .truecolor => &.{ .{ "TERM", "xterm-256color" }, .{ "FORCE_HYPERLINK", "1" }, .{ "COLORTERM", "truecolor" } },
+            .ansi256 => &.{ .{ "TERM", "xterm-256color" }, .{ "FORCE_HYPERLINK", "1" } },
         };
         for (entries) |entry| {
             for (entry) |part| try environment.appendSlice(self.arena, std.mem.asBytes(&@as(u32, @intCast(part.len))));
@@ -345,15 +400,24 @@ const Run = struct {
         }
         var renderer = record(c.ot_session_renderer_env_options);
         renderer.width = self.width;
-        renderer.height = rows;
+        renderer.height = self.rows;
         renderer.remote_mode = c.OT_SESSION_REMOTE_REMOTE;
         renderer.entry_count = @intCast(entries.len);
         renderer.byte_count = @intCast(environment.items.len);
         try ok(ot.ot_session_attach_renderer_with_env(self.context, &twin.session, &renderer, environment.items.ptr));
         var root: c.ot_handle = undefined;
         try ok(ot.ot_scene_create_node(self.context, &twin.session, c.OT_SCENE_ROOT, 1, &root));
+        try ok(ot.ot_scene_create_node(self.context, &twin.session, c.OT_SCENE_TEXT, 2, &twin.link));
+        try ok(ot.ot_scene_move_node(self.context, &twin.link, &root, 0));
+        try ok(ot.ot_scene_set_style(self.context, &twin.link, c.OT_STYLE_ENUM, c.OT_STYLE_ENUM_POSITION_TYPE, 0, 0, c.OT_POSITION_ABSOLUTE, 0));
+        // Two rows, so a link reaching the row end wraps onto the next row.
+        try ok(ot.ot_scene_set_style(self.context, &twin.link, c.OT_STYLE_VALUE, c.OT_STYLE_VALUE_HEIGHT, 0, c.OT_UNIT_POINT, 2, 0));
+        var text = record(c.ot_scene_text_options);
+        text.foreground = colors[0];
+        text.wrap_mode = c.OT_SCENE_WRAP_CHAR;
+        try ok(ot.ot_scene_set_text_options(self.context, &twin.link, &text));
         twin.terminal = try self.arena.create(vt.Terminal);
-        twin.terminal.* = try .init(std.testing.io, std.testing.allocator, .{ .cols = @intCast(self.width), .rows = rows, .max_scrollback_bytes = null });
+        twin.terminal.* = try .init(std.testing.io, std.testing.allocator, .{ .cols = @intCast(self.width), .rows = @intCast(self.rows), .max_scrollback_bytes = null });
         twin.stream = twin.terminal.vtStream();
         // Grapheme clustering, as the renderer assumes.
         twin.stream.nextSlice("\x1b[?2027h");
@@ -368,8 +432,10 @@ const Run = struct {
         self.width_method = capabilities.width_method;
         var buffer = record(c.ot_buffer_options);
         buffer.width = self.width;
-        buffer.height = rows;
+        buffer.height = self.rows;
         buffer.width_method = self.width_method;
+        // Fully transparent cells leave the scene's cells below them.
+        buffer.flags = c.OT_BUFFER_RESPECT_ALPHA;
         try ok(ot.ot_buffer_create(self.context, &buffer, &twin.source));
         var clear = drawRecord(c.ot_buffer_draw_clear, c.OT_BUFFER_DRAW_CLEAR, 0);
         clear.background = black;
@@ -427,12 +493,13 @@ const Run = struct {
     /// Split output leaves the viewport: only lines already in history stay.
     fn dropVisible(self: *Run) void {
         self.history.shrinkRetainingCapacity(self.history.items.len - self.visibleLines());
-        self.published = 0;
+        self.rows_shown = 0;
         self.tail = false;
     }
 
     /// Applies one command; the name of a property it broke, or null.
     fn apply(self: *Run, command: Op) !?[]const u8 {
+        if (command != .frame) self.unparked = false;
         switch (command) {
             .text => |value| {
                 for (&self.twins) |*twin| try self.drawText(twin.source, @as(i32, @intCast(value.x % (self.width + 2))) - 2, @intCast(value.y % self.height()), texts[value.text], colors[value.fg], colors[value.bg], value.attributes);
@@ -483,7 +550,7 @@ const Run = struct {
                 else
                     "\x1b[0m\x1b[H\x1b[2J";
                 try self.setScreen(self.mode == .alternate, width, clear);
-                for (&self.twins) |*twin| try twin.terminal.resize(std.testing.allocator, .{ .cols = @intCast(width), .rows = rows });
+                for (&self.twins) |*twin| try twin.terminal.resize(std.testing.allocator, .{ .cols = @intCast(width), .rows = @intCast(self.rows) });
                 self.width = width;
                 model.count("resize");
             },
@@ -496,6 +563,77 @@ const Run = struct {
                 if (self.mode != .split or self.pending.items.len == c.OT_SPLIT_SNAPSHOTS_MAX) return null;
                 try self.pending.append(self.arena, index);
                 model.count("output");
+            },
+            .rows => |index| {
+                const rows = heights[index];
+                // The main screen behind the alternate one loses or regains rows at a cursor the
+                // host does not see; there the model keeps the height.
+                if (rows == self.rows or self.mode == .alternate) return null;
+                if (self.mode == .main) {
+                    // Blank the frame rows, so only the terminal's own rule moves rows into history.
+                    try self.setScreen(false, self.width, "\x1b[0m\x1b[H\x1b[2J");
+                }
+                if (!self.ghosttyFollows(rows)) {
+                    model.count("rows, excluded");
+                    return null;
+                }
+                if (self.mode == .split and self.visible() > rows - self.footer) model.count("rows, split, output into history");
+                model.count(if (rows > self.rows) "rows, grow" else "rows, shrink");
+                self.rows = rows;
+                if (self.mode == .main) {
+                    try self.setScreen(false, self.width, "");
+                } else {
+                    try self.splitControl(1, &.{self.pinned()});
+                    self.force = true;
+                }
+                for (&self.twins) |*twin| try twin.terminal.resize(std.testing.allocator, .{ .cols = @intCast(self.width), .rows = @intCast(rows) });
+                model.count(if (self.mode == .split) "rows, split" else "rows, main");
+            },
+            .link => |value| {
+                if (value.moves) self.link = .{ value.x, value.y, value.text };
+                const x = self.link[0] % self.width;
+                const y = self.link[1] % self.height();
+                const text_index = self.link[2];
+                var chunks: [2]c.ot_styled_text_chunk = undefined;
+                var bytes: std.ArrayList(u8) = .empty;
+                var text: std.ArrayList(u8) = .empty;
+                for (&chunks, links[text_index], value.urls, 0..) |*chunk, part, url, index| {
+                    chunk.* = record(c.ot_styled_text_chunk);
+                    chunk.byte_count = @intCast(part.len);
+                    chunk.flags = c.OT_SCENE_TEXT_FOREGROUND;
+                    chunk.foreground = colors[1 + index];
+                    if (url < urls.len) {
+                        chunk.flags |= c.OT_SCENE_TEXT_LINK;
+                        chunk.link_offset = @intCast(bytes.items.len);
+                        chunk.link_byte_count = @intCast(urls[url].len);
+                        try bytes.appendSlice(self.arena, urls[url]);
+                    }
+                    try text.appendSlice(self.arena, part);
+                }
+                // A fully transparent source cell leaves the scene's cell, so the text shows to the
+                // row end, and on the next row, until the source draws over it again.
+                var hole = drawRecord(c.ot_buffer_draw_cell, c.OT_BUFFER_DRAW_CELL, 0);
+                hole.character = ' ';
+                for (&self.twins) |*twin| {
+                    try ok(ot.ot_scene_set_style(self.context, &twin.link, c.OT_STYLE_VALUE, c.OT_STYLE_VALUE_WIDTH, 0, c.OT_UNIT_POINT, @floatFromInt(self.width - x), 0));
+                    try ok(ot.ot_scene_set_style(self.context, &twin.link, c.OT_STYLE_VALUE, c.OT_STYLE_VALUE_POSITION, c.OT_EDGE_LEFT, c.OT_UNIT_POINT, @floatFromInt(x), 0));
+                    try ok(ot.ot_scene_set_style(self.context, &twin.link, c.OT_STYLE_VALUE, c.OT_STYLE_VALUE_POSITION, c.OT_EDGE_TOP, c.OT_UNIT_POINT, @floatFromInt(y), 0));
+                    try ok(ot.ot_scene_set_styled_text(self.context, &twin.link, text.items.ptr, @intCast(text.items.len), &chunks, chunks.len, if (bytes.items.len == 0) null else bytes.items.ptr, @intCast(bytes.items.len)));
+                    for (y..y + 2) |row| for (x..self.width) |column| {
+                        hole.x = @intCast(column);
+                        hole.y = @intCast(row);
+                        try self.draw(twin.source, &hole.header, "");
+                    };
+                }
+                model.count(if (value.moves) "link" else "link, new URLs");
+            },
+            .peek => {
+                if (self.mode != .split or self.visibleLines() == 0) return null;
+                model.count("peek");
+                try self.switchMode(.alternate, self.footer);
+                if (try self.frame(false)) |property| return property;
+                try self.switchMode(.split, self.footer);
+                return self.frame(false);
             },
             .frame => |force| return self.frame(force),
         }
@@ -526,7 +664,8 @@ const Run = struct {
                 try self.setScreen(false, self.width, "");
                 try self.splitControl(1, &.{self.pinned()});
                 self.parked = false;
-                model.count("unpark");
+                self.unparked = self.visibleLines() > 0;
+                model.count(if (self.unparked) "unpark, lines" else "unpark");
             } else if (next == .split) {
                 try self.enterSplit(footer);
             } else {
@@ -547,6 +686,39 @@ const Run = struct {
         }
     }
 
+    /// Whether Ghostty, losing or gaining rows, leaves the main screen's rows where the library
+    /// assumes them: in split mode the footer right below the output rows the split scrollback
+    /// counts, at most at the pinned row (rows the terminal pushed into history come back, rows
+    /// the output scrolled away do not); on the main screen no row moves into or out of history.
+    /// The model skips the other heights, which have two causes:
+    /// - A grow that pulls history back down (Ghostty does when the cursor is on the last row,
+    ///   xterm always): a known library defect. Sync never lowers the counted rows, so the footer
+    ///   lands a row too high, leaves a stale footer row below it, and the next output line
+    ///   overwrites a scrollback row, which is then lost (rows 8 -> 6, split footer 3, three
+    ///   lines, frame, rows 11, frame, one line, frame).
+    /// - A shrink where Ghostty keeps blank rows above its saved cursor (a tracked pin left by the
+    ///   alternate-screen switch) and pushes rows from the top into history instead: Ghostty's
+    ///   own rule, which neither xterm nor kitty follows.
+    fn ghosttyFollows(self: *const Run, rows: u32) bool {
+        const target: i64 = if (self.mode == .split) @min(self.rows_shown, rows - self.footer) else 0;
+        for (&self.twins) |*twin| {
+            const screen = twin.terminal.screens.active;
+            var kept: u32 = screen.cursor.y;
+            if (screen.saved_cursor) |saved| kept = @max(kept, saved.y);
+            var top: i64 = if (self.mode == .split) self.visible() else 0;
+            if (rows < self.rows) {
+                const lost = self.rows - rows;
+                var blank: u32 = 0;
+                while (blank < lost and self.rows - blank > kept + 1 and !rowHasText(screen, self.rows - blank - 1)) blank += 1;
+                top -= lost - blank;
+            } else if (screen.cursor.y + 1 >= self.rows) {
+                top += @min(rows - self.rows, historyRows(screen));
+            }
+            if (top != target) return false;
+        }
+        return true;
+    }
+
     /// A fresh split footer at the top of a cleared viewport.
     fn enterSplit(self: *Run, footer: u32) !void {
         self.mode = .split;
@@ -554,17 +726,21 @@ const Run = struct {
         try self.setScreen(false, self.width, "\x1b[0m\x1b[H\x1b[2J");
         try self.splitControl(0, &.{ 0, self.pinned() });
         self.parked = false;
-        self.published = 0;
+        self.rows_shown = 0;
         self.tail = false;
     }
 
     /// Paints the source into a scene draft, reads the draft's cells, and presents it on both
     /// twins (the reference forced to a full repaint), then checks the properties.
-    fn frame(self: *Run, force: bool) !?[]const u8 {
+    fn frame(self: *Run, command_force: bool) !?[]const u8 {
+        if (self.unparked) model.count("unpark, lines, frame");
+        self.unparked = false;
+        const force = command_force or self.force;
+        self.force = false;
         var cells: [2]Cells = undefined;
         for (&self.twins, 0..) |*twin, index| {
             var request = record(c.ot_scene_frame_request);
-            try ok(ot.ot_scene_paint(self.context, &twin.session, &black, 0, 0, &request));
+            try ok(ot.ot_scene_paint(self.context, &twin.session, &transparent, 0, 0, &request));
             if (request.kind != c.OT_SCENE_FRAME_DONE) return error.FrameNotDone;
             try ok(ot.ot_scene_frame_draw_buffer(self.context, &twin.session, &request, &twin.source, 0, 0));
             cells[index] = try self.copy(twin, &request);
@@ -592,7 +768,8 @@ const Run = struct {
             try twin.drain(self.context);
         }
         for (self.pending.items) |line| try self.history.append(self.arena, lines[line][0]);
-        self.published += @intCast(self.pending.items.len);
+        // The first line also opens the row the next one starts on.
+        if (self.pending.items.len > 0) self.rows_shown = @min(@max(self.rows_shown, 1) + @as(u32, @intCast(self.pending.items.len)), self.pinned());
         self.tail = self.tail or self.pending.items.len > 0;
         self.pending.clearRetainingCapacity();
         model.count(if (force) "force" else "frame");
@@ -629,7 +806,18 @@ const Run = struct {
             .fg = try self.arena.dupe([4]u16, @as([*]const [4]u16, @ptrFromInt(lease.fg_ptr))[0..count]),
             .bg = try self.arena.dupe([4]u16, @as([*]const [4]u16, @ptrFromInt(lease.bg_ptr))[0..count]),
             .attributes = try self.arena.dupe(u32, @as([*]const u32, @ptrFromInt(lease.attributes_ptr))[0..count]),
+            .urls = try self.arena.alloc(?[]const u8, count),
         };
+        for (result.urls, result.attributes) |*url, attributes| {
+            const id = attributes >> c.OT_ATTR_LINK_SHIFT & c.OT_ATTR_LINK_MASK;
+            url.* = null;
+            if (id == 0) continue;
+            var length: u32 = 0;
+            try ok(ot.ot_context_get_link_url(self.context, id, null, 0, &length));
+            const value = try self.arena.alloc(u8, length);
+            try ok(ot.ot_context_get_link_url(self.context, id, value.ptr, length, &length));
+            url.* = value;
+        }
         var at: usize = 0;
         for (result.text, lengths) |*text, length| {
             text.* = try self.arena.dupe(u8, bytes[at..][0..length]);
@@ -658,7 +846,13 @@ const Run = struct {
                 std.debug.print("expected '{s}', VT shows '{s}'\n", .{ text, shown });
                 return report(x, y, "char");
             }
+            if (!sameUrl(expected.urls[index], cellUrl(cell))) {
+                std.debug.print("expected link '{?s}', VT shows '{?s}'\n", .{ expected.urls[index], cellUrl(cell) });
+                return report(x, y, "link");
+            }
             const wide = x + 1 < expected.width and expected.text[index + 1].len == 0;
+            if (expected.urls[index] != null) model.count(if (x + @intFromBool(wide) + 1 == expected.width) "cells, linked, row end" else "cells, linked");
+            if (expected.urls[index] != null and wide) model.count("cells, linked, wide");
             if (wide != (cell.cell.wide == .wide)) return report(x, y, "wide");
             const style = cell.style();
             if (!colorShows(expected.bg[index], style.bg_color, true, self.depth)) return report(x, y, "bg");
@@ -739,7 +933,7 @@ const Run = struct {
                 const a = screen.pages.getCell(point).?;
                 const b = other.pages.getCell(point).?;
                 var bytes: [2][64]u8 = undefined;
-                if (!std.mem.eql(u8, cellText(a, &bytes[0]), cellText(b, &bytes[1])) or a.cell.wide != b.cell.wide or !std.meta.eql(a.style(), b.style())) {
+                if (!std.mem.eql(u8, cellText(a, &bytes[0]), cellText(b, &bytes[1])) or a.cell.wide != b.cell.wide or !std.meta.eql(a.style(), b.style()) or !sameUrl(cellUrl(a), cellUrl(b))) {
                     std.debug.print("repaint: {s} screen cell {d},{d} differs\n", .{ @tagName(key), x, y });
                     return true;
                 }
