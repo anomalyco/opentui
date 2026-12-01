@@ -80,6 +80,7 @@ const terminal_replies_tests = @import("tests/terminal_replies_test.zig");
 const markdown_engine_tests = @import("markdown.zig");
 const lib_tests = @import("lib.zig");
 const clipboard_tests = @import("clipboard/host.zig");
+const clipboard_model_tests = @import("tests/clipboard_model_test.zig");
 // Otherwise reached only through lib.zig's comptime export_symbols() or another
 // file's test block. Listing them keeps their tests from dropping out silently.
 const context_abi_tests = @import("context-abi.zig");
@@ -184,6 +185,7 @@ comptime {
     _ = markdown_engine_tests;
     _ = lib_tests;
     _ = clipboard_tests;
+    _ = clipboard_model_tests;
     _ = context_abi_tests;
     _ = context_editor_abi_tests;
     _ = context_image_abi_tests;
