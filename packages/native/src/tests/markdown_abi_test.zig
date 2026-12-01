@@ -8,11 +8,13 @@ const abi = @import("../context-abi.zig");
 const md = @import("../context-markdown-abi.zig");
 const context_mod = @import("../context.zig");
 const markdown = @import("../markdown.zig");
+const model = @import("model.zig");
 const soup = @import("markdown_test.zig").soup;
 
 const Fixture = struct {
     context: *abi.ContextHandle,
     session: c.ot_handle,
+    root: c.ot_handle,
     style: c.ot_handle,
     doc: c.ot_handle,
     next_num: u32 = 1,
@@ -22,13 +24,14 @@ const Fixture = struct {
     }
 
     fn initWith(set: OptionSet) !Fixture {
-        const context = try abi.createTestContext(.{ .object_capacity = 64, .render_cells_max = 800 });
+        const context = try abi.createTestContext(.{ .object_capacity = 256, .render_cells_max = 2400 });
         errdefer _ = abi.ot_context_destroy(context);
         const session = try context.core.createSession(.{});
-        try context.core.attachSessionRenderer(session, 40, 20, .{ .remote_mode = .remote });
-        var self: Fixture = .{ .context = context, .session = abi.handleToC(session), .style = undefined, .doc = undefined };
-        var root: c.ot_handle = undefined;
-        try expectOk(abi.ot_scene_create_node(context, &self.session, c.OT_SCENE_ROOT, self.next_num, &root));
+        // 60 rows: the model's frames hold the leaves of its 48-call documents (MODEL_STATS counts
+        // the frames that do not).
+        try context.core.attachSessionRenderer(session, 40, 60, .{ .remote_mode = .remote });
+        var self: Fixture = .{ .context = context, .session = abi.handleToC(session), .root = undefined, .style = undefined, .doc = undefined };
+        try expectOk(abi.ot_scene_create_node(context, &self.session, c.OT_SCENE_ROOT, self.next_num, &self.root));
         self.next_num += 1;
         try expectOk(abi.ot_syntax_style_create(context, &self.style));
         // Names of each kind of field, so a wrong scope shows as a wrong style.
@@ -289,7 +292,6 @@ test "Markdown ABI: a host that reads changes holds a fresh doc's blocks and lea
     defer env_arena.deinit();
     // CI runs 48 seeds of 40 calls; MODEL_SEEDS widens it. Seed n starts with option set n % 24.
     // MODEL_SEED runs one seed.
-    const model = @import("model.zig");
     const seeds = if (model.environment(env_arena.allocator(), "MODEL_SEEDS")) |text| try std.fmt.parseInt(usize, text, 10) else 48;
     const only = if (model.environment(env_arena.allocator(), "MODEL_SEED")) |text| try std.fmt.parseInt(usize, text, 10) else null;
     // Seed 647 also runs: a hooked leaf latches after the doc's last write to its node, and the
@@ -1034,4 +1036,451 @@ test "Markdown ABI: a call rejected for memory lists no block again and reports 
             }
         }
     };
+}
+
+// ---- The Engine model's properties through the ABI (markdown_test.zig runs them on Doc) ----
+
+const AbiCommand = union(enum) {
+    append: []const u8,
+    finish,
+    /// set of the source's first n thousandths, cut at a code point, as OpenCode's trim() does.
+    set: u16,
+    /// set_options with option_sets[n].
+    options: u8,
+    /// read_changes with capacity 0, one short of the count, or the count: only the last
+    /// acknowledges, and the host takes the changes in.
+    read: u8,
+    /// A call the doc rejects: invalid UTF-8, an append past a lowered source limit, unknown
+    /// flags, or a hook filter of 17 items.
+    reject: u8,
+};
+
+/// What a host does with what it learns from read_changes: a text node for each paragraph
+/// and heading, bound; for a leaf the doc does not write, the host writes read_leaf's bytes
+/// and styles (as Core and Rust do).
+const Host = struct {
+    nodes: std.AutoArrayHashMapUnmanaged(u32, c.ot_handle) = .empty,
+    host_wrote: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// An option change since the last read: the doc does not list a leaf whose output did not
+    /// change, so the host gives each known leaf to its writer itself (Core's syncLeaves).
+    options_changed: bool = false,
+
+    fn take(self: *Host, f: *Fixture, arena: std.mem.Allocator, set: OptionSet, removed_from_index: u32, blocks: []const c.ot_markdown_block, known: []const c.ot_markdown_block) !void {
+        if (removed_from_index != std.math.maxInt(u32)) {
+            var i: usize = self.nodes.count();
+            while (i > 0) {
+                i -= 1;
+                if (self.nodes.keys()[i] < removed_from_index) continue;
+                try expectOk(abi.ot_scene_destroy_node(f.context, &self.nodes.values()[i]));
+                _ = self.host_wrote.swapRemove(self.nodes.keys()[i]);
+                self.nodes.swapRemoveAt(i);
+            }
+        }
+        for (blocks) |block| {
+            const prose = block.kind == c.OT_MD_PARAGRAPH or block.kind == c.OT_MD_HEADING;
+            const node = self.nodes.get(block.index) orelse bound: {
+                if (!prose) continue;
+                const created = try f.textNode();
+                try expectOk(md.ot_markdown_bind(f.context, &f.doc, block.index, &created));
+                try self.nodes.put(arena, block.index, created);
+                break :bound created;
+            };
+            if (!prose) {
+                // A kind change (a paragraph that becomes a table): the host drops its node.
+                try expectOk(abi.ot_scene_destroy_node(f.context, &node));
+                _ = self.nodes.swapRemove(block.index);
+                _ = self.host_wrote.swapRemove(block.index);
+                continue;
+            }
+            if (hostWrites(set, block)) {
+                const leaf = try f.readLeaf(arena, block.index);
+                try expectOk(abi.ot_scene_set_styled_text(f.context, &node, leaf.bytes.ptr, @intCast(leaf.bytes.len), leaf.chunks.ptr, @intCast(leaf.chunks.len), leaf.urls.ptr, @intCast(leaf.urls.len)));
+                try self.host_wrote.put(arena, block.index, {});
+            } else if (self.host_wrote.swapRemove(block.index)) {
+                // The doc writes it now: binding it again hands it over.
+                model.count("handover to the doc");
+                try expectOk(md.ot_markdown_bind(f.context, &f.doc, block.index, &node));
+            }
+        }
+        if (!self.options_changed) return;
+        self.options_changed = false;
+        for (self.nodes.keys(), self.nodes.values()) |index, node| {
+            model.count("leaf synced after an option change");
+            if (hostWrites(set, known[index])) {
+                const leaf = try f.readLeaf(arena, index);
+                try expectOk(abi.ot_scene_set_styled_text(f.context, &node, leaf.bytes.ptr, @intCast(leaf.bytes.len), leaf.chunks.ptr, @intCast(leaf.chunks.len), leaf.urls.ptr, @intCast(leaf.urls.len)));
+                try self.host_wrote.put(arena, index, {});
+            } else {
+                try expectOk(md.ot_markdown_bind(f.context, &f.doc, index, &node));
+                _ = self.host_wrote.swapRemove(index);
+            }
+        }
+    }
+
+    /// The bound nodes in block order, as the host lays them out.
+    fn ordered(self: *const Host, arena: std.mem.Allocator) ![]const c.ot_handle {
+        const indexes = try arena.dupe(u32, self.nodes.keys());
+        std.mem.sort(u32, indexes, {}, std.sort.asc(u32));
+        const out = try arena.alloc(c.ot_handle, indexes.len);
+        for (indexes, out) |index, *node| node.* = self.nodes.get(index).?;
+        return out;
+    }
+};
+
+/// A painted frame read back through a frame lease: rows of text, and per cell the
+/// foreground, background, attributes and link URL (ids are per context; URLs are not).
+const Frame = struct {
+    text: []const u8,
+    fg: []const u16,
+    bg: []const u16,
+    attributes: []const u32,
+    urls: []const u8,
+
+    fn eql(a: Frame, b: Frame) bool {
+        return std.mem.eql(u8, a.text, b.text) and std.mem.eql(u16, a.fg, b.fg) and std.mem.eql(u16, a.bg, b.bg) and
+            std.mem.eql(u32, a.attributes, b.attributes) and std.mem.eql(u8, a.urls, b.urls);
+    }
+
+    fn paint(f: *Fixture, arena: std.mem.Allocator, nodes: []const c.ot_handle) !Frame {
+        for (nodes, 0..) |node, i| try expectOk(abi.ot_scene_move_node(f.context, &node, &f.root, @intCast(i)));
+        var request = std.mem.zeroes(c.ot_scene_frame_request);
+        request.struct_size = @sizeOf(c.ot_scene_frame_request);
+        request.abi_version = c.OT_CONTEXT_ABI_VERSION;
+        try expectOk(abi.ot_scene_paint(f.context, &f.session, &[4]u16{ 0, 0, 0, 255 }, 0, 0, &request));
+        defer expectOk(abi.ot_scene_frame_cancel(f.context, &f.session, request.frame_id)) catch unreachable;
+        var snapshot = std.mem.zeroes(c.ot_buffer_lease_snapshot);
+        snapshot.struct_size = @sizeOf(c.ot_buffer_lease_snapshot);
+        snapshot.abi_version = c.OT_CONTEXT_ABI_VERSION;
+        try expectOk(abi.ot_scene_frame_acquire_buffer_lease(f.context, &f.session, &request, c.OT_SESSION_BUFFER_NEXT, &snapshot));
+        defer expectOk(abi.ot_buffer_lease_release(f.context, &snapshot.lease)) catch unreachable;
+        var size: u32 = 0;
+        try expectOk(abi.ot_buffer_lease_get_real_char_size(f.context, &snapshot.lease, 1, &size));
+        const text = try arena.alloc(u8, size);
+        var written: u32 = 0;
+        try expectOk(abi.ot_buffer_lease_write_resolved_chars(f.context, &snapshot.lease, text.ptr, size, 1, null, 0, &written));
+        const cells = snapshot.width * snapshot.height;
+        const fg: [*]const u16 = @ptrFromInt(@as(usize, @intCast(snapshot.fg_ptr)));
+        const bg: [*]const u16 = @ptrFromInt(@as(usize, @intCast(snapshot.bg_ptr)));
+        const raw: [*]const u32 = @ptrFromInt(@as(usize, @intCast(snapshot.attributes_ptr)));
+        const attributes = try arena.alloc(u32, cells);
+        const base_mask: u32 = (1 << c.OT_ATTR_LINK_SHIFT) - 1;
+        var urls: std.ArrayListUnmanaged(u8) = .empty;
+        for (attributes, raw[0..cells]) |*out, value| {
+            out.* = value & base_mask;
+            var url: [512]u8 = undefined;
+            var count: u32 = 0;
+            if (value >> c.OT_ATTR_LINK_SHIFT != 0) try expectOk(abi.ot_context_get_link_url(f.context, value >> c.OT_ATTR_LINK_SHIFT, &url, url.len, &count));
+            try urls.print(arena, "{s}\n", .{url[0..count]});
+        }
+        return .{ .text = text[0..written], .fg = try arena.dupe(u16, fg[0 .. 4 * cells]), .bg = try arena.dupe(u16, bg[0 .. 4 * cells]), .attributes = attributes, .urls = urls.items };
+    }
+
+    /// The frame of a fresh doc with the same options, given the whole source (finished when
+    /// finished), through a host that reads its changes once.
+    fn fresh(twin: *Fixture, arena: std.mem.Allocator, set: OptionSet, source: []const u8, finished: bool) !Frame {
+        var options = set.options(twin.style);
+        try expectOk(md.ot_markdown_create(twin.context, &options, &twin.doc));
+        defer expectOk(md.ot_markdown_destroy(twin.context, &twin.doc)) catch unreachable;
+        var result: c.ot_markdown_result = undefined;
+        if (source.len > 0) result = try twin.append(source);
+        if (finished) try expectOk(md.ot_markdown_finish(twin.context, &twin.doc, &result));
+        var host: Host = .{};
+        defer for (host.nodes.values()) |node| expectOk(abi.ot_scene_destroy_node(twin.context, &node)) catch unreachable;
+        const blocks = try twin.changes(arena);
+        try host.take(twin, arena, set, std.math.maxInt(u32), blocks, blocks);
+        return paint(twin, arena, try host.ordered(arena));
+    }
+};
+
+/// The source byte where the pending line starts: past the last line ending (a final "\r" may
+/// still become "\r\n"); the end once finished.
+fn lineStart(source: []const u8, finished: bool) usize {
+    if (finished) return source.len;
+    var at = source.len;
+    while (at > 0) : (at -= 1) {
+        const byte = source[at - 1];
+        if (byte == '\n' or (byte == '\r' and at < source.len)) return at;
+    }
+    return 0;
+}
+
+/// A block's place in the tree and source; P3 holds it for closed blocks.
+fn sameStructure(a: c.ot_markdown_block, b: c.ot_markdown_block) bool {
+    return a.kind == b.kind and a.parent_index == b.parent_index and a.source_start_byte == b.source_start_byte and
+        a.source_end_byte == b.source_end_byte and a.info_start_byte == b.info_start_byte and a.info_end_byte == b.info_end_byte;
+}
+
+const AbiModel = struct {
+    pub const Command = AbiCommand;
+
+    /// One run's host and doc, and what the properties remember between calls.
+    const State = struct {
+        f: Fixture,
+        twin: Fixture,
+        set: OptionSet = .{ .flags = live_flags },
+        mirror: Mirror = .{},
+        host: Host = .{},
+        finished: bool = false,
+        /// The last accepted call's result: its removed_from_index counts since the last read.
+        last: c.ot_markdown_result = .{ .changed_block_count = 0, .committed_top_level_count = 0, .removed_from_index = std.math.maxInt(u32) },
+        committed: u32 = 0,
+        /// P3: the leading closed blocks at the last read; null after a fresh parse.
+        closed: ?[]const c.ot_markdown_block = &.{},
+
+        /// A read with room for every change: the host takes them in, then the properties
+        /// that compare what it holds and shows.
+        fn read(s: *State, arena: std.mem.Allocator, step: usize) !?model.Failure {
+            const blocks = try s.mirror.update(&s.f, arena, s.last);
+            try s.host.take(&s.f, arena, s.set, s.last.removed_from_index, blocks, s.mirror.blocks.items);
+            s.last.removed_from_index = std.math.maxInt(u32);
+            // P1 and P2 (after a set): the host holds a fresh doc's blocks, leaves and committed
+            // count (P5: learned only from read_changes).
+            if (!try s.mirror.matchesFresh(&s.f, arena, s.set, s.finished)) if (model.fail("P1 streamed equals whole", step)) |failure| return failure;
+            const known = s.mirror.blocks.items;
+            const source = try arena.dupe(u8, try s.f.source());
+            const line_start = lineStart(source, s.finished);
+            // P4': every closed top-level prefix block is committed (N1 (a)), but a paragraph the
+            // pending line's layout ends: shown closed, it commits with that line.
+            var closed_prefix: u32 = 0;
+            var last_closed: u16 = c.OT_MD_PARAGRAPH;
+            for (known) |block| {
+                if (block.parent_index != std.math.maxInt(u32)) continue;
+                if (block.flags & c.OT_MD_BLOCK_OPEN != 0) break;
+                closed_prefix += 1;
+                last_closed = block.kind;
+            }
+            const ending = closed_prefix == s.mirror.committed + 1 and line_start < source.len and last_closed == c.OT_MD_PARAGRAPH;
+            if (closed_prefix != s.mirror.committed and !ending) if (model.fail("P4' commit liveness", step)) |failure| return failure;
+            if (s.mirror.committed > 0) model.count("P4' committed blocks");
+            // P3: a closed block keeps its kind, ranges and parent.
+            if (s.closed) |snapshot| for (snapshot, 0..) |old, i| {
+                if (i >= known.len or !sameStructure(old, known[i])) if (model.fail("P3 closed is final", step)) |failure| return failure;
+            };
+            var open: usize = 0;
+            while (open < known.len and known[open].flags & c.OT_MD_BLOCK_OPEN == 0) open += 1;
+            s.closed = try arena.dupe(c.ot_markdown_block, known[0..open]);
+            // P18: a prose leaf of complete lines is hooked exactly when its source holds the
+            // filter (an empty filter hooks every one).
+            for (known) |block| {
+                if (block.kind != c.OT_MD_PARAGRAPH and block.kind != c.OT_MD_HEADING and block.kind != c.OT_MD_TABLE_CELL) continue;
+                if (block.source_end_byte > line_start) continue;
+                const found = std.mem.indexOfPos(u8, source, block.source_start_byte, s.set.filter);
+                const holds = s.set.flags & c.OT_MD_HOOK != 0 and (s.set.filter.len == 0 or (found != null and found.? < block.source_end_byte));
+                if (holds != (block.flags & c.OT_MD_BLOCK_HOOKED != 0)) if (model.fail("P18 filter latch equals substring", step)) |failure| return failure;
+            }
+            // P6: the painted frame equals a fresh twin's, colours included; settled once finished.
+            const nodes = try s.host.ordered(arena);
+            const frame = try Frame.paint(&s.f, arena, nodes);
+            if (nodes.len > 0) {
+                var layout = std.mem.zeroes(c.ot_scene_layout);
+                layout.struct_size = @sizeOf(c.ot_scene_layout);
+                layout.abi_version = c.OT_CONTEXT_ABI_VERSION;
+                try expectOk(abi.ot_scene_get_layout(s.f.context, &nodes[nodes.len - 1], c.OT_LAYOUT_PUBLIC, &layout));
+                if (layout.screen_y + layout.height > 60) model.count("frames past the last row");
+            }
+            const want = try Frame.fresh(&s.twin, arena, s.set, source, s.finished);
+            if (s.finished) model.count("P6 settled frames");
+            if (!frame.eql(want)) {
+                if (model.environment(arena, "MODEL_SEED") != null) std.debug.print("frame:\n{s}\nfresh twin:\n{s}\n", .{ frame.text, want.text });
+                if (model.fail("P6 frame equals a fresh twin's", step)) |failure| return failure;
+            }
+            return null;
+        }
+
+        /// P14: a rejected call changes nothing: the source and the pending changes (the next
+        /// read compares the nodes).
+        fn reject(s: *State, arena: std.mem.Allocator, kind: u8, step: usize) !?model.Failure {
+            const before = try arena.dupe(u8, try s.f.source());
+            var options = s.set.options(s.f.style);
+            const limited = kind == 1 and before.len > 0;
+            model.count(switch (kind) {
+                0 => "reject invalid UTF-8",
+                1 => if (limited) "reject past the limit" else "reject a cut code point",
+                2 => "reject unknown flags",
+                else => "reject 17 filter items",
+            });
+            if (limited) {
+                options.source_byte_limit = @intCast(before.len);
+                try expectOk(md.ot_markdown_set_options(s.f.context, &s.f.doc, &options, &s.last));
+            }
+            var pending: u32 = 0;
+            try expectOk(md.ot_markdown_read_changes(s.f.context, &s.f.doc, null, 0, &pending));
+            var result: c.ot_markdown_result = undefined;
+            const status = switch (kind) {
+                0 => md.ot_markdown_append(s.f.context, &s.f.doc, "a\xff", 2, &result),
+                1 => if (limited) md.ot_markdown_append(s.f.context, &s.f.doc, "x", 1, &result) else md.ot_markdown_append(s.f.context, &s.f.doc, "\xc3", 1, &result),
+                2 => bad: {
+                    options.flags |= 64;
+                    break :bad md.ot_markdown_set_options(s.f.context, &s.f.doc, &options, &result);
+                },
+                else => items: {
+                    options.flags |= c.OT_MD_HOOK;
+                    for (0..17) |i| options.hook_filter[2 * i ..][0..2].* = .{ 'a' + @as(u8, @intCast(i)), 0 };
+                    options.hook_filter_byte_count = 2 * 17 - 1;
+                    break :items md.ot_markdown_set_options(s.f.context, &s.f.doc, &options, &result);
+                },
+            };
+            var after: u32 = 0;
+            try expectOk(md.ot_markdown_read_changes(s.f.context, &s.f.doc, null, 0, &after));
+            if (status != c.OT_INVALID_ARGUMENT or !std.mem.eql(u8, before, try s.f.source()) or after != pending) {
+                if (model.fail("P14 a rejected call changes nothing", step)) |failure| return failure;
+            }
+            if (limited) {
+                options = s.set.options(s.f.style);
+                try expectOk(md.ot_markdown_set_options(s.f.context, &s.f.doc, &options, &s.last));
+            }
+            return null;
+        }
+    };
+
+    pub fn generate(_: *AbiModel, arena: std.mem.Allocator, random: std.Random, steps: usize) ![]Command {
+        var commands: std.ArrayListUnmanaged(Command) = .empty;
+        try commands.append(arena, .{ .options = random.uintLessThan(u8, option_sets.len) });
+        while (commands.items.len < steps) {
+            const roll = random.uintLessThan(u8, 16);
+            try commands.append(arena, switch (roll) {
+                0 => .finish,
+                1 => .{ .set = random.uintAtMost(u16, 1000) },
+                2 => .{ .options = random.uintLessThan(u8, option_sets.len) },
+                3 => .{ .reject = random.uintLessThan(u8, 4) },
+                else => append: {
+                    // Half the appends one piece, as a stream sends them; the rest two to four.
+                    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+                    const count = if (random.boolean()) 1 else random.uintAtMost(usize, 2) + 2;
+                    for (0..count) |_| try bytes.appendSlice(arena, pieces[random.uintLessThan(usize, pieces.len)]);
+                    break :append .{ .append = bytes.items };
+                },
+            });
+            if (roll == 3) continue;
+            // A host reads after most calls, sometimes first with too little room; after a
+            // quarter of them it leaves the changes pending.
+            const read = random.uintLessThan(u8, 8);
+            if (read < 2) continue;
+            if (read < 4) try commands.append(arena, .{ .read = read - 2 });
+            try commands.append(arena, .{ .read = 2 });
+        }
+        return commands.items;
+    }
+
+    /// An append keeps its first or its second half (cut at a code point); a short read reads all.
+    pub fn simplify(_: *AbiModel, arena: std.mem.Allocator, command: Command) ![]const Command {
+        return switch (command) {
+            .append => |text| halves: {
+                var half = text.len / 2;
+                while (half > 0 and text[half] & 0xC0 == 0x80) half -= 1;
+                if (half == 0) break :halves &.{};
+                break :halves try arena.dupe(Command, &.{ .{ .append = text[0..half] }, .{ .append = text[half..] } });
+            },
+            .read => |kind| if (kind < 2) try arena.dupe(Command, &.{.{ .read = 2 }}) else &.{},
+            else => &.{},
+        };
+    }
+
+    pub fn format(_: *AbiModel, command: Command, writer: *std.Io.Writer) void {
+        switch (command) {
+            .append => |text| writer.print("append \"{f}\"", .{std.zig.fmtString(text)}) catch {},
+            .finish => writer.writeAll("finish") catch {},
+            .set => |permille| writer.print("set the source's first {d}/1000", .{permille}) catch {},
+            .options => |n| writer.print("set_options {d} \"{s}\"", .{ option_sets[n].flags, option_sets[n].filter }) catch {},
+            .read => |kind| writer.print("read_changes capacity {s}", .{switch (kind) {
+                0 => "0",
+                1 => "count - 1",
+                else => "count",
+            }}) catch {},
+            .reject => |kind| writer.print("rejected {s}", .{switch (kind) {
+                0 => "invalid UTF-8",
+                1 => "append past the source limit",
+                2 => "unknown flags",
+                else => "17 filter items",
+            }}) catch {},
+        }
+    }
+
+    pub fn run(_: *AbiModel, arena: std.mem.Allocator, commands: []const Command) !?model.Failure {
+        var s: State = .{ .f = try Fixture.initWith(.{ .flags = live_flags }), .twin = undefined };
+        defer s.f.deinit();
+        s.twin = try Fixture.initWith(.{ .flags = live_flags });
+        defer s.twin.deinit();
+        for (commands, 0..) |command, step| {
+            model.count(@tagName(command));
+            var result: c.ot_markdown_result = undefined;
+            // A replace, a math change and an append after finish (N2) parse afresh.
+            var fresh_parse = false;
+            switch (command) {
+                .append => |bytes| {
+                    fresh_parse = s.finished;
+                    result = try s.f.append(bytes);
+                    s.finished = false;
+                },
+                .finish => {
+                    try expectOk(md.ot_markdown_finish(s.f.context, &s.f.doc, &result));
+                    s.finished = true;
+                },
+                .set => |permille| {
+                    const old = try arena.dupe(u8, try s.f.source());
+                    var cut = old.len * permille / 1000;
+                    while (cut > 0 and cut < old.len and old[cut] & 0xC0 == 0x80) cut -= 1;
+                    try expectOk(md.ot_markdown_set(s.f.context, &s.f.doc, old.ptr, @intCast(cut), &result));
+                    fresh_parse = true;
+                    s.finished = false;
+                },
+                .options => |n| {
+                    fresh_parse = (option_sets[n].flags ^ s.set.flags) & c.OT_MD_MATH != 0;
+                    s.host.options_changed = true;
+                    s.set = option_sets[n];
+                    var options = s.set.options(s.f.style);
+                    try expectOk(md.ot_markdown_set_options(s.f.context, &s.f.doc, &options, &result));
+                },
+                .reject => |kind| {
+                    if (try s.reject(arena, kind, step)) |failure| return failure;
+                    continue;
+                },
+                .read => |kind| {
+                    var count: u32 = 0;
+                    try expectOk(md.ot_markdown_read_changes(s.f.context, &s.f.doc, null, 0, &count));
+                    if (kind == 1 and count > 1) {
+                        // A short capacity writes no record and acknowledges nothing.
+                        const blocks = try arena.alloc(c.ot_markdown_block, count - 1);
+                        @memset(std.mem.sliceAsBytes(blocks), 0xAA);
+                        var again: u32 = 0;
+                        try expectOk(md.ot_markdown_read_changes(s.f.context, &s.f.doc, blocks.ptr, count - 1, &again));
+                        model.count("short read of changes");
+                        const untouched = std.mem.allEqual(u8, std.mem.sliceAsBytes(blocks), 0xAA);
+                        if (!untouched or again != count) if (model.fail("P5 a short read acknowledges nothing", step)) |failure| return failure;
+                    }
+                    if (kind == 2) if (try s.read(arena, step)) |failure| return failure;
+                    continue;
+                },
+            }
+            s.last = .{ .changed_block_count = result.changed_block_count, .committed_top_level_count = result.committed_top_level_count, .removed_from_index = result.removed_from_index };
+            if (fresh_parse) {
+                s.committed = 0;
+                s.closed = null;
+            }
+            // P4: the committed count only grows, but for a fresh parse.
+            if (result.committed_top_level_count < s.committed) if (model.fail("P4 committed count monotone", step)) |failure| return failure;
+            s.committed = result.committed_top_level_count;
+        }
+        return null;
+    }
+};
+
+test "Markdown ABI model: append, set, finish, options, reads and rejections keep P1-P4', P6, P14 and P18" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var abi_model: AbiModel = .{};
+    // Spans an append closes in a later word, whose node writes start inside the span: the
+    // frame must show its style as a fresh doc's does (a write that dropped it differs).
+    for ([_][]const AbiCommand{
+        &.{ .{ .append = "$_" }, .{ .read = 2 }, .{ .append = "x" }, .{ .read = 2 }, .{ .append = "_" }, .{ .read = 2 }, .finish, .{ .read = 2 } },
+        &.{ .{ .append = "$_" }, .{ .read = 2 }, .{ .append = "](/u)_```\n" }, .{ .append = "@" }, .{ .read = 2 } },
+    }) |word| {
+        if (try abi_model.run(arena_state.allocator(), word)) |failure| {
+            std.debug.print("{s} at call {d}\n", .{ failure.property, failure.step });
+            return error.ModelFailure;
+        }
+    }
+    // CI: 64 seeds of 48 calls, the first a random option set (about 2 s in a debug build).
+    // MODEL_SEEDS widens it.
+    try model.check(AbiModel, &abi_model, .{ .seeds = 64, .steps = 48 });
 }
