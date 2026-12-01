@@ -536,6 +536,9 @@ fn addTestFixtures(b: *std.Build, module: *std.Build.Module) void {
     module.addAnonymousImport("markdown_conformance", .{
         .root_source_file = b.path("../core/src/renderables/markdown.conformance.json"),
     });
+    module.addAnonymousImport("sibling_paint_order", .{
+        .root_source_file = b.path("../core/src/tests/fixtures/sibling-paint-order.json"),
+    });
 }
 
 /// Apply dependencies to a module

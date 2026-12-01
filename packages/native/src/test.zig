@@ -75,6 +75,7 @@ const kitty_transport_tests = @import("tests/kitty-transport_test.zig");
 const markdown_tests = @import("tests/markdown_test.zig");
 const markdown_abi_tests = @import("tests/markdown_abi_test.zig");
 const output_vt_abi_model_tests = @import("tests/output_vt_abi_model_test.zig");
+const text_buffer_abi_tests = @import("tests/text-buffer-abi_test.zig");
 const terminal_replies_tests = @import("tests/terminal_replies_test.zig");
 const markdown_engine_tests = @import("markdown.zig");
 const lib_tests = @import("lib.zig");
@@ -95,6 +96,7 @@ const edit_buffer_atomicity_tests = @import("tests/edit-buffer-atomicity_test.zi
 const editor_view_owner_tests = @import("tests/editor-view-owner_test.zig");
 const scene_editor_tests = @import("tests/scene_editor_test.zig");
 const scene_flush_tests = @import("tests/scene_flush_test.zig");
+const scene_abi_model_tests = @import("tests/scene_abi_model_test.zig");
 const session_split_tests = @import("tests/session-split_test.zig");
 // const example_tests = @import("example_test.zig");
 
@@ -177,6 +179,7 @@ comptime {
     _ = markdown_tests;
     _ = markdown_abi_tests;
     _ = output_vt_abi_model_tests;
+    _ = text_buffer_abi_tests;
     _ = terminal_replies_tests;
     _ = markdown_engine_tests;
     _ = lib_tests;
@@ -195,6 +198,7 @@ comptime {
     _ = editor_view_owner_tests;
     _ = scene_editor_tests;
     _ = scene_flush_tests;
+    _ = scene_abi_model_tests;
     _ = session_split_tests;
     // _ = example_tests;
 }
