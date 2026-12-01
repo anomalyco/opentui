@@ -167,6 +167,7 @@
     "src/tests/renderer.native-scene-phases.test.ts",
     "src/tests/renderer.native-scene-post-process.test.ts",
     "src/tests/renderer.palette.test.ts",
+    "src/tests/renderer.palette.model.test.ts",
     "src/tests/renderer.scrollback-surface.test.ts",
     "src/tests/renderer.slot-registry.test.ts",
     "src/tests/renderer.useMouse.test.ts",
