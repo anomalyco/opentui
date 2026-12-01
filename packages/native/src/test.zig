@@ -71,6 +71,7 @@ const ghostty_vt_tests = @import("tests/ghostty_vt_test.zig");
 const embedded_terminal_tests = @import("embedded-terminal/tests.zig");
 const image_tests = @import("tests/image_test.zig");
 const terminal_image_tests = @import("tests/terminal-image_test.zig");
+const image_placement_model_tests = @import("tests/image_placement_model_test.zig");
 const kitty_transport_tests = @import("tests/kitty-transport_test.zig");
 const markdown_tests = @import("tests/markdown_test.zig");
 const markdown_abi_tests = @import("tests/markdown_abi_test.zig");
@@ -175,6 +176,7 @@ comptime {
     _ = embedded_terminal_tests;
     _ = image_tests;
     _ = terminal_image_tests;
+    _ = image_placement_model_tests;
     _ = kitty_transport_tests;
     _ = markdown_tests;
     _ = markdown_abi_tests;
