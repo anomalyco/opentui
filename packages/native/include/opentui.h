@@ -3812,7 +3812,9 @@ ot_status ot_session_get_write_limit(ot_context *context, const ot_handle *sessi
 
 /* Copy the complete write or reject it without changing accepted output.
  * bytes may be NULL only when byte_count is zero. Queued and unacknowledged
- * bytes share the finite limits. The caller retains no native memory borrow. */
+ * bytes share the finite limits. The caller retains no native memory borrow.
+ * After a write that holds ESC[2J or ESC[3J, the next frame sends its Kitty
+ * images again; a forced frame also repaints the cells. */
 ot_status ot_session_write(
     ot_context *context,
     const ot_handle *session,
