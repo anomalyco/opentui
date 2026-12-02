@@ -600,10 +600,16 @@ pub const Session = struct {
         var candidate = value.terminal;
         var bytes: [control_packet_bytes_max]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&bytes);
+        var packet: std.Io.Writer.Allocating = .init(value.allocator);
+        defer packet.deinit();
         switch (self.lifecycle.phase) {
             .uninitialized, .suspended => {},
             .active => {
                 if (value.useAlternateScreen != alternate) {
+                    // Each screen keeps its own Kitty images, and later deletes reach only the new one.
+                    for (0..value.currentImages.items.len) |index| {
+                        value.writeShutdownImage(&packet.writer, index) catch return error.OutOfMemory;
+                    }
                     const keyboard_flags = candidate.state.kitty_keyboard_flags;
                     const keyboard_enabled = candidate.state.kitty_keyboard;
                     try candidate.setKittyKeyboard(&writer, false, 0);
@@ -615,7 +621,8 @@ pub const Session = struct {
         }
         if (trailing_output.len > bytes.len - writer.buffered().len) return error.InvalidOptions;
         try writer.writeAll(trailing_output);
-        try value.resizeWithOutput(width, height, writer.buffered());
+        packet.writer.writeAll(writer.buffered()) catch return error.OutOfMemory;
+        try value.resizeWithOutput(width, height, packet.written());
         self.queueSwitch(value);
         candidate.state.cursor = value.terminal.state.cursor;
         value.terminal.state = candidate.state;

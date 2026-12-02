@@ -49,6 +49,7 @@ const ot = struct {
     pub const ot_scene_set_text = abi.ot_scene_set_text;
     pub const ot_session_attach_renderer_with_env = abi.ot_session_attach_renderer_with_env;
     pub const ot_session_cancel = abi.ot_session_cancel;
+    pub const ot_session_close = abi.ot_session_close;
     pub const ot_session_complete_output = abi.ot_session_complete_output;
     pub const ot_session_create = abi.ot_session_create;
     pub const ot_session_destroy = abi.ot_session_destroy;
@@ -169,8 +170,6 @@ const Placement = struct {
     image: u32,
     id: u32,
     z: i64,
-    /// How often its screen had been left when it was put.
-    epoch: u32,
     pin: *vt.Pin,
     /// Where kitty keeps it after a resize left its column outside the screen.
     fixed: ?[2]i64 = null,
@@ -182,8 +181,6 @@ const Placement = struct {
 const Graphics = struct {
     images: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
     placements: std.ArrayList(Placement) = .empty,
-    /// How often another screen became active instead.
-    left: u32 = 0,
 };
 
 /// Where a Sixel draw landed, in active cells when it was drawn, and its pixel size.
@@ -276,7 +273,6 @@ const Term = struct {
                         plain = j + 1;
                         const key = self.terminal.screens.active_key;
                         const graphics = self.graphics.getPtr(key);
-                        if (key != before) self.graphics.getPtr(before).left += 1;
                         if (erase) {
                             self.dropWhere(key, null, null, true);
                             var unplaced: std.ArrayList(u32) = .empty;
@@ -357,7 +353,6 @@ const Term = struct {
                     .image = image,
                     .id = value(values, 'p'),
                     .z = values['z'] orelse 0,
-                    .epoch = graphics.left,
                     .pin = try self.screen().pages.trackPin(pin),
                     .cols = value(values, 'c'),
                     .rows = value(values, 'r'),
@@ -530,6 +525,7 @@ const Harness = struct {
             const property = try state.apply(command) orelse continue;
             if (model.fail(property, step)) |failure| return failure;
         }
+        if (try state.close()) |property| if (model.fail(property, commands.len -| 1)) |failure| return failure;
         return null;
     }
 };
@@ -558,9 +554,8 @@ const Run = struct {
     cleared: bool = false,
     now_ns: u64 = 0,
     /// Known defects the walks step around; each has a row "(known, gated)" that fails once it
-    /// is fixed: placements left on a screen the renderer switched away from, images a forced
-    /// frame places again without sending them after the host cleared the screen, and Kitty
-    /// images not placed again after a resize moved them.
+    /// is fixed: images a forced frame places again without sending them after the host cleared
+    /// the screen, and Kitty images not placed again after a resize moved them.
     gated: bool,
 
     fn height(self: *const Run) u32 {
@@ -699,6 +694,14 @@ const Run = struct {
 
     fn resolution(self: *Run) !void {
         try ok(ot.ot_session_set_image_resolution(self.context, self.sessionHandle(), self.width, rows, self.width * cell[0], rows * cell[1]));
+    }
+
+    /// Closing restores the main screen; no Kitty placement stays over the user's shell.
+    fn close(self: *Run) !?[]const u8 {
+        try ok(ot.ot_session_close(self.context, self.sessionHandle()));
+        try self.pump(c.OT_TERMINAL_RESTORED);
+        if (self.protocol == .kitty and self.term.?.graphics.get(.primary).placements.items.len != 0) return "close";
+        return null;
     }
 
     fn pump(self: *Run, phase: u32) !void {
@@ -849,7 +852,6 @@ const Run = struct {
                     const key = term.terminal.screens.active_key;
                     const graphics = term.graphics.get(key);
                     for (graphics.placements.items) |placement| {
-                        if (self.leftover(graphics, placement)) continue;
                         const at = term.origin(key, placement) orelse continue;
                         if (at[1] + placement.rows > 0) return self.reportCell("suspend", @intCast(at[0]), @intCast(@max(0, at[1])), "a placement stays after suspend");
                     }
@@ -1094,14 +1096,6 @@ const Run = struct {
         };
     }
 
-    /// Known defect, gated: the renderer keeps no image state per screen, so what it placed on a
-    /// screen it switched away from stays there. The rows "... (known, gated)" keep the cases.
-    fn leftover(self: *const Run, graphics: Graphics, placement: Placement) bool {
-        if (!self.gated or placement.epoch == graphics.left) return false;
-        model.count("gated left screen");
-        return true;
-    }
-
     /// Explains a failure, except in the rows that expect one.
     fn say(self: *const Run, comptime text: []const u8, args: anytype) void {
         if (self.gated) std.debug.print(text, args);
@@ -1150,7 +1144,6 @@ const Run = struct {
                 const origin = term.origin(key, placement) orelse continue;
                 const area: Rect = .{ .x = origin[0], .y = origin[1], .w = placement.cols, .h = placement.rows };
                 if (!area.contains(@intCast(x), @intCast(y))) continue;
-                if (self.leftover(graphics, placement)) continue;
                 count += 1;
                 if (covering) |other| {
                     tied = tied or other.z == placement.z;
@@ -1219,11 +1212,20 @@ test "Image placement: after any invalidation each visible image shows once at i
     }
 }
 
-test "Image placement: placements left on a screen, lost after a clear, moved by a resize (known, gated)" {
+test "Image placement: a screen switch deletes the images on the screen it leaves" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const commands = [_]Op{ .{ .frame = false }, .{ .screen = .{ .mode = .alternate, .footer = 0 } }, .pause };
+    // Every run ends with a close: from the alternate screen, then after a suspend and resume.
+    for ([_]usize{ 2, 3 }) |count| {
+        var harness: Harness = .{ .protocol = .kitty };
+        try std.testing.expectEqual(null, try harness.run(arena_state.allocator(), commands[0..count]));
+    }
+}
+
+test "Image placement: lost after a clear, moved by a resize (known, gated)" {
     const Row = struct { property: []const u8, commands: []const Op };
     const known = [_]Row{
-        // The images placed on the main screen stay there: suspend deletes them on the alternate.
-        .{ .property = "suspend", .commands = &.{ .{ .frame = false }, .{ .screen = .{ .mode = .alternate, .footer = 0 } }, .pause } },
         // ESC[2J freed the images; the forced frame places them without sending them.
         .{ .property = "put", .commands = &.{ .{ .frame = false }, .clear, .{ .frame = false } } },
         // Narrowing reflows the main screen and moves the placements; the frame leaves them.
