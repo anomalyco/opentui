@@ -17,9 +17,10 @@ int otv_open(const char *path, const otv_limits *limits, otv_decoder **out_decod
 void otv_close(otv_decoder **decoder) {
     if (decoder) *decoder = NULL;
 }
-int otv_seek(otv_decoder *decoder, int64_t target_us) {
+int otv_seek(otv_decoder *decoder, int64_t target_us, int64_t video_target_us) {
     (void)decoder;
     (void)target_us;
+    (void)video_target_us;
     return OTV_ERROR;
 }
 int otv_set_output_size(otv_decoder *decoder, uint32_t width, uint32_t height, uint32_t cover, otv_region crop) {
@@ -517,11 +518,11 @@ static int seek_stream(otv_decoder *decoder, ot_stream_decoder *stream, int64_t 
     return OTV_OK;
 }
 
-int otv_seek(otv_decoder *decoder, int64_t target_us) {
+int otv_seek(otv_decoder *decoder, int64_t target_us, int64_t video_target_us) {
     if (!decoder) return OTV_ERROR;
     if (target_us < 0) target_us = 0;
     if (decoder->duration_us > 0 && target_us > decoder->duration_us) target_us = decoder->duration_us;
-    if (seek_stream(decoder, &decoder->video, target_us) != OTV_OK) {
+    if (seek_stream(decoder, &decoder->video, video_target_us) != OTV_OK) {
         snprintf(decoder->error, sizeof(decoder->error), "%s", decoder->video.error);
         return OTV_ERROR;
     }

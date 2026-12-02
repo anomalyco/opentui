@@ -115,6 +115,8 @@ const Op = union(enum) {
     advance: u32,
     /// Presentation intervals of steady playback.
     tick: u8,
+    /// Paints 125 ms apart, in rows only.
+    slow: u8,
     paint,
     read,
 };
@@ -332,7 +334,8 @@ const Run = struct {
                 model.count(if (valid) "max fps" else "rejected");
             },
             .advance => |us| return self.advance(us),
-            .tick => |intervals| return self.tick(intervals),
+            .tick => |intervals| return self.tick(intervals, false),
+            .slow => |paints| return self.tick(paints, true),
             .paint => return self.paint(),
             .read => {
                 if (m.source == null) {
@@ -423,12 +426,6 @@ const Run = struct {
         const lo = std.math.clamp(window[0] + m.offset, 0, m.duration - 1);
         const hi = if (end or m.ended) m.duration - 1 else std.math.clamp(top + m.offset, 0, m.duration - 1);
         if (state.frame_pts_us < 0 or state.frame_pts_us > hi or state.frame_pts_us <= lo - frame_us - 1) {
-            if (self.gate and m.offset < 0 and state.frame_pts_us > hi and state.frame_pts_us <= top) {
-                // Known defect: a seek positions the decoder at the clock, not at the clock plus a
-                // negative offset, so it shows a frame between the two.
-                model.count("gated seek past negative offset");
-                return null;
-            }
             return "seek-frame";
         }
         return null;
@@ -436,19 +433,20 @@ const Run = struct {
 
     /// Intervals of playback as a renderer paints it: each moves the clock by one presentation
     /// interval, posts the next frame with a paint, lets the decode worker finish it, and
-    /// presents it with a paint when due.
-    fn tick(self: *Run, intervals: u8) !?[]const u8 {
+    /// presents it with a paint when due. Slow paints come 125 ms apart, each presenting the frame
+    /// the one before it posted.
+    fn tick(self: *Run, intervals: u8, slow: bool) !?[]const u8 {
         const m = &self.model;
         for (0..intervals) |index| {
             if (m.source == null) return null;
             const fps: i64 = @min(24, m.max_fps);
-            const interval = @divTrunc(1_000_000 + fps - 1, fps);
+            const interval = if (slow) 125_000 else @divTrunc(1_000_000 + fps - 1, fps);
             if (try self.advance(@intCast(interval))) |failure| return failure;
             if (try self.paint()) |failure| return failure;
             if (!m.playing) return null;
             self.player().video.drainPreparation() catch {};
             const lo = m.time.lo;
-            if (try self.paint()) |failure| return failure;
+            if (!slow) if (try self.paint()) |failure| return failure;
             // After a few intervals of steady playback the frame keeps up with the clock.
             if (index < 2 or !m.playing or m.regime == .either or m.time.upper(clock.now()) + 4 * interval >= m.duration) continue;
             var state: c.ot_video_state = undefined;
@@ -456,14 +454,9 @@ const Run = struct {
             model.count("tick checked");
             // The scheduler aims ahead by its measured preparation and output latency, so frames
             // may trail by that lead too; under load it grows.
-            const due: i64 = @max(0, lo + m.offset);
+            const due: i64 = std.math.clamp(lo + m.offset, 0, m.duration - 1);
             const lead: i64 = self.player().video.state.sync_lead_us;
             if (state.flags & c.OT_VIDEO_PLAYING == 0 or state.frame_pts_us >= due - 3 * @max(interval, frame_us) - lead) continue;
-            if (self.gate and m.offset < 0) {
-                // Known defect: with a negative offset every prepared frame looks stale and is dropped.
-                model.count("gated frame behind negative offset");
-                return null;
-            }
             return "frame-behind";
         }
         return null;
@@ -643,9 +636,21 @@ test "Media clock model: play, pause, seek, loop and source replacement follow o
     try model.check(Harness, &harness, .{ .seeds = 64, .steps = 24 });
     // A loop restarts at the time that ran past the end; the CI seeds reach no wall-clock loop.
     try std.testing.expectEqual(null, try harness.run(std.testing.allocator, &.{ .{ .open = 1 }, .{ .loop = 1 }, .{ .seek = .{ .kind = 2, .raw = 27_179 } }, .play, .{ .tick = 3 } }));
+    const offsets = [_][]const Op{
+        // Offset -11,149 us and a seek to 1,010,794, past the keyframe at 1,000,000: the frame due is 958,333.
+        &.{ .{ .open = 2 }, .{ .offset = -11_149 }, .{ .seek = .{ .kind = 1, .raw = 3_427_010_794 } }, .paint },
+        // Playback keeps up with the clock plus the offset, also when it is less than a frame, or
+        // beyond the end of the clip.
+        &.{ .{ .open = 0 }, .{ .offset = -120_000 }, .play, .{ .tick = 6 }, .{ .tick = 6 } },
+        &.{ .{ .open = 1 }, .{ .offset = -20_000 }, .play, .{ .tick = 6 }, .{ .tick = 6 } },
+        &.{ .{ .open = 1 }, .play, .{ .tick = 3 }, .{ .offset = video.max_av_sync_offset_us }, .{ .tick = 6 } },
+        // Slow paints keep up at a positive offset.
+        &.{ .{ .open = 1 }, .{ .offset = 100_000 }, .play, .{ .slow = 8 } },
+    };
+    for (offsets) |trace| try std.testing.expectEqual(null, try harness.run(std.testing.allocator, trace));
 }
 
-test "Media clock model: seeks to the end and negative A/V offsets show the wrong frame (known, gated)" {
+test "Media clock model: seeks to the end show the wrong frame (known, gated)" {
     // Each row fails its property today. When a defect is fixed, its row passes and this test
     // fails with a message: delete the row and its gate.
     var harness: Harness = .{ .gate = false };
@@ -655,11 +660,6 @@ test "Media clock model: seeks to the end and negative A/V offsets show the wron
         .{ .property = "seek-frame", .trace = &.{ .{ .open = 0 }, .{ .seek = .{ .kind = 3, .raw = 0 } }, .paint } },
         // A seek past the end clamps to the end and shows nothing, without audio too.
         .{ .property = "seek-frame", .trace = &.{ .{ .open = 1 }, .paint, .{ .seek = .{ .kind = 4, .raw = 0 } }, .paint } },
-        // Offset -11,149 us and a seek to 1,010,794: the frame due is 958,333, the decoder shows 1,000,000.
-        .{ .property = "seek-frame", .trace = &.{ .{ .open = 2 }, .{ .offset = -11_149 }, .{ .seek = .{ .kind = 1, .raw = 3_427_010_794 } }, .paint } },
-        // A negative offset: prepared frames go stale before they are due, so playback drops frames
-        // from about -15 ms and freezes further down; here the first frame stays while the clock runs.
-        .{ .property = "frame-behind", .trace = &.{ .{ .open = 0 }, .{ .offset = -120_000 }, .play, .{ .tick = 6 }, .{ .tick = 6 } } },
     };
     for (rows) |row| {
         const failure = try harness.run(std.testing.allocator, row.trace) orelse {
