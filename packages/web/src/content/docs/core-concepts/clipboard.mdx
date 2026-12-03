@@ -210,6 +210,11 @@ When a service reaches `maxConcurrentOperations`, additional operations resolve 
 not throw. The service exposes the resolved `maxWriteBytes` value, so you can check the text size before you
 write.
 
+On Wayland, a service keeps the text of at most four writes, shared by both selections, to serve pastes. When all four
+are in use, a new write drops the oldest replaced one, one that nobody reads first. A paste from the dropped write,
+which can be of the other selection, ends early and receives cut-off or empty text. The current text of a selection is
+never dropped.
+
 ## Cancellation
 
 Every operation accepts an `AbortSignal`. Cancellation is cooperative. On Windows and macOS, a cancelled or timed-out
