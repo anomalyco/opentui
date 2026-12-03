@@ -389,6 +389,9 @@ pub const Session = struct {
     pub fn write(self: *Session, bytes: []const u8) Error!void {
         try self.checkWriting();
         try self.output.writeAtomic(bytes);
+        // kitty and Ghostty free the images a screen clear leaves without a placement.
+        const clears = std.mem.find(u8, bytes, "\x1b[2J") != null or std.mem.find(u8, bytes, "\x1b[3J") != null;
+        if (clears) if (self.renderer) |value| value.loseKittyImages();
     }
 
     fn checkWriting(self: *const Session) Error!void {

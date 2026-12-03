@@ -201,8 +201,6 @@ const Term = struct {
     /// Puts that named an image the screen does not hold, since the last frame check.
     lost_puts: u32 = 0,
     sixels: std.ArrayList(SixelDraw) = .empty,
-    /// ESC[2J frees images left without a placement, as kitty and Ghostty do.
-    erase_frees: bool = true,
 
     fn screen(self: *Term) *vt.Screen {
         return self.terminal.screens.active;
@@ -278,9 +276,7 @@ const Term = struct {
                             var unplaced: std.ArrayList(u32) = .empty;
                             var ids = graphics.images.keyIterator();
                             while (ids.next()) |id| if (!placed(graphics, id.*)) try unplaced.append(self.arena, id.*);
-                            if (self.erase_frees) {
-                                for (unplaced.items) |id| _ = graphics.images.remove(id);
-                            }
+                            for (unplaced.items) |id| _ = graphics.images.remove(id);
                         } else if (key == .alternate and before != .alternate) {
                             self.dropWhere(key, null, null, false);
                             graphics.images.clearRetainingCapacity();
@@ -472,7 +468,7 @@ const Node = struct {
 const Harness = struct {
     pub const Command = Op;
     protocol: Protocol,
-    /// Whether the known defects are gated (see Run.gated).
+    /// Whether the known defect is gated (see Run.gated).
     gated: bool = true,
 
     pub fn generate(_: *Harness, arena: std.mem.Allocator, random: std.Random, steps: usize) ![]Op {
@@ -550,12 +546,11 @@ const Run = struct {
     pending: std.ArrayList(u8) = .empty,
     /// The screen changed under the images (screen switch or resume): every image may upload.
     invalidated: bool = true,
-    /// The host cleared the terminal: the next frame is forced.
+    /// The host cleared the terminal: every Kitty image uploads, and Sixels need a forced frame.
     cleared: bool = false,
     now_ns: u64 = 0,
-    /// Known defects the walks step around; each has a row "(known, gated)" that fails once it
-    /// is fixed: images a forced frame places again without sending them after the host cleared
-    /// the screen, and Kitty images not placed again after a resize moved them.
+    /// The known defect the walks step around; its row "(known, gated)" fails once it is fixed:
+    /// Kitty images not placed again after a resize moved them.
     gated: bool,
 
     fn height(self: *const Run) u32 {
@@ -861,16 +856,19 @@ const Run = struct {
                 self.invalidated = true;
             },
             .clear => {
-                if (self.mode == .split) return null;
-                try ok(ot.ot_session_write(self.context, self.sessionHandle(), "\x1b[H\x1b[2J", 7));
-                // Known defect, gated: a forced frame places Kitty images again without sending
-                // them, and the clear freed them. The rows "... (known, gated)" keep the case.
-                self.term.?.erase_frees = !self.gated;
-                defer self.term.?.erase_frees = true;
+                // In a split footer, the replay reset (renderer.ts applySplitFooterReplayReset),
+                // which waits for pending output.
+                if (self.mode == .split and self.pending.items.len > 0) return null;
+                const bytes = "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H";
+                try ok(ot.ot_session_write(self.context, self.sessionHandle(), bytes, bytes.len));
                 try self.drain();
-                if (self.gated and self.protocol == .kitty) model.count("gated clear");
+                if (self.mode == .split) {
+                    try self.splitControl(0, &.{ 0, self.pinned() });
+                    self.published = 0;
+                    self.tail = false;
+                    model.count("replay");
+                } else model.count("clear");
                 self.cleared = true;
-                model.count("clear");
             },
             .frame => |force| return self.frame(force),
         }
@@ -1050,7 +1048,7 @@ const Run = struct {
             node.content = content;
         }
 
-        const forced: u32 = @intFromBool(force or self.cleared);
+        const forced: u32 = @intFromBool(force or (self.cleared and self.protocol == .sixel));
         var status: u32 = 0;
         if (self.mode == .split) {
             var snapshots: [c.OT_SPLIT_SNAPSHOTS_MAX]c.ot_split_snapshot = undefined;
@@ -1223,11 +1221,20 @@ test "Image placement: a screen switch deletes the images on the screen it leave
     }
 }
 
-test "Image placement: lost after a clear, moved by a resize (known, gated)" {
+test "Image placement: a frame after a clear or a split replay reset sends the images again" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const split: Op = .{ .screen = .{ .mode = .split, .footer = 1 } };
+    for ([_]Op{ .{ .frame = false }, split }) |start| for ([_]bool{ false, true }) |force| {
+        var harness: Harness = .{ .protocol = .kitty };
+        const commands = [_]Op{ start, .{ .frame = false }, .clear, .{ .frame = force } };
+        try std.testing.expectEqual(null, try harness.run(arena_state.allocator(), &commands));
+    };
+}
+
+test "Image placement: moved by a resize (known, gated)" {
     const Row = struct { property: []const u8, commands: []const Op };
     const known = [_]Row{
-        // ESC[2J freed the images; the forced frame places them without sending them.
-        .{ .property = "put", .commands = &.{ .{ .frame = false }, .clear, .{ .frame = false } } },
         // Narrowing reflows the main screen and moves the placements; the frame leaves them.
         .{ .property = "stale", .commands = &.{ .{ .frame = false }, .{ .crop = .{ .node = 0, .crop = 3 } }, .{ .resize = 2 }, .{ .frame = false } } },
     };

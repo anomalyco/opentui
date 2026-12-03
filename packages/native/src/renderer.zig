@@ -223,6 +223,8 @@ const CommittedImage = struct {
     // size and source size stay the same. A retry's copy that waits is marked too.
     oversize: bool = false,
     copy: KittyCopy = .none,
+    // A Kitty image the terminal may have freed since it was sent.
+    lost: bool = false,
 };
 
 // What a live Kitty transmit holds (`kittyCopySize`): the image, the source rectangle scaled
@@ -1753,7 +1755,7 @@ pub const CliRenderer = struct {
                 a.pixel_width != b.pixel_width or a.pixel_height != b.pixel_height) return true;
             if (a.source_x != b.source_x or a.source_y != b.source_y or a.source_width != b.source_width or a.source_height != b.source_height or a.opacity != b.opacity) return true;
             // A Kitty upload that was too large is tried again as a copy.
-            if (self.nextPlacementProtocol(a) != b.protocol or (b.oversize and b.protocol == .kitty)) return true;
+            if (self.nextPlacementProtocol(a) != b.protocol or b.lost or (b.oversize and b.protocol == .kitty)) return true;
             if (self.nextPlacementProtocol(a) == .kitty and index < self.imageDirty.items.len) {
                 const reservation = self.imageDirty.items[index].reservation;
                 if (reservation.intact != b.reservation_intact or reservation.hash != b.reservation_hash) return true;
@@ -2257,7 +2259,7 @@ pub const CliRenderer = struct {
         tmux: bool,
     ) !void {
         const previous = if (!self.imageScreenInvalidated) (if (self.currentImageForPlacement(placement.placement_id)) |current|
-            if (current.protocol == .kitty and current.image_handle == placement.image_handle and !current.oversize) current else null
+            if (current.protocol == .kitty and current.image_handle == placement.image_handle and !current.oversize and !current.lost) current else null
         else
             null) else null;
         const image_id = self.kittyImageId(placement.placement_id);
@@ -3184,6 +3186,13 @@ pub const CliRenderer = struct {
         if (self.host_driven_time or self.kittyTransport.pendingCount() == 0) return null;
         const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
         return @intCast(std.math.clamp(now, 0, std.math.maxInt(u64)));
+    }
+
+    /// The terminal may have freed its Kitty images. A frame whose output is pending was encoded before.
+    pub fn loseKittyImages(self: *CliRenderer) void {
+        for ([_][]CommittedImage{ self.currentImages.items, self.pendingImages.items }) |images| {
+            for (images) |*image| image.lost = image.protocol == .kitty;
+        }
     }
 
     fn invalidateKittyImages(self: *CliRenderer) void {
