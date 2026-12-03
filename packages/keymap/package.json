@@ -1,6 +1,6 @@
 {
   "name": "@opentui/keymap",
-  "version": "0.9.12",
+  "version": "0.9.13",
   "description": "Standalone keymap package for OpenTUI",
   "license": "MIT",
   "repository": {
