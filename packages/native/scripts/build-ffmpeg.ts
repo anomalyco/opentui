@@ -19,8 +19,8 @@ import { fileURLToPath } from "node:url"
 const VERSION = "9.0.2"
 const SHA256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
 const URL = `https://ffmpeg.org/releases/ffmpeg-${VERSION}.tar.xz`
-const ZLIB_VERSION = "1.3.2"
-const ZLIB_SHA256 = "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
+const ZLIB_VERSION = "1.4"
+const ZLIB_SHA256 = "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
 const ZLIB_URL = `https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz`
 // FFmpeg's x86_64 SIMD assembly needs NASM on the build host.
 const NASM_VERSION = "3.02"
@@ -31,7 +31,7 @@ const NASM_URL = `https://www.nasm.us/pub/nasm/releasebuilds/${NASM_VERSION}/nas
 const MACOS_VERSION_MIN = "13.0"
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 // zig cc compiles the objects, so a new Zig version (build.zig.zon's) is a new revision.
-const BUILD_REVISION = `6-zig-${readFileSync(join(root, "build.zig.zon"), "utf8").match(/\.minimum_zig_version = "([^"]+)"/)![1]}`
+const BUILD_REVISION = `7-zig-${readFileSync(join(root, "build.zig.zon"), "utf8").match(/\.minimum_zig_version = "([^"]+)"/)![1]}`
 const cache = join(root, ".cache", "ffmpeg")
 const archive = join(cache, "downloads", `ffmpeg-${VERSION}.tar.xz`)
 const source = join(cache, "sources", `ffmpeg-${VERSION}`)
