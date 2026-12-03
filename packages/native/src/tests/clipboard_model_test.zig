@@ -51,8 +51,6 @@ const timeout_ms = 600_000;
 const proxy_base: u32 = 0x1000;
 const external: u8 = 255;
 const external_label: u32 = 0x8000_0000;
-/// host.zig's ErrorCode.wayland_provider.
-const wayland_provider_error: u32 = 103;
 
 // The compositor
 
@@ -93,8 +91,8 @@ const Proxy = struct {
     dead: bool = false,
     /// An offer: its source.
     source: u32 = 0,
-    /// A source: the compositor delivered it a transfer.
-    served: bool = false,
+    /// A source: its client was told it is cancelled.
+    cancelled: bool = false,
 };
 
 const Event = union(enum) {
@@ -102,7 +100,8 @@ const Event = union(enum) {
     data_offer: u32,
     mime: struct { offer: u32, mime: Mime },
     selection: struct { primary: bool, offer: u32 },
-    send: struct { source: u32, mime: Mime, fd: Fd },
+    /// A reader is the request that asked for the transfer (0 for another application).
+    send: struct { source: u32, reader: u32 = 0, mime: Mime, fd: Fd },
     cancelled: u32,
 };
 
@@ -265,7 +264,7 @@ const Compositor = struct {
         }
         const client = f.clients.items[owner];
         if (!client.connected or client.broken) return posix_io.close(copy);
-        f.queue(owner, .{ .send = .{ .source = source, .mime = mime, .fd = copy } });
+        f.queue(owner, .{ .send = .{ .source = source, .reader = f.current, .mime = mime, .fd = copy } });
     }
 
     fn deliver(f: *Compositor, client: u8, event: Event) void {
@@ -308,14 +307,19 @@ const Compositor = struct {
                 const proxy = f.at(send.source);
                 const listener = proxy.listener orelse return posix_io.close(send.fd);
                 if (!proxy.live) return posix_io.close(send.fd);
-                proxy.served = true;
                 const call: Send = @ptrCast(listener[0]);
                 call(proxy.data, ptr(send.source), mimeName(send.mime).ptr, send.fd);
+                // A live provider that closes the pipe at once is at its transfer limit.
+                const closed = std.posix.errno(std.posix.system.fcntl(send.fd, std.posix.F.GETFD, @as(c_int, 0))) != .SUCCESS;
+                if (closed and !proxy.cancelled) if (harness.?.opOf(send.reader)) |op| {
+                    op.refused = true;
+                };
             },
             .cancelled => |id| {
                 const proxy = f.at(id);
                 const listener = proxy.listener orelse return;
                 if (!proxy.live) return;
+                proxy.cancelled = true;
                 const call: Plain = @ptrCast(listener[1]);
                 call(proxy.data, ptr(id));
             },
@@ -583,6 +587,8 @@ const Op = struct {
     /// Its service was destroyed.
     gone: bool = false,
     landed: bool = false,
+    /// A read: its own service's provider refused it a transfer.
+    refused: bool = false,
     /// The compositor dropped its connection while it was pending.
     trouble: bool = false,
 
@@ -638,7 +644,7 @@ const Harness = struct {
     step: usize = 0,
     /// MODEL_SEED prints why a check failed.
     verbose: bool = false,
-    /// Whether the known failures pass (see the gated rows below).
+    /// Whether the known failure passes (see the gated row below).
     gate: bool = true,
     /// Each service's provider transfer limit; four lets concurrent reads reach it.
     transfers: u32 = 4,
@@ -785,34 +791,9 @@ const Harness = struct {
             .failed => op.trouble,
             else => false,
         };
-        if (!fits and !h.known(op, status)) return h.fail("own-result", "status does not fit the request");
+        if (!fits) return h.fail("own-result", "status does not fit the request");
         if (status == .written or status == .cleared) h.settled_now = .{ .id = @intCast(index + 1), .status = status };
         return h.checkResult(op, status);
-    }
-
-    /// Known defects the walks gate (the fixed rows below fail without the gate): a write fails
-    /// with the provider error while a superseded provider of its selection still holds a slot,
-    /// because the compositor has not yet cancelled it or it was asked for a transfer; and a read
-    /// of a service's own selection settles as zero-byte text when the provider is at its
-    /// transfer limit.
-    fn known(h: *Harness, op: *Op, status: Status) bool {
-        if (!h.gate or status != .failed or op.kind != .write) return false;
-        var code: u32 = 0;
-        if (clip.ot_clipboard_operation_result_error_code(h.contexts[op.ctx], &op.handle, &code) != @backingInt(host.CopyStatus.ok)) return false;
-        if (code != wayland_provider_error) return false;
-        for (h.f.proxies.items, 0..) |proxy, index| {
-            const id = proxy_base + @as(u32, @intCast(index));
-            const writer = h.opOf(proxy.label) orelse continue;
-            if (proxy.kind != .source or !proxy.live or writer.ctx != op.ctx or writer.sel != op.sel or h.f.selection[op.sel] == id) continue;
-            const client = h.f.clients.items[proxy.client];
-            const uncancelled = for (client.events.items) |event| {
-                if (event == .cancelled and event.cancelled == id) break true;
-            } else false;
-            if (!client.connected or !(uncancelled or proxy.served)) continue;
-            model.count("gated provider limit");
-            return true;
-        }
-        return false;
     }
 
     fn copyResult(h: *Harness, op: *Op, comptime which: enum { mime, data }) ?[]u8 {
@@ -863,11 +844,12 @@ const Harness = struct {
             }
             if (h.isImage(label) == png and std.mem.eql(u8, h.bytes(label), data)) return null;
         }
-        if (h.gate and !png and data.len == 0) {
-            for (window) |label| if (h.opOf(label) != null) {
-                model.count("gated transfer limit");
-                return null;
-            };
+        // Known defect the walks gate (the known row below fails without the gate): a read of a
+        // service's own selection settles as zero-byte text when the provider refuses it a transfer at
+        // its limit. A read that a dropped provider cuts short is not gated.
+        if (h.gate and !png and data.len == 0 and op.refused) {
+            model.count("gated transfer limit");
+            return null;
         }
         return h.fail("own-result", "read value not in the window");
     }
@@ -1232,15 +1214,15 @@ test "Clipboard ABI model: the newest request wins and only the owning thread us
     try model.check(Harness, &model_harness, .{ .seeds = 64, .steps = 40 });
 }
 
-test "Clipboard ABI model: the newest write fails and a read reads empty text at the provider limits (known, gated)" {
-    // Each row fails its property today. When the defect is fixed, a row passes and this test
-    // fails with a message: delete it and `known`.
+test "Clipboard ABI model: the newest quick write wins; a read reads empty text at the transfer limit (known, gated)" {
+    // The known row fails its property today. When the defect is fixed, the row passes and this
+    // test fails with a message: drop its `known` and the gate.
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const rows = [_]struct { transfers: u32 = 4, trace: []const ModelCommand }{
+    const rows = [_]struct { transfers: u32 = 4, known: bool = false, trace: []const ModelCommand }{
         // Write 1 is published; the service's own read of it asks write 1's provider for a
-        // transfer; write 3 replaces it; write 4 fails, and the selection keeps write 3.
+        // transfer; write 3 replaces it; write 4 still wins, and the read still gets write 1.
         .{ .trace = &.{
             .{ .write = .{ .ctx = 0, .sel = 0, .zero = false } },
             .{ .poll = .{ .pick = 0 } },
@@ -1255,7 +1237,7 @@ test "Clipboard ABI model: the newest write fails and a read reads empty text at
             .{ .poll = .{ .pick = 3 } },
         } },
         // Two quick writes after write 1: the compositor has not yet told the service that write 2
-        // replaced write 1, so write 3, the newest, fails and the selection keeps write 2.
+        // replaced write 1, and write 3, the newest, wins.
         .{ .trace = &.{
             .{ .write = .{ .ctx = 0, .sel = 0, .zero = false } },
             .{ .poll = .{ .pick = 0 } },
@@ -1267,9 +1249,28 @@ test "Clipboard ABI model: the newest write fails and a read reads empty text at
             .{ .write = .{ .ctx = 0, .sel = 0, .zero = false } },
             .{ .poll = .{ .pick = 2 } },
         } },
+        // The service's own reads of writes 1 and 3 are in flight when write 5 is published: both
+        // replaced providers keep serving, so the read of write 1 gets its text.
+        .{ .trace = &.{
+            .{ .write = .{ .ctx = 0, .sel = 0, .zero = false } },
+            .{ .poll = .{ .pick = 0 } },
+            .{ .poll = .{ .pick = 0 } },
+            .{ .poll = .{ .pick = 0 } },
+            .{ .read = .{ .ctx = 0, .sel = 0, .types = 0 } },
+            .{ .poll = .{ .pick = 1 } },
+            .{ .poll = .{ .pick = 1 } },
+            .{ .write = .{ .ctx = 0, .sel = 0, .zero = false } },
+            .{ .poll = .{ .pick = 2 } },
+            .{ .read = .{ .ctx = 0, .sel = 0, .types = 0 } },
+            .{ .poll = .{ .pick = 3 } },
+            .{ .poll = .{ .pick = 3 } },
+            .{ .write = .{ .ctx = 0, .sel = 0, .zero = false } },
+            .{ .poll = .{ .pick = 4 } },
+            .{ .poll = .{ .pick = 1 } },
+        } },
         // With one transfer per provider, the second of two reads of write 1 is refused its
         // transfer and settles as a successful read of zero-byte text.
-        .{ .transfers = 1, .trace = &.{
+        .{ .transfers = 1, .known = true, .trace = &.{
             .{ .write = .{ .ctx = 0, .sel = 0, .zero = false } },
             .{ .poll = .{ .pick = 0 } },
             .{ .poll = .{ .pick = 0 } },
@@ -1285,9 +1286,14 @@ test "Clipboard ABI model: the newest write fails and a read reads empty text at
         } },
     };
     for (rows) |row| {
-        var row_harness: Harness = .{ .gate = false, .transfers = row.transfers };
-        const failure = try row_harness.run(arena_state.allocator(), row.trace) orelse {
-            std.debug.print("the defect is fixed: remove the gate and these rows\n", .{});
+        var row_harness: Harness = .{ .gate = !row.known, .transfers = row.transfers };
+        const result = try row_harness.run(arena_state.allocator(), row.trace);
+        if (!row.known) {
+            try std.testing.expect(result == null);
+            continue;
+        }
+        const failure = result orelse {
+            std.debug.print("the defect is fixed: remove the gate and the row's known\n", .{});
             return error.KnownDefectFixed;
         };
         try std.testing.expectEqualStrings("own-result", failure.property);

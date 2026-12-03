@@ -688,17 +688,13 @@ int otv_decode_frame(otv_decoder *decoder, int64_t target_us, const uint8_t **ou
                           int64_t *out_pts_us, uint64_t *out_serial) {
     if (!decoder || !out_rgba || !out_width || !out_height || !out_stride || !out_pts_us || !out_serial)
         return OTV_ERROR;
-    int reached_eof = 0;
     if (skip_to_keyframe(decoder, target_us) != OTV_OK) return OTV_ERROR;
     for (;;) {
         if (__atomic_load_n(&decoder->cancel, __ATOMIC_ACQUIRE)) return OTV_CANCELLED;
         AVFrame *candidate = decoder->video_lookahead;
         if (!candidate->buf[0]) {
             int result = receive_or_read(decoder, &decoder->video);
-            if (result == OTV_EOF) {
-                reached_eof = 1;
-                break;
-            }
+            if (result == OTV_EOF) break;
             if (result != OTV_OK) {
                 const AVCodecContext *codec = decoder->video.codec;
                 if (result == OTV_ERROR && exceeds_limits(decoder, codec->width, codec->height))
@@ -732,7 +728,6 @@ int otv_decode_frame(otv_decoder *decoder, int64_t target_us, const uint8_t **ou
         if (candidate == decoder->video_lookahead) av_frame_unref(decoder->video_lookahead);
         if (pts >= target_us) break;
     }
-    if (reached_eof && decoder->duration_us > 0 && target_us >= decoder->duration_us) return OTV_EOF;
     if (!decoder->video_selected->buf[0]) return OTV_EOF;
     if (!decoder->rgba || decoder->converted_serial != decoder->frame_serial) {
         if (convert_video_frame(decoder, decoder->video_selected, decoder->selected_pts_us) != OTV_OK) return OTV_ERROR;

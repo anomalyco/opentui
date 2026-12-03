@@ -35,7 +35,6 @@ pub const State = extern struct {
     frame_pts_us: i64 = -1,
     frame_serial: u64 = 0,
     has_frame: u32 = 0,
-    ended: u32 = 0,
     playing: u32 = 0,
     buffering: u32 = 0,
     audio_active: u32 = 0,
@@ -150,7 +149,6 @@ const ProduceRequest = struct {
 
 const ProduceOutcome = struct {
     frame: ?PreparedFrame = null,
-    reached_end: bool = false,
     failed: ?anyerror = null,
     elapsed_us: u32 = 0,
 };
@@ -416,7 +414,6 @@ pub const Video = struct {
         self.audio_base_us = target_us;
         self.state.current_time_us = target_us;
         self.state.frame_pts_us = -1;
-        self.state.ended = 0;
         self.state.frame_serial = 0;
         self.state.has_frame = 0;
         self.current_image = null;
@@ -444,11 +441,6 @@ pub const Video = struct {
             self.captureVideoError();
             return err;
         }
-        if (outcome.reached_end) {
-            self.state.ended = 1;
-            return false;
-        }
-        self.state.ended = 0;
         const decoded = outcome.frame orelse return false;
         self.last_produced_pts_us = decoded.pts_us;
         self.resync_pending = false;
@@ -538,8 +530,7 @@ pub const Video = struct {
         var pts_us: i64 = -1;
         var serial: u64 = 0;
         const result = otv_decode_frame(self.decoder, request.target_us, &pixels, &width, &height, &stride, &pts_us, &serial);
-        if (result == otv_cancelled) return .{};
-        if (result == otv_eof) return .{ .reached_end = true };
+        if (result == otv_cancelled or result == otv_eof) return .{};
         if (result != 0 or pixels == null) return .{ .failed = error.DecodeFailed };
         if (serial == request.known_frame_serial or serial == request.known_prepared_serial) return .{};
         const required = @as(usize, stride) * height;
@@ -791,7 +782,6 @@ pub const Video = struct {
 
     pub fn play(self: *Video) void {
         self.wants_playback = true;
-        self.state.ended = 0;
         self.updateControl(.{ .playing = true });
         if (self.audio_engine != null and self.audio_thread == null) {
             self.audio_thread = std.Thread.spawn(.{}, audioMain, .{self}) catch blk: {
