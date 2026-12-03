@@ -163,7 +163,7 @@ extern fn otv_open(
     error_cap: u32,
 ) c_int;
 extern fn otv_close(decoder: *?*Decoder) void;
-extern fn otv_seek(decoder: *Decoder, target_us: i64) c_int;
+extern fn otv_seek(decoder: *Decoder, target_us: i64, video_target_us: i64) c_int;
 extern fn otv_set_output_size(decoder: *Decoder, width: u32, height: u32, cover: u32, crop: image.Region) c_int;
 extern fn otv_decode_frame(
     decoder: *Decoder,
@@ -394,7 +394,8 @@ pub const Video = struct {
         self.quiesceWorker();
         self.clearError();
         self.audio_decode_lock.lockUncancelable(io);
-        const sought = otv_seek(self.decoder, target_us) == 0;
+        // Video must not start past the frame due; a positive offset decodes forward to it.
+        const sought = otv_seek(self.decoder, target_us, @min(target_us, self.frameTarget(target_us))) == 0;
         if (sought and self.audio_engine != null) {
             // The audio thread replaces the stream, dropping the queued PCM of the old position.
             self.audio_lock.lockUncancelable(io);
@@ -421,19 +422,20 @@ pub const Video = struct {
         self.resync_pending = true;
     }
 
+    // Media time of the frame due at clock time_us: the clock plus the A/V offset within the source.
+    fn frameTarget(self: *const Video, time_us: i64) i64 {
+        const target = @max(0, time_us +| self.av_sync_offset_us);
+        const total = self.info.duration_us;
+        if (total <= 0) return target;
+        return if (time_us >= total) total else @min(target, total - 1);
+    }
+
     /// Synchronously produces the frame for target_us (first frame, seek preview).
     pub fn update(self: *Video, target_us: i64) !bool {
         if (target_us < 0) return error.InvalidArgument;
         const effective_target = self.clockTime(target_us);
-        var frame_target: i64 = @max(0, effective_target +| self.av_sync_offset_us);
-        if (self.info.duration_us > 0) {
-            frame_target = if (effective_target >= self.info.duration_us)
-                self.info.duration_us
-            else
-                @min(frame_target, self.info.duration_us - 1);
-        }
         self.state.current_time_us = effective_target;
-        const outcome = self.produceBlocking(frame_target);
+        const outcome = self.produceBlocking(self.frameTarget(effective_target));
         self.state.prepare_time_us = outcome.elapsed_us;
         if (outcome.failed) |err| {
             self.captureVideoError();
@@ -630,7 +632,9 @@ pub const Video = struct {
         self.updateSyncLead();
         const prepared = self.prepared_image orelse return;
         const prepared_pts = self.state.prepared_pts_us;
-        if (prepared_pts < self.state.current_time_us -| presentation_interval_us) {
+        // A negative offset makes frames due later than the clock, so they go stale later too.
+        const due = @min(self.state.current_time_us, self.frameTarget(self.state.current_time_us));
+        if (prepared_pts < due -| presentation_interval_us) {
             self.clearPrepared();
             self.resync_pending = true;
             return;
