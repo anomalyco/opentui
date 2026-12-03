@@ -188,7 +188,7 @@ const Model = struct {
 
 const Run = struct {
     context: *ot.ContextHandle,
-    /// Whether the known blank frame after a seek to the end passes.
+    /// Whether the known wrong frames at a negative A/V offset pass.
     gate: bool,
     session: c.ot_handle = undefined,
     node: c.ot_handle = undefined,
@@ -415,11 +415,6 @@ const Run = struct {
         // A seek to the end shows the last frame, as playback that runs into the end does. If
         // playback ended since the seek, the frame lies between the target and the end.
         const end = window[0] >= m.duration;
-        if (self.gate and (end or m.ended) and state.frame_pts_us == -1 and state.flags & c.OT_VIDEO_HAS_FRAME == 0) {
-            // Known defect: a decode at the end shows no frame.
-            model.count("gated no frame at end");
-            return null;
-        }
         const lo = std.math.clamp(window[0] + m.offset, 0, m.duration - 1);
         const hi = if (end or m.ended) m.duration - 1 else std.math.clamp(top + m.offset, 0, m.duration - 1);
         if (state.frame_pts_us < 0 or state.frame_pts_us > hi or state.frame_pts_us <= lo - frame_us - 1) {
@@ -643,18 +638,21 @@ test "Media clock model: play, pause, seek, loop and source replacement follow o
     try model.check(Harness, &harness, .{ .seeds = 64, .steps = 24 });
     // A loop restarts at the time that ran past the end; the CI seeds reach no wall-clock loop.
     try std.testing.expectEqual(null, try harness.run(std.testing.allocator, &.{ .{ .open = 1 }, .{ .loop = 1 }, .{ .seek = .{ .kind = 2, .raw = 27_179 } }, .play, .{ .tick = 3 } }));
+    // A seek to the end or past it shows the last frame: before or after a paint, with a loop, and
+    // while playing, where the end then stops playback.
+    for ([_][]const Op{
+        &.{ .{ .open = 0 }, .{ .seek = .{ .kind = 3, .raw = 0 } }, .paint },
+        &.{ .{ .open = 1 }, .paint, .{ .seek = .{ .kind = 4, .raw = 0 } }, .paint },
+        &.{ .{ .open = 2 }, .{ .loop = 1 }, .paint, .{ .seek = .{ .kind = 4, .raw = 0 } }, .paint },
+        &.{ .{ .open = 1 }, .paint, .play, .{ .seek = .{ .kind = 3, .raw = 0 } }, .paint },
+    }) |trace| try std.testing.expectEqual(null, try harness.run(std.testing.allocator, trace));
 }
 
-test "Media clock model: seeks to the end and negative A/V offsets show the wrong frame (known, gated)" {
+test "Media clock model: negative A/V offsets show the wrong frame (known, gated)" {
     // Each row fails its property today. When a defect is fixed, its row passes and this test
     // fails with a message: delete the row and its gate.
     var harness: Harness = .{ .gate = false };
     const rows = [_]struct { property: []const u8, trace: []const Op }{
-        // A paused seek to the end shows no frame (frame_pts -1); a seek to duration - 1 shows the
-        // last frame, and playing into the end keeps it.
-        .{ .property = "seek-frame", .trace = &.{ .{ .open = 0 }, .{ .seek = .{ .kind = 3, .raw = 0 } }, .paint } },
-        // A seek past the end clamps to the end and shows nothing, without audio too.
-        .{ .property = "seek-frame", .trace = &.{ .{ .open = 1 }, .paint, .{ .seek = .{ .kind = 4, .raw = 0 } }, .paint } },
         // Offset -11,149 us and a seek to 1,010,794: the frame due is 958,333, the decoder shows 1,000,000.
         .{ .property = "seek-frame", .trace = &.{ .{ .open = 2 }, .{ .offset = -11_149 }, .{ .seek = .{ .kind = 1, .raw = 3_427_010_794 } }, .paint } },
         // A negative offset: prepared frames go stale before they are due, so playback drops frames
