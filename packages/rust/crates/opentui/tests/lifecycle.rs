@@ -95,6 +95,9 @@ fn quitting_restores_the_terminal() {
         run.press("q");
         assert_eq!(run.code(), Some(0), "{arguments:?}");
         run.after_leaving();
+        // The pseudo-terminal reports no default color, so the app asks for no palette colors. Windows' pseudoconsole
+        // may answer queries itself rather than pass them on.
+        assert!(cfg!(windows) || !run.text().contains("\x1b]4;"), "{arguments:?}: {:?}", run.text());
     }
 }
 

@@ -340,6 +340,8 @@ pub(crate) struct AppInner {
     terminal_active: Cell<bool>,
     theme_mode: Cell<Option<ThemeMode>>,
     palette: RefCell<Option<TerminalPalette>>,
+    /// The terminal reported a default color, so it can answer palette queries ([`crate::term::query_palette`]).
+    default_colors: Cell<bool>,
     palette_epoch: Cell<u32>,
     palette_refresh: RefCell<Option<palette::Refresh>>,
     stats: Cell<FrameStats>,
@@ -415,8 +417,8 @@ fn wants_colors(options: &AppOptions) -> bool {
     options.palette_size > 0 || options.light_theme.is_some()
 }
 
-/// Asks the terminal for the palette `options` wants, or else only for its colors. One round trip answers both
-/// questions; the palette query includes the theme colors.
+/// Asks the terminal for the palette `options` wants, or else only for its colors. The palette query includes the
+/// theme colors.
 fn ask_terminal(options: &AppOptions, port: &mut impl QueryPort) -> (Option<ThemeMode>, Option<TerminalPalette>) {
     if options.palette_size > 0 {
         let palette = crate::term::palette_on(port, options.palette_size, COLOR_QUERY_WAIT).ok();
@@ -450,8 +452,9 @@ impl App {
     ///
     /// To choose between [`AppOptions::theme`] and [`AppOptions::light_theme`], or to read the palette
     /// [`AppOptions::palette_size`] asks for, it first asks the terminal for its colors: it puts the terminal in raw
-    /// mode for up to a quarter second, and input typed meanwhile is lost. [`AppOptions::with_theme`] with no palette
-    /// skips that.
+    /// mode for up to a quarter second, or twice that for a palette from a terminal that reports a default color and
+    /// then answers slowly, and input typed meanwhile is lost. [`AppOptions::with_theme`] with no palette skips that.
+    /// A terminal that reports no default color gets no palette query ([`crate::term::query_palette`]).
     pub fn new(mut options: AppOptions) -> Result<Self> {
         let port = if wants_colors(&options) { crate::term::LocalPort::open().ok().flatten() } else { None };
         // Dropping the port restores the terminal.
@@ -475,6 +478,9 @@ impl App {
 
     fn detected(self, mode: Option<ThemeMode>, palette: Option<TerminalPalette>) -> Self {
         self.0.theme_mode.set(mode);
+        self.0
+            .default_colors
+            .set(palette.as_ref().is_some_and(|palette| palette.foreground.or(palette.background).is_some()));
         *self.0.palette.borrow_mut() = palette;
         self
     }
@@ -573,6 +579,7 @@ impl App {
             terminal_active: Cell::new(false),
             theme_mode: Cell::new(None),
             palette: RefCell::new(None),
+            default_colors: Cell::new(false),
             palette_epoch: Cell::new(0),
             palette_refresh: RefCell::new(None),
             stats: Cell::new(FrameStats {
