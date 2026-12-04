@@ -258,7 +258,7 @@ const Sticky = struct {
             .to, .by => |value| {
                 target[self.axis] = value;
                 _ = try self.f.owner.sceneScrollTo(self.box, target, .{ op == .by, op == .by }, false);
-                self.model.scroll(if (op == .by) self.model.offset + value else value);
+                if (op != .by or value != 0) self.model.scroll(if (op == .by) self.model.offset + value else value);
             },
             .ask => |value| {
                 const solves = value.rows != self.rows.items.len;
@@ -320,6 +320,8 @@ test "Scene scroll node follows its sticky edge as the reference model does" {
         .{ .ops = &.{ .{ .rows = 11 }, .{ .to = 0 }, .{ .other = 3 }, .{ .rows = 20 } }, .offset = 10 },
         // Review row C: scrolled up, shrunk to fit, scrolled, grown: follows again.
         .{ .ops = &.{ .{ .rows = 30 }, .{ .to = 5 }, .{ .rows = 8 }, .{ .to = 0 }, .{ .rows = 25 } }, .offset = 15 },
+        // A relative zero does not re-engage follow after a shrink.
+        .{ .ops = &.{ .{ .rows = 30 }, .{ .to = 5 }, .{ .rows = 8 }, .{ .by = 0 }, .{ .rows = 25 } }, .offset = 0 },
         // Review row F: the follow edge set before any content follows the first content.
         .{ .follow = c.OT_SCENE_SCROLL_FOLLOW_NONE, .ops = &.{ .{ .follow = B }, .{ .rows = 30 } }, .offset = 20 },
         // 338: the viewport and the content grow in one frame; the range and the offset stay.
@@ -339,6 +341,8 @@ test "Scene scroll node follows its sticky edge as the reference model does" {
         // A target that leaves the view stuck follows the sticky rule: as row A, a scroll to 0 in
         // a noise range keeps following through growth in the same frame.
         .{ .ops = &.{ .{ .rows = 11 }, .{ .ask = .{ .to = 0, .rows = 20 } }, .{ .rows = 25 } }, .offset = 15 },
+        // #1975: an up request past the start still holds there when a bottom-sticky box grows.
+        .{ .ops = &.{ .{ .rows = 8 }, .{ .ask = .{ .to = -2, .by = true, .rows = 30 } }, .{ .rows = 35 } }, .offset = 0 },
         // A target away from the edge lands against the grown range and leaves the view there.
         .{ .ops = &.{ .{ .rows = 20 }, .{ .ask = .{ .to = 3, .rows = 30 } }, .{ .rows = 35 } }, .offset = 3 },
         // The target lasts one frame: the next growth follows the sticky rule alone.

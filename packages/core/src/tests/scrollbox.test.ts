@@ -573,6 +573,18 @@ const thumbSteps =
   }
 const facadeRows: FacadeRow[] = [
   [
+    "relative scrolls past the top do not consume a reverse scroll",
+    {},
+    async (box) => {
+      for (let i = 0; i < 4; i++) box.scrollBy(-2)
+      box.scrollBy(2)
+      const before = box.scrollTop
+      await renderOnce()
+      return [before, box.scrollTop]
+    },
+    "2,2",
+  ],
+  [
     "destroy keeps the last presented state",
     { stickyScroll: true, stickyStart: "bottom" },
     async (box) => {
