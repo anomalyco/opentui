@@ -39,11 +39,31 @@ impl Component for Status {
 }
 
 fn run_app() -> Result<()> {
-    let app = App::new(AppOptions { capture_stderr: true, palette_size: 16, ..AppOptions::default() })?;
+    let options = AppOptions { capture_stderr: true, palette_size: 16, ..AppOptions::default() };
+    let guarded = std::env::args().any(|argument| argument == "--palette-probe");
+    let app = if guarded { App::new_with_deferred_palette(options)? } else { App::new(options)? };
     let status = Custom::new(&app, Status { app: app.clone() }).height(1);
     app.root().add(&status);
-    app.on_theme_mode(|cx, _mode| cx.request_redraw());
-    app.on_key(|cx, key| {
+    app.on_theme_mode(move |cx, mode| {
+        if guarded {
+            cx.app().set_theme(if mode == ThemeMode::Light { Theme::light() } else { Theme::dark() });
+        }
+        cx.request_redraw();
+    });
+    if guarded {
+        app.on_color_scheme(|cx| cx.app().refresh_palette());
+        app.on_palette(|cx, palette| {
+            let known = palette.colors.iter().flatten().count();
+            cx.app().set_title(&format!(
+                "lifecycle palette {known} {:?} {} {} {}",
+                cx.app().theme_mode(),
+                palette.foreground.is_some(),
+                palette.background.is_some(),
+                palette.cursor.is_some()
+            ));
+        });
+    }
+    app.on_key(move |cx, key| {
         if key.matches("q") {
             cx.quit();
         } else if key.matches("p") {
@@ -82,6 +102,8 @@ fn run_app() -> Result<()> {
                 std::mem::forget(opentui::term::Terminal::open());
                 panic!("lifecycle fixture panic");
             });
+        } else if guarded {
+            cx.fail(Error::Usage("unexpected key in palette fixture"));
         }
     });
     app.run()

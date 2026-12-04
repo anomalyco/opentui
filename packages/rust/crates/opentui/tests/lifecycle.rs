@@ -87,6 +87,47 @@ impl Run {
 /// The fixture with its hand-written host loop, and on `App::run`.
 const MODES: [&[&str]; 2] = [&[], &["--app"]];
 
+#[cfg(unix)]
+#[test]
+fn palette_probe_queries_defaults_once_before_paint() {
+    const FOREGROUND: &str = "\x1b]10;?\x07";
+    const BACKGROUND: &str = "\x1b]11;?\x07";
+    let run = Run::fixture(&["--app", "--palette-probe"]);
+    run.wait_for(BACKGROUND);
+    // One default color is enough to read the palette. The other can still arrive while it is being read.
+    run.press("\x1b]11;rgb:ff/ff/ff\x07");
+    run.wait_for(DRAWN);
+    run.wait_for("\x1b]4;15;?\x07\x1b]12;?\x07");
+    let output = run.text();
+    let (startup, _) = output.split_once(DRAWN).unwrap();
+    assert!(!startup.contains("\x1b]4;0;?"), "{startup:?}");
+    assert_eq!((output.matches(FOREGROUND).count(), output.matches(BACKGROUND).count()), (1, 1), "{startup:?}");
+
+    let palette = (0..16).map(|index| format!("\x1b]4;{index};rgb:{index:02x}/20/30\x07")).collect::<String>();
+    run.press(&palette);
+    run.press("\x1b]10;rgb:10/20/30\x07\x1b]12;rgb:40/50/60\x07");
+    run.wait_for("lifecycle palette 16 Some(Light) true true true");
+
+    run.press("\x1b[?997;1n");
+    run.wait_for("\x1b]4;15;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
+    run.press(&palette);
+    run.press("\x1b]10;rgb:ff/ff/ff\x07\x1b]11;rgb:00/00/00\x07\x1b]12;rgb:40/50/60\x07");
+    run.wait_for("lifecycle palette 16 Some(Dark) true true true");
+    run.press("q");
+    assert_eq!(run.code(), Some(0));
+    run.after_leaving();
+}
+
+#[test]
+fn a_terminal_without_default_colors_skips_the_palette_request() {
+    let run = Run::fixture(&["--app", "--palette-probe"]);
+    run.wait_for(DRAWN);
+    run.press("q");
+    assert_eq!(run.code(), Some(0));
+    assert!(!run.text().contains("\x1b]4;0;?"));
+    run.after_leaving();
+}
+
 #[test]
 fn quitting_restores_the_terminal() {
     for arguments in MODES {

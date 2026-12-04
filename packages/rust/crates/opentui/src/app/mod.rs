@@ -341,6 +341,7 @@ pub(crate) struct AppInner {
     theme_mode: Cell<Option<ThemeMode>>,
     palette: RefCell<Option<TerminalPalette>>,
     palette_epoch: Cell<u32>,
+    startup_palette: Cell<Option<palette::Startup>>,
     palette_refresh: RefCell<Option<palette::Refresh>>,
     stats: Cell<FrameStats>,
     /// The renderer's dropped frame count already reported, and whether a frame was dropped since the last drawn
@@ -457,8 +458,24 @@ impl App {
         // Dropping the port restores the terminal.
         let (mode, palette) = port.map_or((None, None), |mut port| ask_terminal(&options, &mut port));
         apply_theme_mode(&mut options, mode);
+        Ok(Self::local(options)?.detected(mode, palette))
+    }
+
+    /// Creates a local app that uses the terminal setup's default color probe during [`Self::run`].
+    ///
+    /// After the first frame is presented, a terminal that reported a default color is asked for its indexed and
+    /// cursor colors. Terminals that report neither default color are spared the larger request, which can corrupt
+    /// input on older ConPTY hosts. The app starts with `options.theme`. Use [`Self::on_theme_mode`] and
+    /// [`Self::on_palette`] to react to the detected mode and palette.
+    pub fn new_with_deferred_palette(options: AppOptions) -> Result<Self> {
+        let app = Self::local(options)?;
+        app.0.startup_palette.set(Some(palette::Startup::default()));
+        Ok(app)
+    }
+
+    fn local(options: AppOptions) -> Result<Self> {
         let session = Host::new_session(&options.host)?;
-        Ok(Self::with_session(session, options, Clock::Real(Instant::now()), None, None)?.detected(mode, palette))
+        Self::with_session(session, options, Clock::Real(Instant::now()), None, None)
     }
 
     /// Creates an app for a [remote terminal](crate::remote), such as an SSH client's, sized to it. Like
@@ -574,6 +591,7 @@ impl App {
             theme_mode: Cell::new(None),
             palette: RefCell::new(None),
             palette_epoch: Cell::new(0),
+            startup_palette: Cell::new(None),
             palette_refresh: RefCell::new(None),
             stats: Cell::new(FrameStats {
                 corner: None,
@@ -1418,6 +1436,7 @@ impl App {
 
     /// Runs once a frame's output is complete. Image uploads that did not fit it go out in the next frames.
     fn presented(&self, renderer: RendererState) {
+        self.palette_presented();
         self.recheck_hover();
         if renderer.image_uploads_pending > 0 {
             self.request_redraw();

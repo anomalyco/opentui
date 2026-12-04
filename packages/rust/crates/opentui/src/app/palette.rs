@@ -1,14 +1,22 @@
 //! Asking the terminal for its palette again while the app runs, as Core's `getPalette` does after
-//! `clearPaletteCache`. The startup palette comes from [`App::new`](super::App::new) before the terminal is set up.
+//! `clearPaletteCache`. [`App::new`](super::App::new) can read the palette before terminal setup. Deferred startup
+//! reuses the setup's default colors and reads the remaining colors once a frame has been presented.
 
 use super::{App, Cx, TimerId};
 use crate::input::OscColor;
 use crate::native::Control;
-use crate::term::TerminalPalette;
+use crate::term::{TerminalColors, TerminalPalette};
 use std::time::Duration;
 
 /// How long a refresh waits for the terminal's answers before it reports what came.
 const REFRESH_WAIT: Duration = Duration::from_secs(1);
+
+/// Startup colors collected from the native host's default color query.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Startup {
+    defaults: TerminalColors,
+    presented: bool,
+}
 
 /// A palette refresh waiting for the terminal's replies.
 pub(super) struct Refresh {
@@ -25,6 +33,28 @@ impl App {
     /// handlers run. One refresh runs at a time; a call while one runs starts another after it. Does nothing when
     /// `palette_size` is 0.
     pub fn refresh_palette(&self) {
+        if self.0.startup_palette.get().is_none() {
+            self.request_palette(None);
+        }
+    }
+
+    pub(super) fn palette_presented(&self) {
+        if let Some(mut startup) = self.0.startup_palette.get() {
+            startup.presented = true;
+            self.advance_startup_palette(startup);
+        }
+    }
+
+    fn advance_startup_palette(&self, startup: Startup) {
+        if startup.presented && (startup.defaults.foreground.is_some() || startup.defaults.background.is_some()) {
+            self.0.startup_palette.set(None);
+            self.request_palette(Some(startup.defaults));
+        } else {
+            self.0.startup_palette.set(Some(startup));
+        }
+    }
+
+    fn request_palette(&self, defaults: Option<TerminalColors>) {
         let size = self.0.options.palette_size.min(256);
         if size == 0 {
             return;
@@ -36,7 +66,10 @@ impl App {
         if self.0.terminal_active.get() {
             let mut request: Vec<u8> =
                 (0..size).flat_map(|index| format!("\x1b]4;{index};?\x07").into_bytes()).collect();
-            request.extend_from_slice(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
+            if defaults.is_none() {
+                request.extend_from_slice(b"\x1b]10;?\x07\x1b]11;?\x07");
+            }
+            request.extend_from_slice(b"\x1b]12;?\x07");
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "a terminal that refuses the query answers nothing, and the wait ends the refresh"
@@ -44,7 +77,13 @@ impl App {
             let _ = self.0.session.control(Control::PaletteQuery(&request));
         }
         let timer = self.set_timeout(REFRESH_WAIT, |cx| cx.app().finish_palette_refresh());
-        let palette = TerminalPalette { colors: vec![None; usize::from(size)], ..TerminalPalette::default() };
+        let defaults = defaults.unwrap_or_default();
+        let palette = TerminalPalette {
+            colors: vec![None; usize::from(size)],
+            foreground: defaults.foreground,
+            background: defaults.background,
+            cursor: None,
+        };
         *self.0.palette_refresh.borrow_mut() = Some(Refresh { palette, timer, again: false });
     }
 
@@ -61,6 +100,15 @@ impl App {
 
     /// Records a color the terminal reported, for the refresh waiting for it.
     pub(super) fn palette_color(&self, color: OscColor) {
+        if let Some(mut startup) = self.0.startup_palette.get() {
+            match color {
+                OscColor::Foreground(color) => startup.defaults.foreground = Some(color),
+                OscColor::Background(color) => startup.defaults.background = Some(color),
+                _ => return,
+            }
+            self.advance_startup_palette(startup);
+            return;
+        }
         let complete = {
             let mut refresh = self.0.palette_refresh.borrow_mut();
             let Some(refresh) = refresh.as_mut() else { return };
