@@ -434,6 +434,11 @@ export class VideoRenderable extends Renderable {
       this.syncPlayback(false)
       return
     }
+    // Stop ticking before the events, so a handler that plays again keeps its new tick.
+    if (!state.playing) {
+      this.stopTick?.()
+      this.stopTick = undefined
+    }
     if (state.failed) {
       this.reportError(new Error(this.errorDetail("Video playback failed")))
       this.syncPlayback()
@@ -498,11 +503,13 @@ export class VideoRenderable extends Renderable {
 
   // Playback ticks at maxFps from the native start, which paints each frame and advances, ends or
   // loops playback. A caller that already reported a failure passes report = false, so it reports once.
+  // A running tick goes on when this read ends playback, so its poll reports the end.
   private syncPlayback(report = true): void {
     if (this.isDestroyed) return
     let active = false
     try {
-      active = this._metadata !== null && !this._playRequested && this.readState().playing
+      const state = this._metadata !== null && !this._playRequested && this.readState()
+      active = !!state && (state.playing || (state.ended && this.stopTick !== undefined))
     } catch (error) {
       if (report) this.reportError(error)
     }

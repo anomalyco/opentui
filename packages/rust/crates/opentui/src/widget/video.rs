@@ -389,14 +389,16 @@ impl VideoView {
     }
 
     /// Ticks at the frame rate while the video plays, as Core's animation tick: each tick reads the state, which
-    /// advances the clock, reports it, and asks for a frame, which draws the next video frame.
+    /// advances the clock, reports it, and asks for a frame, which draws the next video frame. A running tick goes on
+    /// when this state read ends playback, so its poll reports the end.
     fn sync(&self) {
         let inner = &self.0;
         let Some(app) = inner.element.app() else { return };
-        if let Some(timer) = inner.ticker.take() {
+        let ticking = inner.ticker.take();
+        if let Some(timer) = ticking {
             app.cancel_timer(timer);
         }
-        if !inner.playing() {
+        if !inner.state().is_some_and(|state| state.playing || (ticking.is_some() && state.ended)) {
             return;
         }
         let this = Rc::downgrade(&self.0);
@@ -414,8 +416,10 @@ impl VideoView {
         inner.element.app().inspect(App::request_redraw);
         let state = inner.state();
         // Stop ticking before the events, so a handler that plays again keeps its new tick.
-        if !state.is_some_and(|state| state.playing) {
-            self.sync();
+        if !state.is_some_and(|state| state.playing)
+            && let (Some(timer), Some(app)) = (inner.ticker.take(), inner.element.app())
+        {
+            app.cancel_timer(timer);
         }
         let Some(state) = state else { return };
         if state.failed {
