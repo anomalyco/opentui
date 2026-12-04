@@ -228,6 +228,7 @@ graphics_enabled: bool = true,
 image_protocol: ImageProtocol = .auto,
 kitty_graphics_queried: bool = false,
 sixel_queried: bool = false,
+focus_tracking_reported: bool = false,
 skip_explicit_width_query: bool = false,
 startup_cursor_query_pending: bool = false,
 startup_cursor_query_captured: bool = false,
@@ -238,7 +239,7 @@ explicit_width_probed: bool = false,
 /// The host ends each query batch with DA1 and waits for its reply (sentinel mode).
 reply_sentinel: bool = false,
 synchronized_output: SynchronizedOutput = .auto,
-/// A reply ordered after the DECRQM 2026 query arrived, so `caps.sync` is final.
+/// A reply ordered after the DECRQM 2026 query arrived: `caps.sync` is final, and XTVERSION, asked first, answered if it will.
 sync_reply_settled: bool = false,
 /// The host says a multiplexer runs between the app and the link. Never derived from forwarded or
 /// client environment, which can describe the other side of the link.
@@ -471,7 +472,7 @@ pub fn enableDetectedFeatures(self: *Terminal, tty: anytype, use_kitty_keyboard:
 
     if (self.caps.focus_tracking) {
         try self.setFocusTracking(tty, true);
-    }
+    } else if (self.state.focus_tracking) try self.setFocusTracking(tty, false);
 
     // queryTerminalSend already enabled mode 2031 during normal startup.
     if (!self.state.color_scheme_updates) {
@@ -1385,7 +1386,7 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
         self.caps.color_scheme_updates = true;
     }
     if (std.mem.find(u8, response, "1004;1$y") != null or std.mem.find(u8, response, "1004;2$y") != null) {
-        self.caps.focus_tracking = true;
+        self.focus_tracking_reported = true;
     }
     if (std.mem.find(u8, response, "2026;1$y") != null or std.mem.find(u8, response, "2026;2$y") != null) {
         self.caps.sync = true;
@@ -1518,18 +1519,16 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     }
 
     self.caps.unicode = self.selectWidthMethod();
+    // tmux has reported pane focus changes since 1.8 but answers DECRQM for mode 1004 only since 3.6. A TMUX
+    // environment counts once XTVERSION could have named the innermost terminal.
+    self.caps.focus_tracking = self.focus_tracking_reported or (self.isInTmux() and (self.term_info.from_xtversion or self.sync_reply_settled));
     if (self.isInTmux()) {
         self.caps.explicit_cursor_positioning = true;
-        // tmux has reported pane focus changes since 1.8 but answers DECRQM
-        // for mode 1004 only since 3.6.
-        self.caps.focus_tracking = true;
 
         // Graphics replies inside tmux either have no pane ownership (Kitty
         // passthrough) or describe tmux itself rather than the passthrough
         // endpoint (DA/Sixel). Neither can select an outer image protocol.
-        self.kitty_graphics_queried = false;
         self.caps.kitty_graphics = false;
-        self.sixel_queried = false;
         self.caps.sixel = false;
     }
 }

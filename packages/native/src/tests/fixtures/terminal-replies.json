@@ -389,7 +389,7 @@
     [
       "DA1 without Sixel inside tmux",
       ["\u001b[?1;2c"],
-      ["-sixel"],
+      ["-sixel", "+focus_tracking"],
       { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
     ],
     [
@@ -923,6 +923,30 @@
       ["\u001bP>|Zellij(0.44.1)\u001b\\", "\u001b]99;i=opentui-notifications:p=?;p=title,body:o=always\u001b\\"],
       ["multiplexer=zellij", "+notifications"],
       { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "TERM": "screen-256color", "TERM_PROGRAM": "ghostty" } }
+    ],
+    [
+      "DECRPM 1004 reset, then XTVERSION Zellij, in an inherited tmux environment",
+      ["\u001b[?1004;0$y", "\u001bP>|Zellij(0.44.1)\u001b\\"],
+      ["multiplexer=zellij", "-focus_tracking"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "DECRPM 1004 set, then XTVERSION kitty, in an inherited tmux environment",
+      ["\u001b[?1004;2$y", "\u001bP>|kitty(0.40.1)\u001b\\"],
+      ["multiplexer=none", "+focus_tracking"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "DA1, then XTVERSION Zellij, in an inherited tmux environment",
+      ["\u001b[?62;4c", "\u001bP>|Zellij(0.44.1)\u001b\\"],
+      ["multiplexer=zellij", "-focus_tracking"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "DA1 with Sixel, then XTVERSION XTerm, in an inherited tmux environment",
+      ["\u001b[?62;4c", "\u001bP>|XTerm(390)\u001b\\"],
+      ["multiplexer=none", "+sixel"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
     ],
     [
       "notifications turned off ignore an OSC 99 reply",
