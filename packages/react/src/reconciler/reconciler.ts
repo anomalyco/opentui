@@ -27,7 +27,6 @@ $ bun add react-devtools-core@7 -d
 }
 
 // Inject into DevTools - this is safe to call even if devtools isn't connected
-// @ts-expect-error the types for `react-reconciler` are not up to date with the library.
 reconciler.injectIntoDevTools()
 
 export function createContainer(root: RootRenderable) {
@@ -42,5 +41,6 @@ export function createContainer(root: RootRenderable) {
     console.error,
     console.error,
     () => {},
+    null,
   )
 }

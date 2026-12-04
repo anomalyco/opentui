@@ -50,15 +50,15 @@
     "@types/bun": "1.4.1",
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.0",
-    "@types/react-reconciler": "^0.33.0",
+    "@types/react-reconciler": "^0.34.1",
     "@types/ws": "^8.18.1",
-    "react": ">=19.2.0",
+    "react": ">=19.3.0",
     "react-devtools-core": "^7.0.1",
     "typescript": "^5",
     "ws": "^8.18.0"
   },
   "peerDependencies": {
-    "react": ">=19.2.0",
+    "react": ">=19.3.0",
     "react-devtools-core": "^7.0.1",
     "ws": "^8.18.0"
   },
@@ -72,6 +72,6 @@
   },
   "dependencies": {
     "@opentui/core": "workspace:*",
-    "react-reconciler": "^0.33.0"
+    "react-reconciler": "^0.34.0"
   }
 }
