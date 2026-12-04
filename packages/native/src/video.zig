@@ -238,7 +238,7 @@ pub const Video = struct {
     prepared_serial: u64 = 0,
     last_produced_pts_us: i64 = -1,
     // Set when the media position no longer follows production stepping
-    // (start, seek, reconfiguration, or a dropped stale frame); the next
+    // (start, seek, reconfiguration, or a late frame); the next
     // preparation then re-anchors to the clock instead of stepping.
     resync_pending: bool = true,
     preparation_latency: LatencyWindow = .{},
@@ -624,7 +624,7 @@ pub const Video = struct {
         self.setError(std.mem.span(otv_stream_error(self.decoder, 0)));
     }
 
-    /// Presents the prepared frame once the clock reaches its deadline, or drops it when stale.
+    /// Presents the prepared frame once the clock reaches its deadline.
     pub fn schedule(self: *Video, fallback_time_us: i64, presentation_interval_us: u32) !void {
         if (fallback_time_us < 0 or presentation_interval_us == 0) return error.InvalidArgument;
         self.state.current_time_us = self.clockTime(fallback_time_us);
@@ -632,13 +632,9 @@ pub const Video = struct {
         self.updateSyncLead();
         const prepared = self.prepared_image orelse return;
         const prepared_pts = self.state.prepared_pts_us;
-        // A negative offset makes frames due later than the clock, so they go stale later too.
-        const due = @min(self.state.current_time_us, self.frameTarget(self.state.current_time_us));
-        if (prepared_pts < due -| presentation_interval_us) {
-            self.clearPrepared();
-            self.resync_pending = true;
-            return;
-        }
+        // A frame more than an interval behind the one due is still newer than the one on screen,
+        // and past its deadline: it goes out, and production re-anchors to the clock.
+        if (prepared_pts < self.frameTarget(self.state.current_time_us) -| presentation_interval_us) self.resync_pending = true;
         // Output takes a frame cost to reach the screen, so frames go out that much early.
         const deadline = prepared_pts -| @as(i64, self.output_latency.maximum()) -| self.av_sync_offset_us;
         if (self.state.current_time_us < deadline) return;

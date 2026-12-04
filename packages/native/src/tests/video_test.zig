@@ -148,17 +148,10 @@ test "video frame preparation runs asynchronously and the scheduler presents at 
     try testing.expectEqual(@as(i64, -1), value.state.prepared_pts_us);
 }
 
-test "video scheduler drops a stale prepared frame and seek clears the slot" {
+test "video seek clears the prepared slot" {
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
-    try testing.expect(try value.prepare(frame_us));
-    try value.drainPreparation();
-    try testing.expect(value.prepared_image != null);
-    try value.schedule(1_000_000, frame_us);
-    try testing.expect(value.prepared_image == null);
-    try testing.expect(value.resync_pending);
-
     try testing.expect(try value.prepare(frame_us));
     try value.drainPreparation();
     try value.seek(500_000);

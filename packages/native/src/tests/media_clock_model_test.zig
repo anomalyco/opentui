@@ -635,8 +635,10 @@ test "Media clock model: play, pause, seek, loop and source replacement follow o
         &.{ .{ .open = 0 }, .{ .offset = -120_000 }, .play, .{ .tick = 6 }, .{ .tick = 6 } },
         &.{ .{ .open = 1 }, .{ .offset = -20_000 }, .play, .{ .tick = 6 }, .{ .tick = 6 } },
         &.{ .{ .open = 1 }, .play, .{ .tick = 3 }, .{ .offset = video.max_av_sync_offset_us }, .{ .tick = 6 } },
-        // Slow paints keep up at a positive offset.
-        &.{ .{ .open = 1 }, .{ .offset = 100_000 }, .play, .{ .slow = 8 } },
+        // Slow paints keep up at any offset.
+        &.{ .{ .open = 1 }, .play, .{ .slow = 8 } },
+        &.{ .{ .open = 1 }, .{ .offset = -100_000 }, .play, .{ .slow = 8 } },
+        &.{ .{ .open = 1 }, .{ .offset = 500_000 }, .play, .{ .slow = 8 } },
     };
     for (offsets) |trace| try std.testing.expectEqual(null, try harness.run(std.testing.allocator, trace));
     // A seek to the end or past it shows the last frame: before or after a paint, with a loop, and
