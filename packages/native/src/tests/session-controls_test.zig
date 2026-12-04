@@ -348,7 +348,7 @@ test "Session clipboard rejects pressure and allocation failures without consumi
     try testing.expectError(error.SessionClosed, f.value.writeClipboard(.clipboard, "late"));
     try testing.expectError(error.SessionClosed, f.value.control(.reset_background));
     try f.owner.completeOutput(f.id, accepted, .written);
-    try testing.expectEqualStrings("]52;c;YWNjZXB0ZWQ=\x1b\\", try f.drain(&bytes));
+    try testing.expectEqualStrings("]52;c;YWNjZXB0ZWQ=\x07", try f.drain(&bytes));
     _ = try f.driveOutput(&now_ns, .restored, &bytes, 32);
     try testing.expect(f.value.canDestroy());
 }
