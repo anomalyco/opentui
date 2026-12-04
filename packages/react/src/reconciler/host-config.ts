@@ -16,15 +16,6 @@ function initialInstanceProps(type: Type, props: Props): Props {
   return { ...props, source: undefined }
 }
 
-// Required by the reconciler at runtime but missing from @types/react-reconciler.
-// Remove this intersection when DefinitelyTyped catches up.
-type ReconcilerExtensions = {
-  maySuspendCommitOnUpdate(type: Type, oldProps: Props, newProps: Props): boolean
-  maySuspendCommitInSyncRender(type: Type, props: Props): boolean
-  rendererPackageName: string
-  rendererVersion: string
-}
-
 // https://github.com/facebook/react/tree/main/packages/react-reconciler#practical-examples
 export const hostConfig: HostConfig<
   Type,
@@ -32,6 +23,7 @@ export const hostConfig: HostConfig<
   Container,
   Instance,
   TextInstance,
+  unknown, // ActivityInstance
   unknown, // SuspenseInstance
   unknown, // HydratableInstance
   unknown, // FormInstance
@@ -40,9 +32,13 @@ export const hostConfig: HostConfig<
   unknown, // ChildSet
   unknown, // TimeoutHandle
   unknown, // NoTimeout
-  unknown // TransitionStatus
-> &
-  ReconcilerExtensions = {
+  unknown, // TransitionStatus
+  unknown, // SuspendedState
+  unknown, // RendererInspectionConfig
+  unknown, // FormStateMarkerInstance
+  unknown, // HoistableRoot
+  unknown // Resource
+> = {
   supportsMutation: true,
   supportsPersistence: false,
   supportsHydration: false,
@@ -121,7 +117,7 @@ export const hostConfig: HostConfig<
   },
 
   // Get child context
-  getChildHostContext(parentHostContext: HostContext, type: Type, rootContainerInstance: Container) {
+  getChildHostContext(parentHostContext: HostContext, type: Type) {
     const isInsideText = ["text", ...textNodeKeys].includes(type)
     return { ...parentHostContext, isInsideText }
   },
@@ -154,13 +150,7 @@ export const hostConfig: HostConfig<
   },
 
   // Finalize initial children
-  finalizeInitialChildren(
-    instance: Instance,
-    type: Type,
-    props: Props,
-    rootContainerInstance: Container,
-    hostContext: HostContext,
-  ) {
+  finalizeInitialChildren(instance: Instance, type: Type, props: Props, hostContext: HostContext) {
     setInitialProperties(instance, type, initialInstanceProps(type, props))
     return type === "image" && props.source !== undefined
   },
@@ -252,6 +242,12 @@ export const hostConfig: HostConfig<
 
   trackSchedulerEvent() {},
 
+  extraDevToolsConfig: null,
+
+  bindToConsole(methodName: string, args: unknown[]) {
+    return console[methodName as "error"].bind(console, ...args)
+  },
+
   resolveEventType() {
     return null
   },
@@ -269,6 +265,12 @@ export const hostConfig: HostConfig<
   suspendInstance() {},
 
   waitForCommitToBeReady() {
+    return null
+  },
+
+  suspendOnActiveViewTransition() {},
+
+  getSuspendedCommitReason() {
     return null
   },
 
