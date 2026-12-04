@@ -795,13 +795,16 @@ test "Session late close restores the modes that dropped output changed" {
     // output after a completed suspend is dropped too, whatever images the suspend deleted. Each screen switch
     // counts as made only once it reached the terminal: the restore leaves the alternate screen exactly once and
     // clears only the main screen it ends on.
-    const Case = enum { frame, kitty_off, kitty_switch, main_screen, after_suspend, main_done, alt_dropped, in_flight };
-    for ([_]Case{ .frame, .kitty_off, .kitty_switch, .main_screen, .after_suspend, .main_done, .alt_dropped, .in_flight }) |case| {
+    const Case = enum { frame, kitty_off, kitty_switch, main_screen, after_suspend, main_done, alt_dropped, in_flight, alt_main, alt_title };
+    for (std.enums.values(Case)) |case| {
         const f = try Fixture.initWithOptions(testing.allocator, testing.io, 4, 2, .{ .chunk_size = 4096, .chunk_count = 8, .span_capacity = 8, .control_capacity = 4096 }, .{});
         defer f.deinit();
         var now_ns: u64 = 0;
         var bytes: [32 * 1024]u8 = undefined;
-        try f.owner.setupSessionTerminal(f.id, .{ .kitty_keyboard_flags = 5, .use_alternate_screen = case != .alt_dropped });
+        // Each alt_ case starts on the main screen and switches to the alternate one.
+        const alt_switch = case == .alt_dropped or case == .alt_main or case == .alt_title;
+        const switched = case == .in_flight or case == .alt_main or case == .alt_title;
+        try f.owner.setupSessionTerminal(f.id, .{ .kitty_keyboard_flags = 5, .use_alternate_screen = !alt_switch });
         var len = (try f.driveOutput(&now_ns, .active, &bytes, 256)).len;
         const kitty_reply: session.Control = .{ .capability_response = "\x1b[?0u\x1b[?2027;0$y" };
         if (case != .kitty_switch) {
@@ -824,8 +827,8 @@ test "Session late close restores the modes that dropped output changed" {
             try f.value.setScreen(false, 4, 2, "");
             len += (try f.drain(bytes[len..])).len;
         }
-        if (case == .in_flight) try f.value.setScreen(false, 4, 2, "") else if (case != .frame) try f.value.write("x");
-        const ticket = if (case == .after_suspend) null else (try f.value.readOutput(bytes[len .. len + @as(usize, if (case == .in_flight) 256 else 16)])).?;
+        if (switched) try f.value.setScreen(case != .in_flight, 4, 2, "") else if (case != .frame) try f.value.write("x");
+        const ticket = if (case == .after_suspend) null else (try f.value.readOutput(bytes[len .. len + @as(usize, if (switched) 256 else 16)])).?;
         switch (case) {
             .frame, .after_suspend => {},
             .kitty_off => try f.value.control(.{ .kitty_keyboard_flags = 0 }),
@@ -836,6 +839,12 @@ test "Session late close restores the modes that dropped output changed" {
             },
             .main_done, .in_flight => try f.value.write("y"),
             .alt_dropped => try f.value.setScreen(true, 4, 2, ""),
+            .alt_main => try f.value.setScreen(false, 4, 2, ""),
+            .alt_title => {
+                // Packets without bytes behind the undelivered switch: with it, more than span_capacity of them.
+                for (0..8) |_| try f.value.setScreen(true, 4, 2, "");
+                try f.value.control(.{ .title = "t" });
+            },
         }
         try f.owner.dropSessionOutput(f.id);
         if (ticket) |held| {
@@ -861,10 +870,10 @@ test "Session late close restores the modes that dropped output changed" {
         try testing.expectEqual(std.mem.count(u8, output, "\x1b[?1049h"), std.mem.count(u8, output, "\x1b[?1049l"));
         const shown = try far.plainString(testing.allocator);
         defer testing.allocator.free(shown);
-        // A session that ends on the alternate screen leaves the shell's screen as it was; one on the main screen
-        // clears its own rows.
+        // A session that ends on the alternate screen leaves the shell's screen as it was, unless setup used the
+        // main one; one on the main screen clears its own rows.
         const ends_main = case == .main_done or case == .alt_dropped or case == .in_flight;
-        try testing.expectEqual(!ends_main, std.mem.startsWith(u8, shown, "pre"));
+        try testing.expectEqual(!ends_main and !alt_switch, std.mem.startsWith(u8, shown, "pre"));
         try testing.expectEqual(@as(usize, @intFromBool(ends_main)), std.mem.count(u8, output, "\x1b[H\x1b[J"));
         try testing.expect(!far.modes.get(.synchronized_output));
         try testing.expect(!far.modes.get(.grapheme_cluster));

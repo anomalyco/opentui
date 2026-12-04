@@ -317,6 +317,8 @@ const Lifecycle = struct {
 
 pub const State = enum { open, closing, closed, failed, cancelled };
 
+pub const Switch = struct { alt_screen: bool, use_alternate: bool, kitty_keyboard: bool, end: u64 };
+
 pub const RenderStatus = enum {
     /// This frame has completed presentation.
     presented,
@@ -361,9 +363,10 @@ pub const Session = struct {
     last_request_id: u64 = 0,
     /// Successful ticket bytes, not retained span charges or discarded output.
     completed_bytes: u64 = 0,
-    /// The screen and Kitty keyboard as the terminal has them while a packet that may switch them is queued, up
-    /// to `end`. The model counts a switch once it is queued, so a late close that drops it restores these.
-    wire: struct { alt_screen: bool = false, use_alternate: bool = false, kitty_keyboard: bool = false, end: u64 = 0 } = .{},
+    /// For each undelivered packet that may switch the screen or Kitty keyboard, oldest first: the state before it
+    /// and where it ends. The model counts a switch once it is queued, so a late close goes back to the state before
+    /// the first packet it drops. Each entry ends a different span awaiting completion, so span_capacity bounds them.
+    switches: std.ArrayList(Switch),
     frame_end_offset: ?u64 = null,
     lifecycle: Lifecycle = .{},
     // Pump and Kitty polling share one accepted host clock.
@@ -1172,11 +1175,17 @@ pub const Session = struct {
 
     /// A packet that may switch the screen or Kitty keyboard was queued; the model has not taken it yet.
     fn queueSwitch(self: *Session, value: *const renderer.CliRenderer) void {
-        if (self.completed_bytes >= self.wire.end) {
-            const state = value.terminal.state;
-            self.wire = .{ .alt_screen = state.alt_screen, .use_alternate = value.useAlternateScreen, .kitty_keyboard = state.kitty_keyboard };
-        }
-        self.wire.end = self.output.getStats().bytes_written;
+        // A late close drops output once; completed bytes no longer count the dropped ones.
+        if (self.lifecycle.dropped) return;
+        var delivered: usize = 0;
+        while (delivered < self.switches.items.len and self.switches.items[delivered].end <= self.completed_bytes) delivered += 1;
+        self.switches.replaceRangeAssumeCapacity(0, delivered, &.{});
+        const end = self.output.getStats().bytes_written;
+        // A packet without bytes ends with the output before it and reaches the terminal with it.
+        const items = self.switches.items;
+        if (end <= self.completed_bytes or (items.len != 0 and items[items.len - 1].end == end)) return;
+        const state = value.terminal.state;
+        self.switches.appendAssumeCapacity(.{ .alt_screen = state.alt_screen, .use_alternate = value.useAlternateScreen, .kitty_keyboard = state.kitty_keyboard, .end = end });
     }
 
     fn writeControlPacket(command: Control, candidate: *terminal.Terminal, progress: *Lifecycle, writer: *std.Io.Writer) !void {
@@ -1596,10 +1605,12 @@ pub const Session = struct {
             self.lifecycle.dropped = true;
             if (self.renderer) |value| {
                 const state = &value.terminal.state;
-                if (self.completed_bytes + kept < self.wire.end) {
-                    state.alt_screen = self.wire.alt_screen;
-                    state.kitty_keyboard = self.wire.kitty_keyboard;
-                    value.useAlternateScreen = self.wire.use_alternate;
+                for (self.switches.items) |wire| {
+                    if (wire.end <= self.completed_bytes + kept) continue;
+                    state.alt_screen = wire.alt_screen;
+                    state.kitty_keyboard = wire.kitty_keyboard;
+                    value.useAlternateScreen = wire.use_alternate;
+                    break;
                 }
                 state.modify_other_keys = true;
                 state.bracketed_paste = true;

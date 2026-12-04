@@ -1183,8 +1183,10 @@ pub const Context = struct {
         });
         errdefer output.destroy();
         if (options.control_capacity != 0) try output.reserveControlCapacity(options.control_capacity);
+        const switches = try self.allocator.alloc(session.Switch, options.span_capacity);
+        errdefer self.allocator.free(switches);
         const handle = try self.objects.insert(.session, value);
-        value.* = .{ .handle = handle, .output = output };
+        value.* = .{ .handle = handle, .output = output, .switches = .initBuffer(switches) };
         return handle;
     }
 
@@ -4785,6 +4787,7 @@ pub const Context = struct {
                     while (owned.head) |node| self.destroyToken(self.objects.beginDestroy(node.scene_node.?.handle) catch unreachable);
                 }
                 value.deinit() catch unreachable;
+                self.allocator.free(value.switches.allocatedSlice());
                 self.allocator.destroy(value);
             },
             .buffer_lease => {
