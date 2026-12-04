@@ -355,37 +355,54 @@ fn a_remote_app_copies_and_reports_status_through_the_client_terminal() {
 // get Core's fallbacks, so native code takes the palette.
 // Actual: the palette was read only at startup, and the notice reached no handler. Native code rejected a palette
 // without default colors, here the startup one and the refresh without OSC 10, as an invalid argument.
+// Expected too: a terminal gets palette queries only after it reports a default color, at startup and in a refresh.
+// Actual: every terminal got them; Windows 10's console is reported to cut the replies short and type the rest.
 #[test]
 fn a_color_scheme_notice_lets_the_app_read_the_new_palette() {
-    let options = AppOptions { palette_size: 2, ..quiet() };
-    let mut client = Client::start(RemoteOptions::default(), options, |app| {
-        let text = Text::new(app, "waiting");
-        app.root().add(&text);
-        app.on_color_scheme(|cx| cx.app().refresh_palette());
-        app.on_palette(move |cx, palette| {
-            let new = palette.colors == [Some(Color::rgb(255, 0, 0)), Some(Color::rgb(0, 255, 0))]
-                && palette.background == Some(Color::rgb(255, 255, 255))
-                && cx.app().palette().as_ref() == Some(palette);
-            text.set_text(if new { "new palette" } else { "wrong palette" });
+    let (defaults, palette) = ("\x1b]10;?\x07\x1b]11;?\x07", "\x1b]4;0;?\x07\x1b]4;1;?\x07\x1b]12;?\x07");
+    for answers in [false, true] {
+        let options = AppOptions { palette_size: 2, ..quiet() };
+        let mut client = Client::start(RemoteOptions::default(), options, |app| {
+            let text = Text::new(app, "waiting");
+            app.root().add(&text);
+            app.on_color_scheme(|cx| cx.app().refresh_palette());
+            app.on_palette(move |cx, palette| {
+                let new = palette.colors == [Some(Color::rgb(255, 0, 0)), Some(Color::rgb(0, 255, 0))]
+                    && palette.background == Some(Color::rgb(255, 255, 255))
+                    && cx.app().palette().as_ref() == Some(palette);
+                text.set_text(if new { "new palette" } else { "wrong palette" });
+            });
+            app.on_key(|cx, key| {
+                if key.matches("q") {
+                    cx.quit();
+                }
+            });
         });
-        app.on_key(|cx, key| {
-            if key.matches("q") {
-                cx.quit();
-            }
-        });
-    });
-    // The startup query: answer only the device attributes, so the app starts with no colors.
-    client.wait_for("\x1b]4;1;?\x07");
-    client.send(b"\x1b[?62;22c");
-    client.wait_for("waiting");
-    client.send(b"\x1b[?997;2n");
-    client.wait_for("\x1b]4;0;?\x07\x1b]4;1;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
-    // No OSC 10 answer: the refresh ends on its wait.
-    client.send(b"\x1b]4;0;rgb:ffff/0000/0000\x07\x1b]4;1;rgb:00/ff/00\x1b\\");
-    client.send(b"\x1b]11;rgb:ff/ff/ff\x07\x1b]12;rgb:80/80/80\x07");
-    client.wait_for("new palette");
-    client.send(b"q");
-    client.finish().expect("the app thread").expect("the app");
+        // The startup query: a background and no palette colors, or only the device attributes.
+        client.wait_for(&format!("{defaults}\x1b[c"));
+        if answers {
+            client.send(b"\x1b]11;rgb:00/00/00\x07\x1b[?62;22c");
+            client.wait_for(&format!("{palette}\x1b[c"));
+        }
+        client.send(b"\x1b[?62;22c");
+        client.wait_for("waiting");
+        client.send(b"\x1b[?997;2n");
+        client.wait_for(defaults);
+        let background = b"\x1b]11;rgb:ff/ff/ff\x07";
+        if !answers {
+            // The first default color the terminal reports asks for the rest.
+            client.send(background);
+        }
+        client.wait_for(palette);
+        // No OSC 10 answer: the refresh ends on its wait.
+        client.send(b"\x1b]4;0;rgb:ffff/0000/0000\x07\x1b]4;1;rgb:00/ff/00\x1b\\\x1b]12;rgb:80/80/80\x07");
+        client.send(background);
+        client.wait_for("new palette");
+        client.send(b"q");
+        let queries = client.text().matches(palette).count();
+        client.finish().expect("the app thread").expect("the app");
+        assert_eq!(queries, if answers { 2 } else { 1 }, "answers {answers}");
+    }
 }
 
 // Expected: widgets, including a scrollback writer's, measure text with the width method native drawing uses, also

@@ -163,4 +163,5 @@ A widget's own `selection_colors` win per color: a color it leaves `None` takes 
 Existing widgets keep their other colors, so the handler also recolors or rebuilds them.
 
 Set `AppOptions::palette_size` to also read the terminal's color palette, which `App::palette` returns.
+The app asks for the palette only when the terminal reports its default colors, so a terminal that doesn't, such as the Windows 10 console, reports no palette.
 On terminals without true color, the renderer uses the palette to pick the closest colors.

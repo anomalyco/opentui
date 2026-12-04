@@ -174,10 +174,13 @@ def theme_detection(binary):
     try:
         if not pty.read(3, until=b"\x1b[c"):
             failures.append("no color query before setup")
-        if b"\x1b]4;15;?" not in pty.output:
-            failures.append("no palette query before setup")
-        pty.send(b"\x1b]4;1;rgb:cd/00/00\x07\x1b]4;2;#00cd00\x07")
+        # The palette is asked for once the terminal reports a default color.
+        if b"\x1b]4;" in pty.output:
+            failures.append("a palette query before a default color came back")
         pty.send(b"\x1b]10;rgb:0000/0000/0000\x07\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?62;22c")
+        if not pty.read(3, until=b"\x1b]4;15;?"):
+            failures.append("no palette query before setup")
+        pty.send(b"\x1b]4;1;rgb:cd/00/00\x07\x1b]4;2;#00cd00\x07\x1b[?62;22c")
         if not pty.read(3, until=b"theme light"):
             failures.append("the light background was not detected")
         if b"palette 2" not in pty.output:
