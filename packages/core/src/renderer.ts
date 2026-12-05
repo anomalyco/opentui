@@ -14,6 +14,7 @@ import {
   type AnimationTickOptions,
   type CursorStyleOptions,
   type MousePointerStyle,
+  type ProgramResume,
   type ProgramStatus,
   type RenderContext,
   type TerminalCapabilities,
@@ -1395,6 +1396,10 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   // identity checks inline (e.g. rendererTracker compares `stdin` directly)
   // or duck-typed capability checks (e.g. `stdin.setRawMode?.()`).
   private readonly _usesProcessStdout: boolean
+  // OSC 7577: the terminal's token, or empty, and the report kept for each time the terminal becomes active. A
+  // closure keeps the token out of inspect output and logs.
+  private readonly programResumeToken: () => string
+  private programResume: ProgramResume | null = null
 
   private outputIdleRenderScheduled = false
   private ordinaryFrameWaitingForOutput = false
@@ -1436,6 +1441,9 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     this.stdin = stdin
     this.stdout = stdout
     this._usesProcessStdout = stdout === process.stdout
+    // The token belongs to the terminal this process runs in, so another stdout never reports.
+    const programResumeToken = (this._usesProcessStdout && process.env.OSC7577_TOKEN) || ""
+    this.programResumeToken = () => programResumeToken
     this.realStdoutWrite = stdout.write
 
     if ((config as { nativeSceneWorkBudget?: unknown }).nativeSceneWorkBudget !== undefined) {
@@ -2259,6 +2267,39 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   public setProgramStatus(status: ProgramStatus): boolean {
     if (!this.nativeSession.open) return false
     return this.nativeSession.setProgramStatus(status)
+  }
+
+  /**
+   * Report with OSC 7577 the command that brings the program back after the terminal restarts. The renderer keeps the
+   * report and sends it again, with a new time, when the terminal becomes active: at setup and after resume.
+   * Returns false when the report is not queued: `OSC7577_TOKEN` is unset or stdout is not `process.stdout`, the
+   * renderer is destroyed, the terminal is not active, or output is full. A report the protocol forbids clears the
+   * record and the kept report, then throws.
+   */
+  public setProgramResume(resume: ProgramResume): boolean {
+    if (!this.canReportResume) return false
+    try {
+      const queued = this.nativeSession.setProgramResume(this.programResumeToken(), resume)
+      this.programResume = { argv: [...resume.argv], cwd: resume.cwd }
+      return queued
+    } catch (error) {
+      this.clearProgramResume()
+      throw error
+    }
+  }
+
+  /**
+   * Clear the terminal's OSC 7577 record and forget the kept report. OpenTUI never clears on its own, and this returns
+   * false after `destroy()`, whose listeners also run on SIGHUP and SIGTERM: clear before `destroy()` when the user
+   * ends the program. Returns false as setProgramResume does.
+   */
+  public clearProgramResume(): boolean {
+    this.programResume = null
+    return this.canReportResume && this.nativeSession.setProgramResume(this.programResumeToken(), null)
+  }
+
+  private get canReportResume(): boolean {
+    return this.programResumeToken() !== "" && !this._isDestroyed && this.nativeSession.open
   }
 
   public get themeMode(): ThemeMode | null {
@@ -3510,6 +3551,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
           this._capabilities = this.nativeSession.getCapabilities()
           this.startKittyTransportPolling()
           this.nativeSession.startKittyFileProbe()
+          if (this.programResume) this.nativeSession.setProgramResume(this.programResumeToken(), this.programResume)
         },
       )
     } catch (error) {
@@ -4996,6 +5038,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     this.forceFullRepaintRequested = true
     this.startKittyTransportPolling()
     this.nativeSession.startKittyFileProbe()
+    if (this.programResume) this.nativeSession.setProgramResume(this.programResumeToken(), this.programResume)
     this._controlState = this._previousControlState
     // Replies to batches written before suspension may still come; their batches keep their holds for one backstop.
     for (const batch of this.replyBatches) this.armReplyBackstop(batch)

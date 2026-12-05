@@ -23,7 +23,7 @@ import {
   type SessionHandle,
   type NativeSplitSnapshot,
 } from "./zig.js"
-import type { ProgramStatus } from "./types.js"
+import type { ProgramResume, ProgramStatus } from "./types.js"
 
 export interface NativeSessionScheduler {
   /** Monotonic nanoseconds. */
@@ -484,9 +484,18 @@ export class NativeSession {
 
   /** Returns false while the terminal is inactive or output is full. Invalid reports throw. */
   setProgramStatus(status: ProgramStatus): boolean {
+    return this.report({ kind: "program-status", status })
+  }
+
+  /** As setProgramStatus, for an OSC 7577 report with this process's pid and the current time; no `resume` clears. */
+  setProgramResume(token: string, resume: ProgramResume | null): boolean {
+    return this.report({ kind: "program-resume", token, pid: process.pid, time: Math.floor(Date.now() / 1000), resume })
+  }
+
+  private report(command: NativeSessionControl): boolean {
     this.checkOpen()
     try {
-      this.lib.sessionControl(this.context, this.session, { kind: "program-status", status })
+      this.lib.sessionControl(this.context, this.session, command)
     } catch (error) {
       if (
         error instanceof NativeError &&
