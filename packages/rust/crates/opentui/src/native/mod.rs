@@ -42,8 +42,8 @@ pub use session::{
     Capabilities, CapabilityFlags, Control, Corner, CursorPosition, CursorStyle, CursorUpdate, FrameStats,
     KittyFileState, KittyImageEncoding, KittyImageFallback, KittyImageReply, KittyImageTransport,
     KittyImageTransportStatus, KittyKeyboard, MousePointer, MouseTracking, Multiplexer, OutputTicket, ProgramKind,
-    ProgramState, ProgramStatus, Pump, Remote, RendererState, Session, SessionOptions, SessionState, TerminalOptions,
-    TerminalState, WidthMethod,
+    ProgramResume, ProgramState, ProgramStatus, Pump, Remote, RendererState, Session, SessionOptions, SessionState,
+    TerminalOptions, TerminalState, WidthMethod,
 };
 pub use terminal::{
     EmbeddedTerminal, EmbeddedTerminalOptions, TERMINAL_INPUT_BYTES_MAX, TerminalCursor, TerminalCursorShape,

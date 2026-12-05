@@ -6,7 +6,8 @@
 //! outcome, and copies, Ctrl+Z suspends, r (with `--app`) releases the terminal to read one line in cooked mode, as an
 //! external editor would (the line "quit" quits), P (with `--app`) releases it to a task that enters raw mode and
 //! panics, q quits. Every exit path must restore the terminal. With `--app`, the same fixture runs on the framework's
-//! [`App::run`] instead of a hand-written host loop, and shows the terminal's theme mode. With `--modes`, it only prints
+//! [`App::run`] instead of a hand-written host loop, and shows the terminal's theme mode; given `OSC7577_TOKEN`, it
+//! reports `lifecycle --app` as its resume command, which q clears and i (a forbidden command) clears too. With `--modes`, it only prints
 //! the console's input and output modes, on Windows, so a check can compare them before and after a run.
 
 use opentui::host::{Host, HostOptions};
@@ -43,9 +44,17 @@ fn run_app() -> Result<()> {
     let status = Custom::new(&app, Status { app: app.clone() }).height(1);
     app.root().add(&status);
     app.on_theme_mode(|cx, _mode| cx.request_redraw());
+    if let Ok(token) = std::env::var("OSC7577_TOKEN") {
+        app.set_program_resume_token(token);
+        app.set_program_resume(&["lifecycle", "--app"], None)?;
+    }
     app.on_key(|cx, key| {
         if key.matches("q") {
+            // The user ends the app: no terminal brings it back.
+            cx.app().clear_program_resume();
             cx.quit();
+        } else if key.matches("i") {
+            assert!(cx.app().set_program_resume(&["./lifecycle"], None).is_err());
         } else if key.matches("p") {
             panic!("lifecycle fixture panic");
         } else if key.matches("e") {
