@@ -649,6 +649,10 @@ export const DOC_MANIFEST = {
     searchSymbols: ["Timeline", "createTimeline", "engine", "useTimeline"],
     related: ["bindings/react", "bindings/solid", "core-concepts/lifecycle"],
   }),
+  "application-apis/program-resume": page("application-apis", 8, "Program resume", "task-guide", {
+    searchSymbols: ["setProgramResume", "clearProgramResume", "ProgramResume"],
+    related: ["application-apis/program-status", "core-concepts/renderer"],
+  }),
 
   "core-concepts/testing": page("test-debug", 1, "Testing", "task-guide", {
     packages: ["@opentui/core", "@opentui/react", "@opentui/solid", "@opentui/keymap"],

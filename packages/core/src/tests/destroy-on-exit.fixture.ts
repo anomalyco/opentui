@@ -32,9 +32,12 @@ const renderer = await createCliRenderer({
 }).catch(() => process.exit(code))
 // Every row reports from a destroy listener; the test's table says which exit paths deliver it.
 renderer.on(CliRenderEvents.DESTROY, () => renderer.setProgramStatus({ state: "clear" }))
+// A resume clear from a destroy listener never reaches the terminal: the listener also runs on SIGHUP and SIGTERM.
+renderer.on(CliRenderEvents.DESTROY, () => renderer.clearProgramResume())
 if (mode === "destroy-listener-exit") renderer.on(CliRenderEvents.DESTROY, terminateDuringCleanup)
 if (mode === "root-destroyed-exit") renderer.root.on("destroyed", terminateDuringCleanup)
 await renderer.idle()
+renderer.setProgramResume({ argv: ["fixture"] })
 if (mode === "session-error-exit") {
   renderer.on(CliRenderEvents.DESTROY, terminateDuringCleanup)
   process.stdout.emit("error", new Error("terminal gone"))
@@ -50,14 +53,17 @@ if (mode === "during-render") {
     process.exit(code)
   })
   renderer.start()
-} else if (mode === "signal") {
-  process.kill(process.pid, "SIGTERM")
+} else if (mode === "signal" || mode === "signal-hangup") {
+  process.kill(process.pid, mode === "signal" ? "SIGTERM" : "SIGHUP")
 } else if (mode === "signal-during-resume") {
   await renderer.suspend()
   reportRawMode = true
   void renderer.resume().catch(() => {})
   process.kill(process.pid, "SIGTERM")
 } else {
-  if (mode === "destroy-first") renderer.destroy()
+  if (mode === "destroy-first") {
+    renderer.clearProgramResume()
+    renderer.destroy()
+  }
   process.exit(code)
 }
