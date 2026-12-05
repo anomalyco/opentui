@@ -316,12 +316,15 @@ fn a_hover_that_paints_nothing_sends_its_pointer_shape_and_keeps_the_cursor() {
 fn a_remote_app_copies_and_reports_status_through_the_client_terminal() {
     use opentui::native::{ProgramKind, ProgramState, ProgramStatus};
     let mut client = Client::start(RemoteOptions::default(), quiet(), |app| {
+        // The token is this process's terminal's, not the client's: a remote app never reports a resume command.
+        app.set_program_resume_token("dummy-token-replace-me".to_owned());
         let text = Text::new(app, "ready");
         app.root().add(&text);
         app.on_key(move |cx, key| {
             if key.matches("q") {
                 cx.quit();
             } else if key.matches("c") {
+                assert_eq!(cx.app().set_program_resume(&["opencode"], None).ok(), Some(false));
                 // The system clipboard is the server's, so only OSC 52 takes the copy.
                 assert!(cx.app().copy_to_clipboard("hi"));
                 assert!(!cx.app().copy_to_clipboard(""));
@@ -344,6 +347,7 @@ fn a_remote_app_copies_and_reports_status_through_the_client_terminal() {
     client.send(b"c");
     client.wait_for("\x1b]52;c;aGk=\x1b\\");
     client.wait_for("\x1b]7501;state=blocked:id=ses_1:kind=permission:app=opencode:title=Rml4\x1b\\");
+    assert!(!String::from_utf8_lossy(&client.output).contains("\x1b]7577;"));
     // Remote apps cannot read the user's clipboard; the frame shows the outcome.
     client.wait_for("Unsupported");
     client.send(b"q");
