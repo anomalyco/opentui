@@ -1376,26 +1376,17 @@ pub const OptimizedBuffer = struct {
                 blendColors(overlayCell.bg, destCell.bg, self.blendBackdropColor)
             else
                 overlayCell.bg;
-            const charIsDefaultSpace = overlayCell.char == DEFAULT_SPACE_CHAR;
-            const destNotZero = destCell.char != 0;
-            const destNotDefaultSpace = destCell.char != DEFAULT_SPACE_CHAR;
-            const destWidthIsOne = gp.encodedCharWidth(destCell.char) == 1;
-
-            const preserveChar = (charIsDefaultSpace and
-                destNotZero and
-                destNotDefaultSpace and
-                destWidthIsOne);
+            const preserveChar = overlayCell.char == DEFAULT_SPACE_CHAR and destCell.char != 0 and
+                destCell.char != DEFAULT_SPACE_CHAR and gp.encodedCharWidth(destCell.char) == 1;
             const finalChar = if (preserveChar) destCell.char else overlayCell.char;
 
-            var finalFg: RGBA = undefined;
-            if (preserveChar) {
-                finalFg = blendColors(overlayCell.bg, destCell.fg, self.blendBackdropColor);
-            } else {
-                finalFg = if (hasFgAlpha)
-                    blendColors(overlayCell.fg, blendedBg, self.blendBackdropColor)
-                else
-                    overlayCell.fg;
-            }
+            // A Kitty Unicode placeholder's foreground is its image id: a blended one shows no image.
+            const finalFg = if (!preserveChar)
+                (if (hasFgAlpha) blendColors(overlayCell.fg, blendedBg, self.blendBackdropColor) else overlayCell.fg)
+            else if (hasBgAlpha and self.isKittyPlaceholder(destCell.char))
+                destCell.fg
+            else
+                blendColors(overlayCell.bg, destCell.fg, self.blendBackdropColor);
 
             // When preserving char, preserve its base attributes but NOT its link
             // Links ALWAYS come from overlay, never from destination
@@ -1417,6 +1408,11 @@ pub const OptimizedBuffer = struct {
         }
 
         return overlayCell;
+    }
+
+    fn isKittyPlaceholder(self: *const OptimizedBuffer, char: u32) bool {
+        if (!gp.isGraphemeChar(char)) return char == 0x10eeee;
+        return ansi.isKittyPlaceholder(self.pool.get(gp.graphemeIdFromChar(char)) catch return false);
     }
 
     inline fn opaqueCell(cell: Cell) Cell {
