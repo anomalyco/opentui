@@ -1,6 +1,6 @@
 {
   "name": "@opentui/three",
-  "version": "0.9.13",
+  "version": "0.9.14",
   "description": "Three.js WebGPU renderer for OpenTUI",
   "license": "MIT",
   "repository": {
