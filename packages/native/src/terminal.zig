@@ -790,7 +790,14 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
             }
         }
     }
-    if (remote_env) return;
+    // The explicit override, read before the remote return: under tmux no reply can enable hyperlinks.
+    if (env_map.get("FORCE_HYPERLINK")) |value| {
+        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
+    }
+    if (remote_env) {
+        if (self.hyperlinks_override) |enabled| self.caps.hyperlinks = enabled;
+        return;
+    }
 
     if (env_map.get("TERM")) |term| {
         self.applyNotificationHeuristic(term);
@@ -926,9 +933,6 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
         }
     }
 
-    if (env_map.get("FORCE_HYPERLINK")) |value| {
-        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
-    }
     if (self.hyperlinks_override) |enabled| {
         self.caps.hyperlinks = enabled;
     }
