@@ -2182,40 +2182,48 @@ test "OptimizedBuffer - fillRect removes links" {
     try std.testing.expect(ansi.TextAttributes.hasLink(buf.get(10, 0).?.attributes));
 }
 
-test "OptimizedBuffer - fillRect alpha path preserves underlying text without trackers" {
+test "OptimizedBuffer - fillRect alpha path blends text but keeps a Kitty placeholder's foreground" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
 
-    var buf = try OptimizedBuffer.init(
-        std.testing.allocator,
-        6,
-        3,
-        .{ .link_pool = &pools.links, .pool = &pools.graphemes, .id = "test-buffer" },
-    );
-    defer buf.deinit();
-
     const bg = ansi.rgbaFromFloats(0.0, 0.0, 0.0, 1.0);
     const fg = ansi.rgbaFromFloats(1.0, 1.0, 1.0, 1.0);
-    buf.clear(bg, null);
-    try buf.drawText("X", 1, 1, fg, bg, 0);
+    // A Kitty Unicode placeholder's foreground is its image id. Bare, U+10EEEE is a code point and the fill takes the
+    // path without trackers; with its row and column diacritics it is a pooled cluster, one cell in every width method.
+    const image_id = ansi.rgbColor(0, 0, 42, 255);
+    for (std.enums.values(@import("../utf8.zig").WidthMethod)) |method| for ([_]?[]const u8{ null, "\u{10eeee}\u{305}\u{30d}" }) |cluster| {
+        var buf = try OptimizedBuffer.init(std.testing.allocator, 6, 3, .{ .link_pool = &pools.links, .pool = &pools.graphemes, .id = "test-buffer", .width_method = method });
+        defer buf.deinit();
+        buf.clear(bg, null);
+        try buf.drawText("X", 1, 1, fg, bg, 0);
+        if (cluster) |text| try buf.drawText(text, 2, 1, image_id, bg, 0) else buf.drawChar(0x10eeee, 2, 1, image_id, bg, 0);
+        const placeholder = buf.get(2, 1).?.char;
 
-    try std.testing.expect(!buf.grapheme_tracker.hasAny());
-    try std.testing.expect(!buf.link_tracker.hasAny());
+        try std.testing.expectEqual(cluster != null, buf.grapheme_tracker.hasAny());
+        try std.testing.expect(!buf.link_tracker.hasAny());
 
-    const overlay_bg = ansi.rgbaFromFloats(0.0, 0.0, 1.0, 0.5);
-    buf.fillRect(0, 0, 3, 3, overlay_bg);
+        const overlay_bg = ansi.rgbaFromFloats(0.0, 0.0, 1.0, 0.5);
+        buf.fillRect(0, 0, 3, 3, overlay_bg);
 
-    const preserved = buf.get(1, 1).?;
-    try std.testing.expectEqual(@as(u32, 'X'), preserved.char);
-    try std.testing.expect(ansi.blueF(preserved.bg) > 0.1);
-    try std.testing.expect(ansi.blueF(preserved.fg) > 0.5);
+        const preserved = buf.get(1, 1).?;
+        try std.testing.expectEqual(@as(u32, 'X'), preserved.char);
+        try std.testing.expect(ansi.blueF(preserved.bg) > 0.1);
+        try std.testing.expect(ansi.blueF(preserved.fg) > 0.5 and ansi.redF(preserved.fg) < 0.6);
 
-    const filled = buf.get(0, 0).?;
-    try std.testing.expectEqual(@as(u32, buffer_mod.DEFAULT_SPACE_CHAR), filled.char);
-    try std.testing.expect(ansi.blueF(filled.bg) > 0.1);
-    try std.testing.expect(ansi.redF(filled.fg) > 0.9);
+        const kept = buf.get(2, 1).?;
+        try std.testing.expectEqual(placeholder, kept.char);
+        try std.testing.expectEqual(image_id, kept.fg);
+        try std.testing.expect(ansi.blueF(kept.bg) > 0.1);
+        // A space with an opaque background hides the placeholder: its foreground takes that background.
+        buf.drawChar(' ', 2, 1, ansi.rgbColor(255, 255, 255, 128), bg, 0);
+        try std.testing.expectEqual(bg, buf.get(2, 1).?.fg);
+
+        const filled = buf.get(0, 0).?;
+        try std.testing.expectEqual(@as(u32, buffer_mod.DEFAULT_SPACE_CHAR), filled.char);
+        try std.testing.expect(ansi.blueF(filled.bg) > 0.1);
+        try std.testing.expect(ansi.redF(filled.fg) > 0.9);
+    };
 }
-
 test "OptimizedBuffer - fillRect transparent path is a no-op without trackers" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
