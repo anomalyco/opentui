@@ -51,10 +51,13 @@ function resumeReports(stdout: RecordingWriteStream): string[] {
 
 describe("renderer program resume", () => {
   test("reports when the terminal becomes active and after resume, until cleared", async () => {
+    // Native code takes only a cwd that is absolute on its platform.
+    const [cwd, cwdBase64] =
+      process.platform === "win32" ? ["C:\\Users\\me", "QzpcVXNlcnNcbWU="] : ["/home/me", "L2hvbWUvbWU="]
     const { renderer, stdout } = await setup((renderer) => {
       setToken(renderer)
       // The terminal is not active yet: the report is kept and goes out at setup.
-      expect(renderer.setProgramResume({ argv: ["nvim", "-S", "世界"], cwd: "/home/me" })).toBe(false)
+      expect(renderer.setProgramResume({ argv: ["nvim", "-S", "世界"], cwd })).toBe(false)
     })
     await renderer.suspend()
     await renderer.resume()
@@ -62,7 +65,7 @@ describe("renderer program resume", () => {
     await renderer.suspend()
     await renderer.resume()
     await renderer.nativeScene.driver.idle()
-    const report = "argv=bnZpbQ==,LVM=,5LiW55WM:cwd=L2hvbWUvbWU="
+    const report = `argv=bnZpbQ==,LVM=,5LiW55WM:cwd=${cwdBase64}`
     expect(resumeReports(stdout)).toEqual([report, report, "clear=1"])
     expect(stdout.text()).not.toContain(token)
     expect(inspect(renderer)).not.toContain(token)
