@@ -1017,6 +1017,7 @@ fn createLibraries(
         .linkage = .dynamic,
     });
     if (target.result.os.tag == .linux and optimize != .debug) shared.build_id = .sha1;
+    if (target.result.os.tag == .macos) shared.headerpad_max_install_names = true;
     // Zig's default DLL entry skips the MinGW CRT startup, so CRT state such as
     // the DLL atexit table would stay uninitialized. MinGW's strtod registers
     // there, and both the Zig code and FFmpeg call it, so this applies with or
