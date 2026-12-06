@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { runtimeModuleIdForSpecifier } from "@opentui/core/runtime-plugin"
 import { createSolidTransformPlugin, resetSolidTransformPluginState } from "../scripts/solid-plugin.js"
@@ -59,9 +59,11 @@ const runLoad = async (handlers: LoadHandler[], path: string): Promise<LoadResul
   return undefined
 }
 
-const createTempTsxFile = (source: string): { path: string; dispose: () => void } => {
+const createTempTsxFile = (source: string, directory = ""): { path: string; dispose: () => void } => {
   const tempRoot = mkdtempSync(join(import.meta.dir, "solid-plugin-test-"))
-  const path = join(tempRoot, "fixture.tsx")
+  const folder = join(tempRoot, directory)
+  const path = join(folder, "fixture.tsx")
+  mkdirSync(folder, { recursive: true })
   writeFileSync(path, source)
 
   return {
@@ -165,14 +167,18 @@ describe("solid transform plugin", () => {
     }
   })
 
-  it("transforms queried TSX paths", async () => {
-    const tempFile = createTempTsxFile("const node = <text>ok</text>\nexport { node }")
+  it.each([
+    ["", "?reload=1"],
+    ["plugins##c.Home", ""],
+    ["plugins.tsx##c.Home", "?next=/panel.tsx#view"],
+  ])("transforms TSX under %j with suffix %j", async (directory, suffix) => {
+    const tempFile = createTempTsxFile("const node = <text>ok</text>\nexport { node }", directory)
 
     try {
       const { build, loadHandlers } = createMockBuild()
       createSolidTransformPlugin().setup(build as any)
 
-      const transformed = await runLoad(loadHandlers, `${tempFile.path}?reload=1`)
+      const transformed = await runLoad(loadHandlers, `${tempFile.path}${suffix}`)
 
       expect(transformed).toBeDefined()
 
@@ -187,9 +193,9 @@ describe("solid transform plugin", () => {
     }
   })
 
-  it("transforms runtime-resolved modules end-to-end in a subprocess", () => {
+  it.each(["", "plugins##c.Home"])("transforms runtime-resolved modules under %j in a subprocess", (directory) => {
     const fixturePath = join(import.meta.dir, "solid-plugin.fixture.ts")
-    const result = Bun.spawnSync([process.execPath, fixturePath], {
+    const result = Bun.spawnSync([process.execPath, fixturePath, directory], {
       cwd: join(import.meta.dir, ".."),
       stdout: "pipe",
       stderr: "pipe",
