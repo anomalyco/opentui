@@ -157,7 +157,8 @@ enables `ansi256`, and a `COLORTERM` of `truecolor` or `24bit`, or `OPENTUI_FORC
 comes from the client when ssh is configured to send it, or from the server session itself, such as a shell rc file.
 OpenTUI ignores the other keys, such as `TERM_PROGRAM`, the multiplexer variables, and the other `OPENTUI_*`
 overrides. On the process host, they can describe the wrong terminal endpoint. The width overrides
-`OPENTUI_FORCE_WCWIDTH`, `OPENTUI_FORCE_UNICODE`, and `OPENTUI_FORCE_NOZWJ` are an exception: they configure the app, so
+`OPENTUI_FORCE_WCWIDTH`, `OPENTUI_FORCE_UNICODE`, and `OPENTUI_FORCE_NOZWJ` and the hyperlink override
+`FORCE_HYPERLINK` are an exception: they configure the app, so
 OpenTUI applies them whenever they are in the forwarded environment. GNU Screen is the other exception. It answers no
 query, so OpenTUI detects it from `STY`, or from a `TERM` that starts with `screen` without `TMUX`. This covers ssh
 started inside Screen, which forwards Screen's `TERM`, and Screen started on the server. A tmux XTVERSION reply still selects tmux.

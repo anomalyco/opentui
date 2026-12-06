@@ -1040,6 +1040,20 @@ test "environment overrides - FORCE_HYPERLINK forces hyperlink support" {
 
     term.processCapabilityResponse("\x1bP>|kitty(0.40.1)\x1b\\");
     try testing.expect(!term.caps.hyperlinks);
+
+    var remote = Terminal.init(.{ .remote_mode = .auto });
+    defer remote.deinit();
+    try remote.setHostEnvVar(testing.allocator, "SSH_CONNECTION", "192.0.2.1 54231 192.0.2.2 22");
+    try remote.setHostEnvVar(testing.allocator, "TMUX", "/tmp/tmux-1000/default,1,0");
+    try testing.expect(remote.caps.remote and !remote.caps.hyperlinks);
+
+    try remote.setHostEnvVar(testing.allocator, "FORCE_HYPERLINK", "1");
+    remote.processCapabilityResponse("\x1bP>|tmux 3.5a\x1b\\");
+    try testing.expect(remote.caps.hyperlinks);
+
+    try remote.setHostEnvVar(testing.allocator, "FORCE_HYPERLINK", "0");
+    remote.processCapabilityResponse("\x1bP>|kitty(0.40.1)\x1b\\");
+    try testing.expect(!remote.caps.hyperlinks);
 }
 
 test "parseXtversion - terminal name only" {
