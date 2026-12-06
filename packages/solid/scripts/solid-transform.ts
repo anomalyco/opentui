@@ -16,13 +16,6 @@ const nodeModulesPattern = /[/\\]node_modules[/\\]/
 const tsPattern = /\.[cm]?tsx?$/
 const jsxPattern = /\.[cm]?[jt]sx$/
 
-export function stripQueryAndHash(path: string): string {
-  const searchIndex = path.indexOf("?")
-  const hashIndex = path.indexOf("#")
-  const end = [searchIndex, hashIndex].filter((index) => index >= 0).sort((a, b) => a - b)[0]
-  return end === undefined ? path : path.slice(0, end)
-}
-
 export function isNodeModulesPath(path: string): boolean {
   return nodeModulesPattern.test(path)
 }
@@ -82,7 +75,7 @@ function importResolver(options: TransformSolidSourceOptions): PluginObj {
 }
 
 export async function transformSolidSource(code: string, options: TransformSolidSourceOptions): Promise<string> {
-  const filename = stripQueryAndHash(options.filename)
+  const { filename } = options
   const plugins = options.resolvePath ? [importResolver(options)] : []
 
   const presets = []
