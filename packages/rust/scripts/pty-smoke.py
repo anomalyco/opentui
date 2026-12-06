@@ -28,7 +28,7 @@ class Pty:
         self.before = termios.tcgetattr(self.slave)
         # Its own open file description keeps stdin blocking while stdout is not, as with `app < /dev/tty`.
         self.stdin = os.open(os.ttyname(self.slave), os.O_RDWR | os.O_NOCTTY)
-        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
+        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", OSC7577_TOKEN="dummy-token-replace-me")
         # The child leads a new session, so its process group is orphaned and the kernel discards its stops. A shell
         # takes the terminal as its controlling terminal, so that its jobs can stop.
         controlling = (lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) if shell else None
@@ -37,6 +37,7 @@ class Pty:
             preexec_fn=controlling,
         )
         self.output = bytearray()
+        self.sent = bytearray()
 
     def resize(self, columns, rows):
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -55,6 +56,7 @@ class Pty:
         return until is None or until in self.output
 
     def send(self, data):
+        self.sent.extend(data)
         os.write(self.master, data)
 
     def wait(self, seconds=5):
@@ -98,6 +100,10 @@ def scenario(name, command, action, expected_code, expect_text=None, shell=False
         # A shell's terminal state is its own, and on macOS its exit revokes the terminal, so ioctls on it fail.
         if not shell and not pty.restored():
             failures.append("termios or file status flags were not restored")
+        # With --app the fixture reports a resume command, which only its q clears: signals and errors keep it.
+        if "--app" in " ".join(command) and (b"\x1b]7577;pid=" not in pty.output or
+                                              (b"clear=1" in pty.output) != (b"q" in pty.sent)):
+            failures.append("no resume report, or a clear without q or none with it")
         if expect_text is not None:
             before, after = pty.output.rsplit(LEAVE_ALT, 1)
             if expect_text in before or expect_text not in after:
