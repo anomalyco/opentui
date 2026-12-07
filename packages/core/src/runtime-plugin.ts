@@ -98,19 +98,15 @@ const exactSpecifierFilter = (specifier: string): RegExp => {
 
 const exactPathFilter = (paths: string[]): RegExp => {
   const candidates = [...new Set(paths.map(sourcePath))]
-  return new RegExp(`^(?:${candidates.map(escapeRegExp).join("|")})(?:[?#].*)?$`)
+  return new RegExp(`^(?:${candidates.map(escapeRegExp).join("|")})(?:\\?.*)?$`)
 }
 
 export const runtimeModuleIdForSpecifier = (specifier: string): string => {
   return `${RUNTIME_MODULE_PREFIX}${encodeURIComponent(specifier)}`
 }
 
-const sourcePath = (path: string): string => {
-  const searchIndex = path.indexOf("?")
-  const hashIndex = path.indexOf("#")
-  const end = [searchIndex, hashIndex].filter((index) => index >= 0).sort((a, b) => a - b)[0]
-  return end === undefined ? path : path.slice(0, end)
-}
+// Bun passes a file path, with the import's query if it has one. A "#" before the query is part of the file name.
+const sourcePath = (path: string): string => path.split("?", 1)[0]!
 
 const normalizedSourcePathByPath = new Map<string, string>()
 
