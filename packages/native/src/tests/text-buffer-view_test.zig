@@ -1232,42 +1232,25 @@ test "TextBufferView word wrapping - punctuation boundaries" {
     try std.testing.expect(wrapped_count >= 2);
 }
 
-test "TextBufferView word wrapping - closing punctuation stays with the preceding word across chunks" {
+// Punctuation before a closing mark wraps like a letter in its place.
+test "TextBufferView word wrapping - no break before closing punctuation" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
-
-    const Case = struct { tail: []const u8, width: u32 };
-    for ([_]Case{
-        .{ .tail = ", ww", .width = 7 },
-        .{ .tail = ". ww", .width = 7 },
-        .{ .tail = "\u{ff0c} ww", .width = 8 },
-    }) |case| {
-        for ([_]bool{ false, true }) |fragmented| {
-            const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .wcwidth);
-            defer tb.deinit();
-            const view = try TextBufferView.init(std.testing.allocator, tb);
-            defer view.deinit();
-            var text: [64]u8 = undefined;
-            if (fragmented) {
-                try tb.setText("xxxxxx (yy zz)");
-                try tb.append(case.tail);
-            } else {
-                try tb.setText(try std.fmt.bufPrint(&text, "xxxxxx (yy zz){s}", .{case.tail}));
-            }
-            view.setWrapMode(.word);
-            const measured = try view.measureForDimensions(14, 4);
-            try std.testing.expectEqual(@as(u32, 2), measured.line_count);
-            try std.testing.expectEqual(@as(u32, 11), measured.width_cols_max);
-            for ([_]u32{ 14, 13, 14 }) |width| {
-                view.setWrapWidth(width);
-                const lines = view.getVirtualLines();
-                try std.testing.expectEqual(@as(usize, 2), lines.len);
-                try std.testing.expectEqual(@as(u32, 11), lines[0].width_cols);
-                try std.testing.expectEqual(case.width, lines[1].width_cols);
-                try std.testing.expectEqual(@as(u32, 11), lines[1].source_col_start);
-            }
+    const closings = [_][]const u8{ ".", ",", ";", ":", "!", "?", ")", "]", "}", "\u{201d}", "\u{300d}", "\u{3002}" };
+    for ("-/\\.,;:!?()[]{}") |before| for (closings) |closing| {
+        const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
+        defer tb.deinit();
+        const view = try TextBufferView.init(std.testing.allocator, tb);
+        defer view.deinit();
+        var text: [32]u8 = undefined;
+        try tb.setText(try std.fmt.bufPrint(&text, "aa bb{0c}{1s} cc\naa bbx{1s} cc", .{ before, closing }));
+        view.setWrapMode(.word);
+        for (1..12) |width| {
+            view.setWrapWidth(@intCast(width));
+            const rows = view.getCachedLineInfo().line_width_cols;
+            try std.testing.expectEqualSlices(u32, rows[rows.len / 2 ..], rows[0 .. rows.len / 2]);
         }
-    }
+    };
 }
 
 test "TextBufferView word wrapping - tab boundary width" {
@@ -4624,7 +4607,7 @@ test "TextBufferView edited text wraps like freshly loaded text" {
         "a",              "b",        " ",                  "\t",        "\n",        "\u{65e5}",  "e\u{301}", "\u{1f44d}\u{1f3fd}", "\u{1f468}\u{200d}\u{1f469}",
         "-",              "\u{200b}", "\u{1f1fa}\u{1f1f8}", "x",         "\u{ac00}",  "\u{301}",   "\u{304b}", "\r\n",               "\r",
         "word ",          "\u{fe0f}", "\u{200d}",           "\u{1f3fd}", "\u{1f1fa}", "\u{1f1f8}", "\u{1100}", "\u{1161}",           "\u{e33}",
-        "\u{915}\u{94d}", "\u{937}",
+        "\u{915}\u{94d}", "\u{937}",  ")",                  ",",         "\u{3002}",  "\u{300d}",
     };
     const modes = [_]text_buffer_view.WrapMode{ .none, .char, .word };
     const widths = [_]u32{ 1, 2, 3, 4, 7, 80 };

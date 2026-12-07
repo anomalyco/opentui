@@ -2456,18 +2456,10 @@ pub const UnifiedTextBufferView = struct {
                 const byte_end = @min(wrap_break.byteEnd(), @as(u32, @intCast(chunk_bytes.len)));
                 if (col_end < wctx.word_chunk_col_start or byte_end < wctx.word_chunk_byte_start) return;
                 if (wrap_break.kind == .punctuation) {
-                    if (byte_end < chunk_bytes.len) {
-                        if (utf8.isLineClosingPunctuation(utf8.decodeUtf8Unchecked(chunk_bytes, byte_end).cp)) return;
-                    } else {
-                        // The next chunk decides whether this punctuation ends the wrapping piece.
-                        queuePendingWordPiece(wctx, chunk, wctx.word_chunk_col_start, col_end - wctx.word_chunk_col_start, wctx.word_chunk_byte_start, byte_end);
-                        wctx.pending_word_last_class = .other;
-                        wctx.pending_punctuation_break = true;
-                        wctx.word_chunk_col_start = col_end;
-                        wctx.word_chunk_byte_start = byte_end;
-                        wctx.source_line_has_non_whitespace = true;
-                        return;
-                    }
+                    // After the chunk's last character, the next chunk decides.
+                    wctx.pending_punctuation_break = byte_end == chunk_bytes.len;
+                    if (wctx.pending_punctuation_break) return;
+                    if (utf8.isLineClosingPunctuation(utf8.decodeUtf8Unchecked(chunk_bytes, byte_end).cp)) return;
                 }
                 if (wrap_break.kind == .whitespace) {
                     processWhitespaceBreak(wctx, chunk, wctx.word_chunk_col_start, wctx.word_chunk_byte_start, wrap_break);
