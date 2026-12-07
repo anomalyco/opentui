@@ -1,6 +1,6 @@
 import { plugin as registerBunPlugin, type BunPlugin } from "bun"
 import { readFile } from "node:fs/promises"
-import { stripQueryAndHash, transformSolidSource, type ResolveImportPath } from "./solid-transform.js"
+import { stripQuery, transformSolidSource, type ResolveImportPath } from "./solid-transform.js"
 
 const solidTransformStateKey = Symbol.for("opentui.solid.transform")
 
@@ -66,29 +66,29 @@ export function createSolidTransformPlugin(input: CreateSolidTransformPluginOpti
   // JSX always needs the Solid compiler, including in node_modules, where installed runtime plugins ship TSX. Plain
   // JS and TS in node_modules stay out: routing CJS through onLoad breaks its interop.
   const sourceFilter = input.resolvePath
-    ? /(?:^(?!.*[/\\]node_modules[/\\]).*\.[cm]?[jt]s|\.[cm]?[jt]sx)(?:[?#].*)?$/
-    : /\.[cm]?[jt]sx(?:[?#].*)?$/
+    ? /(?:^(?!.*[/\\]node_modules[/\\]).*\.[cm]?[jt]s|\.[cm]?[jt]sx)(?:\?.*)?$/
+    : /\.[cm]?[jt]sx(?:\?.*)?$/
 
   return {
     name: "bun-plugin-solid",
     setup: (build) => {
-      build.onLoad({ filter: /[/\\]node_modules[/\\]solid-js[/\\]dist[/\\]server\.js(?:[?#].*)?$/ }, async (args) => {
-        const path = stripQueryAndHash(args.path).replace("server.js", "solid.js")
+      build.onLoad({ filter: /[/\\]node_modules[/\\]solid-js[/\\]dist[/\\]server\.js(?:\?.*)?$/ }, async (args) => {
+        const path = stripQuery(args.path).replace("server.js", "solid.js")
         const code = await readFile(path, "utf8")
         return { contents: code, loader: "js" }
       })
 
       build.onLoad(
-        { filter: /[/\\]node_modules[/\\]solid-js[/\\]store[/\\]dist[/\\]server\.js(?:[?#].*)?$/ },
+        { filter: /[/\\]node_modules[/\\]solid-js[/\\]store[/\\]dist[/\\]server\.js(?:\?.*)?$/ },
         async (args) => {
-          const path = stripQueryAndHash(args.path).replace("server.js", "store.js")
+          const path = stripQuery(args.path).replace("server.js", "store.js")
           const code = await readFile(path, "utf8")
           return { contents: code, loader: "js" }
         },
       )
 
       build.onLoad({ filter: sourceFilter }, async (args) => {
-        const path = stripQueryAndHash(args.path)
+        const path = stripQuery(args.path)
         const code = await readFile(path, "utf8")
         const runtime = getSolidTransformRuntime()
         const moduleName = input.moduleName ?? runtime.moduleName ?? "@opentui/solid"
