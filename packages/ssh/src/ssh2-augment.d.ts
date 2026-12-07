@@ -13,4 +13,9 @@ declare module "ssh2" {
     /** Calls `setNoDelay()` on the underlying socket. Documented by ssh2; omitted by @types/ssh2. */
     setNoDelay(noDelay?: boolean): this
   }
+
+  interface ServerChannel {
+    /** What the client asked for when it opened the channel. @types/ssh2 says `unknown`. */
+    outgoing: { packetSize: number }
+  }
 }
