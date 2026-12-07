@@ -894,6 +894,8 @@ pub const Service = struct {
     }
 
     fn driveX11(service: *Service, operation: *Operation) OperationStatus {
+        // Taking an X11 selection crashes WSLg's compositor (microsoft/wslg#1519), so WSL only reads through X11.
+        if (service.libraries.is_wsl and operation.kind != .read) return service.finishUnavailable(operation);
         if (service.ensureX11(operation)) |status| return status;
         service.driveX11EventUnit();
         if (service.x11.?.phase == .failed) return service.finishX11Failure(operation);
@@ -2736,6 +2738,8 @@ test "clipboard X11 read outcomes clean read state and drop a failed connection"
         .{ .name = "read in flight, server gone", .read = .{ .phase = .selection }, .phase = .ready, .drive = .operation, .dropped = true },
         .{ .name = "write, server gone", .kind = .write, .phase = .ready, .drive = .operation, .dropped = true },
         .{ .name = "clear, server gone", .kind = .clear, .phase = .ready, .drive = .operation, .dropped = true },
+        // On WSL, no write reaches X11, whether chosen directly or by the Wayland fallback: both end in driveX11.
+        .{ .name = "WSL write", .kind = .write, .wsl = true, .phase = .ready, .drive = .operation, .status = .unsupported, .diagnostic = "" },
         .{ .name = "owned selection, server gone", .phase = .ready, .drive = .drain },
     };
     for (cases) |case| {
