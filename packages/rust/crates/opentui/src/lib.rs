@@ -55,6 +55,7 @@ pub mod native;
 pub mod post;
 pub mod pty;
 pub mod remote;
+pub mod slot;
 pub mod split;
 pub mod style;
 pub mod syntax;
@@ -90,7 +91,7 @@ pub mod prelude {
         Event, KeyCode, KeyEvent, Keymap, Modifiers, MouseButton, MouseEvent, MouseEventKind, Shortcut,
     };
     pub use crate::layout::{
-        Align, Edge, FlexDirection, Justify, LayoutMode, Length, Overflow, PositionType, Rect, Wrap,
+        Align, BoxSizing, Edge, FlexDirection, Justify, LayoutMode, Length, Overflow, PositionType, Rect, Wrap,
     };
     pub use crate::native::{MousePointer, PaintCell, SelectionColors, WrapMode};
     pub use crate::post::{Channels, ColorMatrix, Filter, Surface};
@@ -98,9 +99,9 @@ pub mod prelude {
     pub use crate::theme::{Theme, ThemeMode};
     pub use crate::widget::{
         AnyWidget, Code, Column, ColumnWidth, Component, Container, Content, Custom, Diff, DiffView, EditorAction,
-        ExtmarkOptions, FrameBuffer, ImageView, Input, LineNumbers, Markdown, Painter, ScrollAction, ScrollBox, Select,
-        SelectAction, SelectOption, Slider, SliderAction, TabSelect, TabSelectAction, Table, TableAction, TerminalView,
-        Text, TextTable, Textarea, VideoEvent, VideoView, View, Widget,
+        ExtmarkOptions, Fragment, FrameBuffer, ImageView, Input, LineNumbers, Markdown, Painter, ScrollAction,
+        ScrollBox, Select, SelectAction, SelectOption, Slider, SliderAction, TabSelect, TabSelectAction, Table,
+        TableAction, TerminalView, Text, TextTable, Textarea, VideoEvent, VideoView, View, Widget,
     };
     pub use crate::{Error, Result};
 }

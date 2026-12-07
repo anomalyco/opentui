@@ -1141,6 +1141,19 @@ describe("TextTableRenderable", () => {
     expect(getCharAt(buffer, farX, farY)).toBe("D".codePointAt(0)!)
   })
 
+  test("recolours a selection when the renderer's selection colours change", async () => {
+    const table = new TextTableRenderable(renderer, { left: 0, top: 0, content: [[cell("alpha"), cell("beta")]] })
+    renderer.root.add(table)
+    await renderOnce()
+    await mockMouse.drag(table.x + 1, table.y + 1, table.x + 3, table.y + 1)
+
+    renderer.setSelectionColors("#cc5500", undefined)
+    await renderOnce()
+
+    expect(table.getSelectedText()).toBe("alp")
+    expect(getBgAt(renderer.currentRenderBuffer, table.x + 2, table.y + 1)).toEqual(RGBA.fromHex("#cc5500"))
+  })
+
   test("does not start selection when drag begins on border", async () => {
     const table = new TextTableRenderable(renderer, {
       left: 0,
@@ -1201,6 +1214,32 @@ describe("TextTableRenderable", () => {
     await renderOnce()
 
     expect(table.getSelectedText()).toBe("Status\nOK\nDEGRADED\nERROR")
+  })
+
+  test("a selection from outside anchors by position after an earlier selection in the table ends", async () => {
+    const text = new TextRenderable(renderer, { left: 0, top: 0, content: "text" })
+    const table = new TextTableRenderable(renderer, {
+      left: 0,
+      top: 1,
+      border: false,
+      outerBorder: false,
+      columnWidthMode: "content",
+      content: [
+        [cell("aaaa"), cell("bbbb")],
+        [cell("cccc"), cell("dddd")],
+      ],
+    })
+    renderer.root.add(text)
+    renderer.root.add(table)
+    await renderOnce()
+    // A drag inside "dddd", then cleared: its pressed cell must not anchor the next gesture.
+    renderer.startSelection(table, table.x + 5, table.y + 1)
+    renderer.updateSelection(table, table.x + 6, table.y + 1, { finishDragging: true })
+    expect(table.getSelectedText()).toBe("dd")
+    renderer.clearSelection()
+    renderer.startSelection(text, text.x + 1, text.y)
+    renderer.updateSelection(table, table.x + 6, table.y + 1)
+    expect(table.getSelectedText()).toBe("aaaa\tbbbb\ncccc\tddd")
   })
 
   test("reverse drag across full table keeps left cells selected", async () => {

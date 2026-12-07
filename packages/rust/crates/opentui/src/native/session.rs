@@ -2,7 +2,7 @@ use super::{ClipboardSelection, Context, ImageProtocol};
 use crate::error::{Error, Result, Status, check, cleanup, count};
 use crate::style::Color;
 use crate::sys;
-use std::{any::Any, ffi::c_void, io, panic, rc::Rc};
+use std::{any::Any, cell::Cell, ffi::c_void, io, panic, rc::Rc};
 
 /// Output queue limits for a [`Session`].
 ///
@@ -36,9 +36,12 @@ impl Default for SessionOptions {
 /// Whether the renderer may trust the local terminal environment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Remote {
-    /// Detect remote sessions, such as SSH, and take only the color depth from forwarded hints for them: a `TERM`
-    /// containing `256color`, a `COLORTERM` of `truecolor` or `24bit` (ignored inside GNU screen, which gets 256
-    /// colors), and `OPENTUI_FORCE_TRUECOLOR` of `1` or `true`, which forces 24-bit color.
+    /// Detect remote sessions, such as SSH, and take only these forwarded hints for them: a `TERM` containing
+    /// `256color`, a `COLORTERM` of `truecolor` or `24bit` (ignored inside GNU screen, which gets 256 colors),
+    /// `OPENTUI_FORCE_TRUECOLOR` of `1` or `true`, which forces 24-bit color, and the `OPENTUI_FORCE_WCWIDTH`,
+    /// `OPENTUI_FORCE_UNICODE` and `OPENTUI_FORCE_NOZWJ` width overrides. GNU screen, which answers no query, is
+    /// detected from `STY` or a `TERM` starting with `screen` without `TMUX`. A nonempty `TMUX` or a `TERM` starting
+    /// with `tmux` only leaves out the startup graphics query; tmux itself is detected from its XTVERSION reply.
     #[default]
     Auto,
     Local,
@@ -316,6 +319,8 @@ pub enum Control<'a> {
     PaletteQuery(&'a [u8]),
     /// One OSC 7501 Program Status Protocol report. Terminals without the protocol ignore it.
     ProgramStatus(ProgramStatus<'a>),
+    /// One OSC 7577 Program Resume Protocol report. A terminal ignores it unless it set the token.
+    ProgramResume(ProgramResume<'a>),
 }
 
 /// What a [`ProgramStatus`] report says the program is doing.
@@ -389,6 +394,62 @@ impl ProgramStatus<'_> {
         };
         let mut payload = sys::bytes_of(&header).to_vec();
         for text in [self.id, self.app, self.title, self.message] {
+            payload.extend_from_slice(text.as_bytes());
+        }
+        Ok(payload)
+    }
+}
+
+/// One OSC 7577 record for [`Control::ProgramResume`]: the command that brings the program back after the terminal
+/// restarts, or `clear`. Native code writes it with the SHA-256 mac of its body and `token`, never the token itself.
+///
+/// `token` is the terminal's `OSC7577_TOKEN`, not empty. `pid` and `time` (seconds since the Unix epoch) are not
+/// zero. A report has 1 to 64 `argv` elements, or none with `clear`; the first is a bare command name or an absolute
+/// path and does not start with `-`. `cwd` is an absolute path; empty omits it. Text must not contain control
+/// characters, and the whole sequence is at most 2048 bytes. Native code rejects anything else as an invalid argument.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ProgramResume<'a> {
+    pub token: &'a str,
+    pub pid: u32,
+    pub time: u64,
+    pub argv: &'a [&'a str],
+    pub cwd: &'a str,
+    pub clear: bool,
+}
+
+/// Leaves the token out, so that no log gets it.
+impl std::fmt::Debug for ProgramResume<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { token: _, pid, time, argv, cwd, clear } = self;
+        formatter
+            .debug_struct("ProgramResume")
+            .field("pid", pid)
+            .field("time", time)
+            .field("argv", argv)
+            .field("cwd", cwd)
+            .field("clear", clear)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProgramResume<'_> {
+    /// The control payload: the fixed header, the element lengths, then the token, cwd, and element bytes.
+    fn encode(&self) -> Result<Vec<u8>> {
+        const OPERATION: &str = "ot_session_control";
+        let header = sys::ot_session_program_resume {
+            time: self.time,
+            pid: self.pid,
+            flags: if self.clear { sys::OT_PROGRAM_RESUME_CLEAR } else { 0 },
+            token_len: count(OPERATION, self.token.len())?,
+            cwd_len: count(OPERATION, self.cwd.len())?,
+            argc: count(OPERATION, self.argv.len())?,
+            reserved: 0,
+        };
+        let mut payload = sys::bytes_of(&header).to_vec();
+        for element in self.argv {
+            payload.extend_from_slice(&count(OPERATION, element.len())?.to_le_bytes());
+        }
+        for text in [self.token, self.cwd].into_iter().chain(self.argv.iter().copied()) {
             payload.extend_from_slice(text.as_bytes());
         }
         Ok(payload)
@@ -508,6 +569,79 @@ pub enum KittyImageReply {
     Retransmit,
 }
 
+/// How Kitty graphics send image pixels, as Core's `kittyImageTransport` names them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KittyImageTransport {
+    /// Base64 pixels in the escape sequence.
+    #[default]
+    Raw,
+    /// Zlib-compressed pixels, or raw ones when compression does not make them smaller.
+    Zlib,
+    /// Pixels in a temporary file the terminal reads. Used once the terminal answers a probe; until then, and on a
+    /// remote terminal, in a multiplexer, or on Windows, images go inline.
+    File,
+}
+
+/// How the last Kitty image upload was sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KittyImageEncoding {
+    #[default]
+    Raw,
+    Zlib,
+    /// The image's own PNG bytes.
+    Png,
+    File,
+}
+
+/// Where [file transport](KittyImageTransport::File) stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KittyFileState {
+    /// Not requested, or its probe could not be written yet.
+    #[default]
+    Disabled,
+    /// The probe is written and waits for the terminal's answers.
+    Probing,
+    Ready,
+    /// The terminal answered with an error, or this terminal cannot read local files.
+    Unsupported,
+    /// A probe or upload went unanswered for five seconds.
+    Timeout,
+    /// A temporary file could not be written or removed.
+    IoError,
+    Cancelled,
+}
+
+/// Why the last Kitty image upload did not use the requested transport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KittyImageFallback {
+    #[default]
+    None,
+    /// File transport still waits for its probe.
+    NotReady,
+    /// File transport is unsupported, timed out, failed, or cancelled.
+    Unavailable,
+    /// Pending files already hold the most bytes or files allowed.
+    Budget,
+    /// A file for the same image still waits for the terminal.
+    Busy,
+    /// The file could not be written.
+    Preparation,
+    /// Compression did not make the pixels smaller.
+    Compression,
+}
+
+/// The Kitty image transport's state, as Core's `kittyImageTransportStatus` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KittyImageTransportStatus {
+    pub requested: KittyImageTransport,
+    pub effective: KittyImageEncoding,
+    pub file_state: KittyFileState,
+    pub fallback: KittyImageFallback,
+    /// Temporary files the terminal has not acknowledged yet.
+    pub pending_files: u32,
+    pub pending_bytes: u32,
+}
+
 /// Renderer dimensions and presentation counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RendererState {
@@ -559,6 +693,8 @@ pub struct Session(Rc<SessionInner>);
 struct SessionInner {
     context: Context,
     handle: sys::ot_handle,
+    /// The last [`Session::set_image_resolution`]: columns, rows, pixel width, pixel height.
+    resolution: Cell<[u32; 4]>,
 }
 
 impl Drop for SessionInner {
@@ -611,7 +747,7 @@ impl Session {
         };
         let mut handle = sys::ot_handle::default();
         check("ot_session_create", unsafe { sys::ot_session_create(context.as_raw(), &raw, &mut handle) })?;
-        Ok(Self(Rc::new(SessionInner { context: context.clone(), handle })))
+        Ok(Self(Rc::new(SessionInner { context: context.clone(), handle, resolution: Cell::default() })))
     }
 
     pub fn context(&self) -> &Context {
@@ -751,6 +887,10 @@ impl Session {
                 status = report.encode()?;
                 (sys::OT_CONTROL_PROGRAM_STATUS, 0, &status)
             }
+            Control::ProgramResume(report) => {
+                status = report.encode()?;
+                (sys::OT_CONTROL_PROGRAM_RESUME, 0, &status)
+            }
         };
         let options = sys::ot_session_control_options { kind, argument, ..Default::default() };
         let length = count("ot_session_control", bytes.len())?;
@@ -808,6 +948,83 @@ impl Session {
             1 => KittyImageReply::Consumed,
             _ => KittyImageReply::Retransmit,
         })
+    }
+
+    /// Chooses how Kitty graphics send image pixels. While the terminal is active, choosing
+    /// [`KittyImageTransport::File`] writes its probe.
+    pub fn set_kitty_image_transport(&self, transport: KittyImageTransport) -> Result<()> {
+        let (context, session) = self.raw();
+        check("ot_session_set_kitty_image_transport", unsafe {
+            sys::ot_session_set_kitty_image_transport(context, session, transport as u32)
+        })
+    }
+
+    pub fn kitty_image_transport(&self) -> Result<KittyImageTransportStatus> {
+        let mut raw = sys::ot_session_kitty_image_transport::default();
+        let (context, session) = self.raw();
+        check("ot_session_get_kitty_image_transport", unsafe {
+            sys::ot_session_get_kitty_image_transport(context, session, &mut raw)
+        })?;
+        use KittyFileState as State;
+        use KittyImageFallback as Fallback;
+        Ok(KittyImageTransportStatus {
+            requested: match raw.requested {
+                1 => KittyImageTransport::Zlib,
+                2 => KittyImageTransport::File,
+                _ => KittyImageTransport::Raw,
+            },
+            effective: match raw.effective {
+                1 => KittyImageEncoding::Zlib,
+                2 => KittyImageEncoding::Png,
+                3 => KittyImageEncoding::File,
+                _ => KittyImageEncoding::Raw,
+            },
+            file_state: match raw.file_state {
+                1 => State::Probing,
+                2 => State::Ready,
+                3 => State::Unsupported,
+                4 => State::Timeout,
+                5 => State::IoError,
+                6 => State::Cancelled,
+                _ => State::Disabled,
+            },
+            fallback: match raw.fallback {
+                1 => Fallback::NotReady,
+                2 => Fallback::Unavailable,
+                3 => Fallback::Budget,
+                4 => Fallback::Busy,
+                5 => Fallback::Preparation,
+                6 => Fallback::Compression,
+                _ => Fallback::None,
+            },
+            pending_files: raw.pending_files,
+            pending_bytes: raw.pending_bytes,
+        })
+    }
+
+    /// Expires files the terminal left unanswered for five seconds, on the pump clock. Returns whether images must be
+    /// sent again: paint a new frame. Poll about once a second while file transport was ever requested.
+    pub fn poll_kitty_image_transport(&self, now_ns: u64) -> Result<bool> {
+        let mut retry = 0;
+        let (context, session) = self.raw();
+        check("ot_session_poll_kitty_image_transport", unsafe {
+            sys::ot_session_poll_kitty_image_transport(context, session, now_ns, &mut retry)
+        })?;
+        Ok(retry != 0)
+    }
+
+    /// Ends file transport and removes its pending files; `failed` records it as an I/O error.
+    pub fn cancel_kitty_image_transport(&self, failed: bool) -> Result<()> {
+        let (context, session) = self.raw();
+        check("ot_session_cancel_kitty_image_transport", unsafe {
+            sys::ot_session_cancel_kitty_image_transport(context, session, u32::from(failed))
+        })
+    }
+
+    /// Writes the file transport probe when file transport is requested, the terminal is active, and no probe ran.
+    pub fn start_kitty_file_probe(&self) -> Result<()> {
+        let (context, session) = self.raw();
+        check("ot_session_start_kitty_file_probe", unsafe { sys::ot_session_start_kitty_file_probe(context, session) })
     }
 
     /// Parses terminal input that arrived at `now_ns` into `records` and `payload`, which the next call reuses.
@@ -1022,7 +1239,23 @@ impl Session {
         let (context, session) = self.raw();
         check("ot_session_set_image_resolution", unsafe {
             sys::ot_session_set_image_resolution(context, session, columns, rows, pixel_width, pixel_height)
-        })
+        })?;
+        self.0.resolution.set([columns, rows, pixel_width, pixel_height]);
+        Ok(())
+    }
+
+    /// The terminal's width and height in pixels from [`Self::set_image_resolution`], as Core's `renderer.resolution`:
+    /// `None` until the terminal reports it, and again after each resize until it answers once more.
+    pub fn resolution(&self) -> Option<(u32, u32)> {
+        let [_, _, width, height] = self.0.resolution.get();
+        (width > 0).then_some((width, height))
+    }
+
+    /// How many times taller than wide a cell is, from the size [`Self::set_image_resolution`] set, as native image
+    /// fitting and Core's `ImageRenderable.cellAspectRatio` compute it: 2 without a size.
+    pub fn cell_aspect(&self) -> f64 {
+        let [columns, rows, width, height] = self.0.resolution.get().map(f64::from);
+        if columns * rows * width * height == 0.0 { 2.0 } else { (height / rows) / (width / columns) }
     }
 
     pub fn renderer_state(&self) -> Result<RendererState> {
@@ -1095,7 +1328,8 @@ impl Session {
     }
 
     /// Tells native code the terminal's palette and default colors, so it can choose palette colors for RGB ones on
-    /// terminals without true color. `epoch` marks a new palette. Requires an active terminal.
+    /// terminals without true color. `epoch` marks a new palette. Requires an active terminal. A default color the
+    /// terminal did not report falls back to white on black, as in Core.
     pub fn set_palette_state(
         &self,
         palette: &[Color],
@@ -1105,7 +1339,8 @@ impl Session {
     ) -> Result<()> {
         let lanes = |color: Color| [u16::from(color.r), u16::from(color.g), u16::from(color.b), u16::from(color.a)];
         let palette: Vec<u16> = palette.iter().take(256).flat_map(|&color| lanes(color)).collect();
-        let (foreground, background) = (foreground.map(lanes), background.map(lanes));
+        let foreground = lanes(foreground.unwrap_or(Color::DEFAULT_FOREGROUND));
+        let background = lanes(background.unwrap_or(Color::DEFAULT_BACKGROUND));
         let (context, session) = self.raw();
         check("ot_session_set_palette_state", unsafe {
             sys::ot_session_set_palette_state(
@@ -1113,8 +1348,8 @@ impl Session {
                 session,
                 palette.as_ptr(),
                 (palette.len() / 4) as u32,
-                foreground.as_ref().map_or(std::ptr::null(), |lanes| lanes.as_ptr()),
-                background.as_ref().map_or(std::ptr::null(), |lanes| lanes.as_ptr()),
+                foreground.as_ptr(),
+                background.as_ptr(),
                 epoch,
             )
         })

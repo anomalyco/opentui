@@ -297,7 +297,9 @@ impl ScrollInner {
         }
         let frame = self.element.app().map_or(0, |app| app.frame_number());
         let pending = self.requested.get().filter(|&(_, at)| at == frame).map_or((None, None), |(target, _)| target);
-        let (content, (max_x, max_y), (offset_x, offset_y)) = (self.content.rect(), self.limits(), self.scroll.get());
+        // The solved size, as the native box's extent: content laid out at zero cells reports one.
+        let content = self.content.element().query(|node| node.layout(Observation::Yoga)).unwrap_or_default();
+        let ((max_x, max_y), (offset_x, offset_y)) = (self.limits(), self.scroll.get());
         let aim = |value: f64, relative: bool, pending: Option<f64>, offset: f64, max: f64, extent: f32| {
             let base = pending.map_or(offset, |target| if target == f64::INFINITY { max } else { target });
             if relative && value == 0.0 {
@@ -841,9 +843,13 @@ impl ScrollBox {
 
     /// Keeps the view at its [`Self::sticky_start`] edge as content changes, as Core's sticky scrolling does: at the
     /// edge, new content scrolls into view; scrolled away from it, the view stays put; scrolling back to the edge
-    /// follows it again, and so does any scroll while the content overflows by at most one cell. A sticky box follows
-    /// the bottom unless [`Self::sticky_start`] says otherwise.
+    /// follows it again, and so does any scroll while the content overflows by at most one cell. Turning it on follows
+    /// only if the view is at the edge then. A sticky box follows the bottom unless [`Self::sticky_start`] says
+    /// otherwise.
     pub fn sticky(&self, sticky: bool) -> Self {
+        if sticky && !self.0.sticky.get() {
+            self.0.follow_reached_edges((true, true));
+        }
         self.0.sticky.set(sticky);
         self.clone()
     }
@@ -971,8 +977,12 @@ impl ScrollBox {
         self.clone()
     }
 
-    /// Scrolls the least distance that brings `child` fully into view, using the latest frame's layout.
+    /// Scrolls the least distance that brings `child` fully into view, using the latest frame's layout. A
+    /// [`Fragment`](super::Fragment) has no rect, so it does not scroll.
     pub fn scroll_into_view(&self, child: &impl Widget) -> Self {
+        if child.element().node.is_none() {
+            return self.clone();
+        }
         fn delta(start: f64, end: f64, view_start: f64, view_end: f64) -> f64 {
             let (size, view) = (end - start, view_end - view_start);
             match (start < view_start, end > view_end) {

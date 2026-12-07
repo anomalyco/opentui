@@ -23,6 +23,7 @@ import {
   type LineInfo,
   type MousePointerStyle,
   type ImageRenderProtocol,
+  type ProgramResume,
   type ProgramStatus,
 } from "./types.js"
 export type {
@@ -195,6 +196,17 @@ export type SessionBuffer = "current" | "next"
 
 export interface NativeContextEditBufferOptions {
   widthMethod?: WidthMethod | "no-zwj"
+  /** Measure with the width method of the session whose scene shows the buffer. */
+  followSessionWidth?: boolean
+}
+
+function editBufferOptions(options: NativeContextEditBufferOptions, kind: "text" | "editor"): Uint32Array {
+  const layout = nativeLayouts.ot_edit_buffer_options
+  const record = createContextRecord(layout)
+  record[layout.fields.width_method.offset / 4] = widthMethodId(options.widthMethod ?? "unicode", kind)
+  if (options.followSessionWidth)
+    record[layout.fields.flags.offset / 4] = nativeConstants.OT_EDIT_BUFFER_FOLLOW_SESSION_WIDTH
+  return record
 }
 
 export interface NativeEditBufferInfo {
@@ -633,7 +645,7 @@ export interface NativeContextImageDraw {
 }
 
 export interface NativeSceneTextSelectionOptions {
-  operation: "reset" | "set" | "update"
+  operation: "reset" | "set" | "update" | "colors"
   anchorX: number
   anchorY: number
   focusX: number
@@ -898,6 +910,7 @@ export type NativeSessionControl =
   | { kind: "mouse"; mode: "disabled" | "drag" | "motion" }
   | { kind: "kitty-keyboard-flags"; flags: number }
   | { kind: "program-status"; status: ProgramStatus }
+  | { kind: "program-resume"; token: string; pid: number; time: number; resume: ProgramResume | null }
   | { kind: "query-pixel-resolution" | "query-theme-colors"; sentinel?: boolean }
   | { kind: "restore-modes" | "reset-background" | "end-reply-sentinel" }
 
@@ -1386,14 +1399,41 @@ function programStatusPayload(status: ProgramStatus, encoder: TextEncoder): Uint
     header[layout.fields[`${name}_len`].offset / 4] = bytes.byteLength
     return bytes
   })
-  const payload = new Uint8Array(layout.size + parts.reduce((total, part) => total + part.byteLength, 0))
-  payload.set(new Uint8Array(header.buffer))
-  let offset = layout.size
+  return concatBytes([new Uint8Array(header.buffer), ...parts])
+}
+
+/** Packs one ot_session_program_resume record, its element lengths, and its text. No `resume` is a clear. */
+function programResumePayload(
+  { token, pid, time, resume }: Extract<NativeSessionControl, { kind: "program-resume" }>,
+  encoder: TextEncoder,
+): Uint8Array {
+  const layout = nativeLayouts.ot_session_program_resume
+  const argv: unknown = resume?.argv ?? []
+  if (!Array.isArray(argv)) throw new TypeError("Program resume argv must be an array")
+  // Native code validates every value. One element and one UTF-16 unit past its limits bound the encoding work.
+  const [tokenBytes, cwdBytes, ...elements] = [token, resume?.cwd ?? "", ...argv.slice(0, 65)].map((value: unknown) => {
+    if (typeof value !== "string") throw new TypeError("Program resume argv and cwd must be strings")
+    return encoder.encode(value.slice(0, NATIVE_SESSION_CONTROL_PACKET_BYTES + 1))
+  })
+  const words = new Uint32Array(layout.size / 4 + elements.length)
+  new BigUint64Array(words.buffer, layout.fields.time.offset, 1)[0] = BigInt(time)
+  words[layout.fields.pid.offset / 4] = pid
+  words[layout.fields.flags.offset / 4] = resume ? 0 : nativeConstants.OT_PROGRAM_RESUME_CLEAR
+  words[layout.fields.token_len.offset / 4] = tokenBytes!.byteLength
+  words[layout.fields.cwd_len.offset / 4] = cwdBytes!.byteLength
+  words[layout.fields.argc.offset / 4] = elements.length
+  elements.forEach((element, index) => (words[layout.size / 4 + index] = element.byteLength))
+  return concatBytes([new Uint8Array(words.buffer), tokenBytes!, cwdBytes!, ...elements])
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const bytes = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0))
+  let offset = 0
   for (const part of parts) {
-    payload.set(part, offset)
+    bytes.set(part, offset)
     offset += part.byteLength
   }
-  return payload
+  return bytes
 }
 
 function pixelInput(data: Uint8Array | PointerInput, length: number): Uint8Array | Pointer {
@@ -3812,15 +3852,24 @@ export class FFIRenderLib {
     return count[0] === 0 ? "" : this.decoder.decode(bytes.subarray(0, count[0]))
   }
 
+  /** Sets the selection colors of every view in `context` whose selection has none of its own. */
+  public contextSetSelectionColors(context: NativeContextHandle, bg: RGBA | undefined, fg: RGBA | undefined): void {
+    const records = [bg, fg].map((color) => (color === undefined ? null : contextBufferColor(color)))
+    this.getYogaHost().runMutation(() => {
+      const pointer = this.nativeContextPointer(context, "ot_context_set_selection_colors")
+      nativeResult(
+        "ot_context_set_selection_colors",
+        this.opentui.symbols.ot_context_set_selection_colors(pointer, records[0], records[1]),
+      )
+    })
+  }
+
   public createContextTextBuffer(
     context: NativeContextHandle,
     options: NativeContextEditBufferOptions = {},
   ): ContextTextBufferHandle {
-    const layout = nativeLayouts.ot_edit_buffer_options
     this.getYogaHost().assertMutable()
-    const widthMethod = widthMethodId(options.widthMethod ?? "unicode", "text")
-    const record = createContextRecord(layout)
-    record[layout.fields.width_method.offset / 4] = widthMethod
+    const record = editBufferOptions(options, "text")
     const output = new Uint32Array(handleWords)
     const pointer = this.nativeContextPointer(context, "ot_text_buffer_create")
     nativeResult("ot_text_buffer_create", this.opentui.symbols.ot_text_buffer_create(pointer, record, output))
@@ -4752,6 +4801,22 @@ export class FFIRenderLib {
     })
   }
 
+  public contextTextBufferSetWidthMethod(
+    context: NativeContextHandle,
+    text: ContextTextBufferHandle,
+    widthMethod: WidthMethod,
+  ): void {
+    const handle = encodeContextHandle(context, text)
+    const method = widthMethodId(widthMethod, "text")
+    this.getYogaHost().runMutation(() => {
+      const pointer = this.nativeContextPointer(context, "ot_text_buffer_set_width_method")
+      nativeResult(
+        "ot_text_buffer_set_width_method",
+        this.opentui.symbols.ot_text_buffer_set_width_method(pointer, handle, method),
+      )
+    })
+  }
+
   public contextTextBufferHighlight(
     context: NativeContextHandle,
     text: ContextTextBufferHandle,
@@ -5126,11 +5191,8 @@ export class FFIRenderLib {
     context: NativeContextHandle,
     options: NativeContextEditBufferOptions = {},
   ): ContextEditBufferHandle {
-    const layout = nativeLayouts.ot_edit_buffer_options
     this.getYogaHost().assertMutable()
-    const widthMethod = widthMethodId(options.widthMethod ?? "unicode", "editor")
-    const record = createContextRecord(layout)
-    record[layout.fields.width_method.offset / 4] = widthMethod
+    const record = editBufferOptions(options, "editor")
     const output = new Uint32Array(handleWords)
     const pointer = this.nativeContextPointer(context, "ot_edit_buffer_create")
     nativeResult("ot_edit_buffer_create", this.opentui.symbols.ot_edit_buffer_create(pointer, record, output))
@@ -7189,6 +7251,10 @@ export class FFIRenderLib {
         record[kind] = nativeConstants.OT_CONTROL_PROGRAM_STATUS
         bytes = programStatusPayload(command.status, this.encoder)
         break
+      case "program-resume":
+        record[kind] = nativeConstants.OT_CONTROL_PROGRAM_RESUME
+        bytes = programResumePayload(command, this.encoder)
+        break
       case "restore-modes":
         record[kind] = nativeConstants.OT_CONTROL_RESTORE_MODES
         break
@@ -8433,7 +8499,7 @@ export class FFIRenderLib {
     this.getYogaHost().assertMutable()
     const handle = encodeContextHandle(context, node)
     const record = createContextRecord(layout)
-    const operation = ["reset", "set", "update"].indexOf(options.operation)
+    const operation = ["reset", "set", "update", "colors"].indexOf(options.operation)
     const behavior = ["cell", "word", "line"].indexOf(options.behavior)
     if (operation < 0 || behavior < 0) throw new TypeError("Unknown scene text selection operation or behavior")
     record[layout.fields.operation.offset / 4] = operation

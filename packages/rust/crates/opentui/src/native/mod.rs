@@ -1,22 +1,7 @@
 //! Safe owners for OpenTUI's native Context, Session, scene, and frames.
 //!
 //! This layer maps closely to the C ABI. Native code owns layout, painting, and output encoding; the host owns time,
-//! input, and transport. Every type here is single-threaded: none are `Send` or `Sync`.
-//!
-//! ```compile_fail
-//! fn send<T: Send>() {}
-//! send::<opentui::native::Context>();
-//! ```
-//!
-//! ```compile_fail
-//! fn sync<T: Sync>() {}
-//! sync::<opentui::native::Session>();
-//! ```
-//!
-//! ```compile_fail
-//! fn send<T: Send>() {}
-//! send::<opentui::native::Node>();
-//! ```
+//! input, and transport. Every owner of native state is single-threaded: none are `Send` or `Sync`.
 
 mod buffer;
 mod clipboard;
@@ -55,16 +40,17 @@ pub use record::{BoxSpec, GridSpec, PaintCell, Phase, Recorder};
 pub(crate) use resource::Resource;
 pub use session::{
     Capabilities, CapabilityFlags, Control, Corner, CursorPosition, CursorStyle, CursorUpdate, FrameStats,
-    KittyImageReply, KittyKeyboard, MousePointer, MouseTracking, Multiplexer, OutputTicket, ProgramKind, ProgramState,
-    ProgramStatus, Pump, Remote, RendererState, Session, SessionOptions, SessionState, TerminalOptions, TerminalState,
-    WidthMethod,
+    KittyFileState, KittyImageEncoding, KittyImageFallback, KittyImageReply, KittyImageTransport,
+    KittyImageTransportStatus, KittyKeyboard, MousePointer, MouseTracking, Multiplexer, OutputTicket, ProgramKind,
+    ProgramResume, ProgramState, ProgramStatus, Pump, Remote, RendererState, Session, SessionOptions, SessionState,
+    TerminalOptions, TerminalState, WidthMethod,
 };
 pub use terminal::{
     EmbeddedTerminal, EmbeddedTerminalOptions, TERMINAL_INPUT_BYTES_MAX, TerminalCursor, TerminalCursorShape,
     TerminalKey, TerminalMouse, TerminalMouseAction, TerminalMouseButton, TerminalViewport,
 };
 pub use text::{
-    Image, ImageFit, ImageInfo, ImageProtocol, TextBuffer, TextBufferInfo, TextMeasure, TextView, VisualLine,
+    Crop, Image, ImageFit, ImageInfo, ImageProtocol, TextBuffer, TextBufferInfo, TextMeasure, TextView, VisualLine,
 };
 pub(crate) use video::video_path;
 pub use video::{VideoInfo, VideoState};

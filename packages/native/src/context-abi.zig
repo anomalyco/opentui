@@ -237,11 +237,22 @@ pub fn ot_edit_buffer_create(context: ?*ContextHandle, options_ptr: ?*const c.ot
     const owner = context.?;
     const options = options_ptr orelse return sessionError(owner, error.InvalidOptions);
     const out = out_ptr orelse return sessionError(owner, error.InvalidOptions);
-    if (options.struct_size != @sizeOf(c.ot_edit_buffer_options) or options.reserved != 0) return sessionError(owner, error.InvalidOptions);
+    if (options.struct_size != @sizeOf(c.ot_edit_buffer_options)) return sessionError(owner, error.InvalidOptions);
     if (options.abi_version != c.OT_CONTEXT_ABI_VERSION) return sessionError(owner, error.UnsupportedVersion);
     const width_method = widthMethodFromC(options.width_method) catch |err| return sessionError(owner, err);
-    out.* = handleToC(owner.core.createEditBuffer(width_method) catch |err| return sessionError(owner, err));
+    const follow = followSessionWidth(options.*) catch |err| return sessionError(owner, err);
+    const handle = owner.core.createEditBuffer(width_method) catch |err| return sessionError(owner, err);
+    (owner.core.raw().getEditBuffer(handle) catch unreachable).follow_width = follow;
+    out.* = handleToC(handle);
     return c.OT_OK;
+}
+
+/// Whether creation options ask a buffer to follow its session's width method.
+pub fn followSessionWidth(options: c.ot_edit_buffer_options) error{InvalidOptions}!bool {
+    if (options.flags & ~c.OT_EDIT_BUFFER_FOLLOW_SESSION_WIDTH != 0) return error.InvalidOptions;
+    const follow = options.flags != 0;
+    if (follow and options.width_method == c.OT_WIDTH_METHOD_NO_ZWJ) return error.InvalidOptions;
+    return follow;
 }
 
 pub fn ot_edit_buffer_destroy(context: ?*ContextHandle, edit_ptr: ?*const c.ot_handle) callconv(.c) c.ot_status {
@@ -376,6 +387,14 @@ pub fn ot_context_set_edit_event_callback(context: ?*ContextHandle, callback: c.
     const owner = context.?;
     owner.core.setEditEventCallback(if (callback != null) editEventCallback else null, if (callback != null) owner else null) catch |err| return sessionError(owner, err);
     owner.edit_event_callback = callback;
+    return c.OT_OK;
+}
+
+pub fn ot_context_set_selection_colors(context: ?*ContextHandle, background: ?*const [4]u16, foreground: ?*const [4]u16) callconv(.c) c.ot_status {
+    const status = sessionContextStatus(context);
+    if (status != c.OT_OK) return status;
+    const owner = context.?;
+    owner.core.setSelectionColors(if (background) |bg| bg.* else null, if (foreground) |fg| fg.* else null) catch |err| return sessionError(owner, err);
     return c.OT_OK;
 }
 
@@ -1350,7 +1369,7 @@ pub fn ot_session_control(
     if (options.abi_version != c.OT_CONTEXT_ABI_VERSION) return sessionError(owner, error.UnsupportedVersion);
     if (options.reserved != 0 or (byte_count != 0 and bytes_ptr == null)) return sessionError(owner, error.InvalidOptions);
     const payload = options.kind == c.OT_CONTROL_CAPABILITY_RESPONSE or options.kind == c.OT_CONTROL_TITLE or options.kind == c.OT_CONTROL_CURSOR or options.kind == c.OT_CONTROL_PALETTE_QUERY or
-        options.kind == c.OT_CONTROL_PROGRAM_STATUS;
+        options.kind == c.OT_CONTROL_PROGRAM_STATUS or options.kind == c.OT_CONTROL_PROGRAM_RESUME;
     const argument_max: u32 = switch (options.kind) {
         c.OT_CONTROL_MOUSE => @backingInt(@import("session.zig").MouseMode.motion),
         c.OT_CONTROL_KITTY_KEYBOARD_FLAGS => c.OT_KITTY_KEYBOARD_ALL,
@@ -1359,6 +1378,8 @@ pub fn ot_session_control(
     };
     if ((!payload and byte_count != 0) or options.argument > argument_max) return sessionError(owner, error.InvalidOptions);
     const bytes = if (bytes_ptr) |ptr| ptr[0..byte_count] else &.{};
+    const argv_max = @import("session.zig").program_resume_argv_max;
+    var argv: [argv_max][]const u8 = undefined;
     const command: @import("session.zig").Control = switch (options.kind) {
         c.OT_CONTROL_CAPABILITY_RESPONSE => .{ .capability_response = bytes },
         c.OT_CONTROL_TITLE => .{ .title = bytes },
@@ -1419,6 +1440,32 @@ pub fn ot_session_control(
                 .app = text[app_start..title_start],
                 .title = text[title_start..message_start],
                 .message = text[message_start..],
+            } };
+        },
+        c.OT_CONTROL_PROGRAM_RESUME => blk: {
+            const header_len = @sizeOf(c.ot_session_program_resume);
+            if (bytes.len < header_len) return sessionError(owner, error.InvalidOptions);
+            var report: c.ot_session_program_resume = undefined;
+            @memcpy(std.mem.asBytes(&report), bytes[0..header_len]);
+            // More elements than the protocol allows are invalid, and the copy below holds only that many.
+            if (report.flags & ~@as(u32, c.OT_PROGRAM_RESUME_CLEAR) != 0 or report.reserved != 0 or
+                report.argc > argv_max or bytes.len - header_len < 4 * report.argc) return sessionError(owner, error.InvalidOptions);
+            const text = bytes[header_len + 4 * report.argc ..];
+            var offset = @as(u64, report.token_len) + report.cwd_len;
+            for (argv[0..report.argc], 0..) |*element, index| {
+                const length = std.mem.readInt(u32, bytes[header_len + 4 * index ..][0..4], .little);
+                if (offset + length > text.len) return sessionError(owner, error.InvalidOptions);
+                element.* = text[@intCast(offset)..][0..length];
+                offset += length;
+            }
+            if (offset != text.len) return sessionError(owner, error.InvalidOptions);
+            break :blk .{ .program_resume = .{
+                .token = text[0..report.token_len],
+                .cwd = text[report.token_len..][0..report.cwd_len],
+                .pid = report.pid,
+                .time = report.time,
+                .argv = argv[0..report.argc],
+                .clear = report.flags & c.OT_PROGRAM_RESUME_CLEAR != 0,
             } };
         },
         else => return sessionError(owner, error.InvalidOptions),
@@ -3038,6 +3085,14 @@ test "Context buffer ABI rejects invalid arguments without writing outputs" {
     var unicode = kept;
     try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, unicode_transport.ot_unicode_create(context, "a", 1, c.OT_WIDTH_METHOD_UNICODE_WIDE + 1, &unicode));
     try std.testing.expectEqual(kept, unicode);
+    // Unknown flags, and following a session with a method no session uses, are rejected.
+    for ([_][2]u32{ .{ c.OT_WIDTH_METHOD_UNICODE, 2 }, .{ c.OT_WIDTH_METHOD_NO_ZWJ, 1 }, .{ c.OT_WIDTH_METHOD_UNICODE, 0 }, .{ c.OT_WIDTH_METHOD_WCWIDTH, 1 } }) |row| {
+        const edit_options: c.ot_edit_buffer_options = .{ .struct_size = @sizeOf(c.ot_edit_buffer_options), .abi_version = c.OT_CONTEXT_ABI_VERSION, .width_method = row[0], .flags = row[1] };
+        const valid_flags = row[1] < 2 and row[0] != c.OT_WIDTH_METHOD_NO_ZWJ;
+        try std.testing.expectEqual(if (valid_flags) c.OT_OK else c.OT_INVALID_ARGUMENT, ot_edit_buffer_create(context, &edit_options, &out));
+        if (valid_flags) try std.testing.expectEqual(row[1] == 1, (try core.raw().getEditBuffer(handleFromC(out))).follow_width);
+        if (valid_flags) try std.testing.expectEqual(c.OT_OK, ot_edit_buffer_destroy(context, &out));
+    }
     for (std.enums.values(WidthMethod)) |method| {
         var width_options = valid;
         width_options.width_method = @backingInt(method);
@@ -3428,6 +3483,20 @@ inline fn programStatus(comptime values: anytype, comptime text: []const u8) []c
     }
 }
 
+/// A well-formed report with token "t" and argc one-byte elements (one unless values override the fields).
+inline fn programResume(comptime values: anytype, comptime text: []const u8) []const u8 {
+    comptime {
+        var report = std.mem.zeroes(c.ot_session_program_resume);
+        report.pid = 1;
+        report.time = 1;
+        report.token_len = 1;
+        report.argc = 1;
+        for (@typeInfo(@TypeOf(values)).@"struct".field_names) |name| @field(report, name) = @field(values, name);
+        const bytes = std.mem.toBytes(report) ++ std.mem.toBytes(@as([report.argc]u32, @splat(std.mem.nativeToLittle(u32, 1)))) ++ text[0..text.len].*;
+        return &bytes;
+    }
+}
+
 test "Context ABI Session control decodes kinds arguments and cursor records before admission" {
     const context = try createTestContext(.{ .object_capacity = 1, .render_cells_max = 16 });
     defer std.testing.expectEqual(c.OT_OK, ot_context_destroy(context)) catch unreachable;
@@ -3455,7 +3524,7 @@ test "Context ABI Session control decodes kinds arguments and cursor records bef
         .{ .kind = c.OT_CONTROL_TITLE, .bytes = "t", .reserved = 1 },
         .{ .kind = c.OT_CONTROL_TITLE, .null_bytes = true },
         .{ .kind = 0 },
-        .{ .kind = c.OT_CONTROL_END_REPLY_SENTINEL + 1 },
+        .{ .kind = c.OT_CONTROL_PROGRAM_RESUME + 1 },
         // The sentinel end, like the cursor, applies in any open phase and takes no argument.
         .{ .kind = c.OT_CONTROL_END_REPLY_SENTINEL, .argument = 1 },
         .{ .kind = c.OT_CONTROL_END_REPLY_SENTINEL, .bytes = "x" },
@@ -3472,6 +3541,11 @@ test "Context ABI Session control decodes kinds arguments and cursor records bef
         .{ .kind = c.OT_CONTROL_PROGRAM_STATUS, .bytes = programStatus(.{ .message_len = 2 }, "m") },
         .{ .kind = c.OT_CONTROL_PROGRAM_STATUS, .bytes = programStatus(.{ .id_len = 1 }, "id") },
         .{ .kind = c.OT_CONTROL_PROGRAM_STATUS, .bytes = programStatus(.{ .id_len = std.math.maxInt(u32), .app_len = 2 }, "a") },
+        // Program resume records have known flags, zero reserved, and lengths that sum to the payload.
+        .{ .kind = c.OT_CONTROL_PROGRAM_RESUME, .bytes = programResume(.{ .flags = 2 }, "tx") },
+        .{ .kind = c.OT_CONTROL_PROGRAM_RESUME, .bytes = programResume(.{ .reserved = 1 }, "tx") },
+        .{ .kind = c.OT_CONTROL_PROGRAM_RESUME, .bytes = programResume(.{}, "txx") },
+        .{ .kind = c.OT_CONTROL_PROGRAM_RESUME, .bytes = programResume(.{ .argc = 65 }, "t" ++ @as([65]u8, @splat('x'))) },
         // Cursor records have an exact size, known fields, bounded values, and zero unselected values.
         .{ .cursor = cursorUpdate(0, .{}), .argument = 1 },
         .{ .cursor = cursorUpdate(0, .{}), .cursor_size = @sizeOf(Cursor) - 1 },
@@ -3498,6 +3572,7 @@ test "Context ABI Session control decodes kinds arguments and cursor records bef
         }), .status = c.OT_OK },
     } ++ comptime kinds: {
         // Each terminal kind rejects an argument above its limit; at the limit it reaches admission.
+        const resume_record = programResume(.{}, "tx");
         const kinds = .{
             .{ c.OT_CONTROL_CAPABILITY_RESPONSE, 0, "\x1b[?0u" }, .{ c.OT_CONTROL_TITLE, 0, "t" },
             .{ c.OT_CONTROL_MOUSE, 2, "" },                       .{ c.OT_CONTROL_KITTY_KEYBOARD_FLAGS, 31, "" },
@@ -3514,6 +3589,7 @@ test "Context ABI Session control decodes kinds arguments and cursor records bef
                 .title_len = 3,
                 .message_len = 4,
             }, "iaatttmmmm") },
+            .{ c.OT_CONTROL_PROGRAM_RESUME, 0, resume_record },
         };
         var rows: [2 * kinds.len]Case = undefined;
         for (kinds, 0..) |kind, index| rows[2 * index ..][0..2].* = .{
@@ -4535,7 +4611,7 @@ test "Scene text selection ABI validates records pointers and readonly outputs" 
     for (0..6) |case| {
         var invalid = options;
         switch (case) {
-            0 => invalid.operation = 3,
+            0 => invalid.operation = c.OT_SCENE_TEXT_SELECTION_COLORS + 1,
             1 => invalid.behavior = 3,
             2 => invalid.flags = 4,
             3 => invalid.background[0] = 1,
@@ -4552,6 +4628,10 @@ test "Scene text selection ABI validates records pointers and readonly outputs" 
         try std.testing.expectEqual(c.OT_OK, ot_scene_get_text_selection(handle, &node, &packed_selection));
         try std.testing.expectEqual(@as(u64, 3), packed_selection);
     }
+    // The Context's default selection colors keep the last valid pair.
+    try std.testing.expectEqual(c.OT_OK, ot_context_set_selection_colors(handle, null, &options.foreground));
+    try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, ot_context_set_selection_colors(handle, &.{ 256, 0, 0, 0 }, null));
+    try std.testing.expectEqualDeep(@TypeOf(owner.selection_default){ .fgColor = options.foreground }, owner.selection_default);
     try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, ot_scene_get_selected_text(handle, &node, null, 1, &count));
     try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, ot_scene_get_selected_text(handle, &node, &bytes, 2, &count));
     try std.testing.expectEqual(@as(u32, 999), count);
@@ -5315,4 +5395,6 @@ comptime {
         session.program_status_id_segments_max != 8 or session.program_status_app_bytes_max != 32 or
         session.program_status_title_bytes_max != 192 or session.program_status_message_bytes_max != 2048)
         @compileError("opentui.h and program-status.mdx document the program status limits");
+    if (session.program_resume_bytes_max != 2048 or session.program_resume_argv_max != 64)
+        @compileError("opentui.h documents the program resume limits");
 }

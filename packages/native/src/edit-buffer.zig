@@ -48,6 +48,12 @@ pub const Cursor = struct {
 
 const CursorCoords = struct { row: u32, col: u32 };
 
+/// What cursor columns are measured with: they move when either changes.
+pub const Measure = struct {
+    tab_width: u8,
+    width_method: utf8.WidthMethod,
+};
+
 const CursorMeta = struct {
     row: u32,
     col: u32,
@@ -103,6 +109,27 @@ const CursorMeta = struct {
         if (decoded.tab_width == null) return bytes;
         const last_separator = std.mem.lastIndexOfScalar(u8, bytes, ':') orelse return bytes;
         return bytes[0..last_separator];
+    }
+};
+
+/// An undo record written under another width method than the buffer started with: main's
+/// record and the method. Records of the starting method keep main's format, so stable editing
+/// parses nothing more.
+const MethodMeta = struct {
+    cursor: CursorMeta,
+    width_method: utf8.WidthMethod,
+
+    fn encode(self: MethodMeta, out_buffer: []u8) ![]const u8 {
+        const cursor = self.cursor;
+        return std.fmt.bufPrint(out_buffer, "cursor:{d}:{d}:{d}:{d}:{d}", .{ cursor.row, cursor.col, cursor.desired_col, cursor.tab_width.?, @backingInt(self.width_method) });
+    }
+
+    fn decode(bytes: []const u8) ?MethodMeta {
+        const end = std.mem.lastIndexOfScalar(u8, bytes, ':') orelse return null;
+        const cursor = CursorMeta.decode(bytes[0..end]) orelse return null;
+        if (cursor.tab_width == null) return null;
+        const value = std.fmt.parseInt(u8, bytes[end + 1 ..], 10) catch return null;
+        return .{ .cursor = cursor, .width_method = std.enums.fromInt(utf8.WidthMethod, value) orelse return null };
     }
 };
 
@@ -185,6 +212,10 @@ pub const EditBuffer = struct {
     notify: ?NativeEventNotify,
     /// The id of the next mark; ids are never reused, undo included.
     next_mark_id: u32 = 1,
+    /// The method undo records leave out; a record names any other method it was written under.
+    start_width_method: utf8.WidthMethod,
+    /// The method changed at least once, so history may hold records of another method than the current one.
+    width_method_changed: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -223,6 +254,7 @@ pub const EditBuffer = struct {
             .events = event_emitter.EventEmitter(EditBufferEvent).init(allocator),
             .segment_splitter = .{ .ctx = self, .splitFn = splitSegmentCallback, .joinFn = joinSegmentCallback },
             .notify = notify,
+            .start_width_method = width_method,
         };
 
         return self;
@@ -276,7 +308,12 @@ pub const EditBuffer = struct {
         try self.setCursor(coords.row, coords.col);
     }
 
-    fn remapCol(self: *EditBuffer, row: u32, target_col: u32, old_tab_width: u8) ?u32 {
+    fn measure(self: *const EditBuffer) Measure {
+        return .{ .tab_width = self.tb.tabWidth(), .width_method = self.tb.widthMethod() };
+    }
+
+    /// The column under the current measure of the text at `target_col` under `old`.
+    fn remapCol(self: *EditBuffer, row: u32, target_col: u32, old: Measure) ?u32 {
         var seg_idx = (iter_mod.lineStart(self.tb.rope(), row) orelse return null).leaf_index + 1;
         var old_col: u32 = 0;
         var new_col: u32 = 0;
@@ -287,16 +324,16 @@ pub const EditBuffer = struct {
             const chunk = seg.asText() orelse continue;
             const bytes = chunk.getBytes(self.tb.memRegistry());
             // The restored root's cached widths use the current policy, not the checkpoint's.
-            const next_col = old_col +| utf8.calculateTextWidth(bytes, old_tab_width, self.tb.controlDisplay(), chunk.isAsciiOnly(), self.tb.widthMethod());
+            const next_col = old_col +| utf8.calculateTextWidth(bytes, old.tab_width, self.tb.controlDisplay(), chunk.isAsciiOnly(), old.width_method);
             if (target_col <= next_col) {
                 const pos = utf8.findPosByWidth(
                     bytes,
                     target_col -| old_col,
-                    old_tab_width,
+                    old.tab_width,
                     self.tb.controlDisplay(),
                     chunk.isAsciiOnly(),
                     false,
-                    self.tb.widthMethod(),
+                    old.width_method,
                 );
                 return new_col +| utf8.calculateTextWidth(
                     bytes[0..pos.byte_offset],
@@ -314,12 +351,28 @@ pub const EditBuffer = struct {
     }
 
     pub fn setTabWidth(self: *EditBuffer, width: u8) void {
-        const old_width = self.tb.tabWidth();
+        const old = self.measure();
         self.tb.setTabWidth(width);
-        if (old_width == self.tb.tabWidth()) return;
+        self.remapCursor(old);
+    }
 
+    /// Measures with another `method` from now on; the cursor stays on the same text.
+    pub fn setWidthMethod(self: *EditBuffer, method: utf8.WidthMethod) void {
+        self.remapCursor(self.remeasure(method));
+    }
+
+    /// The first half of `setWidthMethod`: views move what they keep in cells before `remapCursor` publishes.
+    pub fn remeasure(self: *EditBuffer, method: utf8.WidthMethod) Measure {
+        const old = self.measure();
+        self.tb.setWidthMethod(method);
+        self.width_method_changed = true;
+        return old;
+    }
+
+    pub fn remapCursor(self: *EditBuffer, old: Measure) void {
+        if (std.meta.eql(old, self.measure())) return;
         const cursor = &self.cursor;
-        const new_col = self.remapCol(cursor.row, cursor.col, old_width) orelse
+        const new_col = self.remapCol(cursor.row, cursor.col, old) orelse
             @min(cursor.col, iter_mod.lineWidthAt(self.tb.rope(), cursor.row));
         if (cursor.desired_col == cursor.col) cursor.desired_col = new_col;
         cursor.col = new_col;
@@ -339,12 +392,11 @@ pub const EditBuffer = struct {
         weight: u32,
     ) error{ OutOfBounds, OutOfMemory }!struct { left: TextChunk, right: TextChunk } {
         const chunk_weight = chunk.width_cols;
+        const is_ascii_only = (chunk.flags & TextChunk.Flags.ASCII_ONLY) != 0;
 
-        if (weight == 0) {
-            return .{
-                .left = TextChunk{ .mem_id = 0, .byte_start = 0, .byte_end = 0, .width_cols = 0 },
-                .right = chunk.*,
-            };
+        // At weight 0 only zero-width text at the start goes left, and ASCII has none.
+        if (weight == 0 and is_ascii_only) {
+            return .{ .left = TextChunk.empty(), .right = chunk.* };
         } else if (weight >= chunk_weight) {
             return .{
                 .left = chunk.*,
@@ -353,7 +405,6 @@ pub const EditBuffer = struct {
         }
 
         const chunk_bytes = chunk.getBytes(self.tb.memRegistry());
-        const is_ascii_only = (chunk.flags & TextChunk.Flags.ASCII_ONLY) != 0;
 
         const result = utf8.findPosByWidth(chunk_bytes, weight, self.tb.tabWidth(), self.tb.controlDisplay(), is_ascii_only, false, self.tb.widthMethod());
         const split_byte_offset = result.byte_offset;
@@ -389,10 +440,8 @@ pub const EditBuffer = struct {
                 .right = Segment{ .text = result.right },
             };
         } else {
-            return .{
-                .left = Segment{ .brk = {} },
-                .right = Segment{ .brk = {} },
-            };
+            // A break splits only at weight 0, before it.
+            return .{ .left = Segment.empty(), .right = leaf.* };
         }
     }
 
@@ -456,10 +505,11 @@ pub const EditBuffer = struct {
 
         // Prepare root/end-marker repairs without touching shared history.
         var candidate = self.tb.rope().*;
-        const span = try candidate.insertSliceByWeight(insert_offset, insertBias(cursor), result.segments.items, &self.segment_splitter);
+        const bias = insertBias(cursor.col, bytes);
+        const span = try candidate.insertSliceByWeight(insert_offset, bias, result.segments.items, &self.segment_splitter);
         const added_lines = iter_mod.getLineCount(&candidate) - self.tb.lineCount();
         const end = endCursor(.{ .row = cursor.row, .col = cursor.col, .offset = insert_offset }, added_lines, &candidate, span.end);
-        var splice = self.editSplice(cursor.row, cursor.col, insert_offset, false);
+        var splice = self.editSplice(if (bias == .right) cursor.row else null, insert_offset, false);
         const marks = try splice.nextMarks(self.tb.rope().allocator, &candidate);
         try self.autoStoreUndo();
         self.tb.rope().root = candidate.root;
@@ -491,7 +541,7 @@ pub const EditBuffer = struct {
         errdefer checkpoint.restore(self.tb, &self.add_buffer);
         var candidate = rope.*;
         const span = try self.replaceByWeight(&candidate, start_offset, end_offset, &.{});
-        var splice = self.editSplice(start.row, start.col, start_offset, false);
+        var splice = self.editSplice(if (start.col == 0) start.row else null, start_offset, false);
         const marks = try splice.nextMarks(rope.allocator, &candidate);
         try self.autoStoreUndo();
         self.tb.rope().root = candidate.root;
@@ -536,7 +586,7 @@ pub const EditBuffer = struct {
             if (bytes.len > 0) inserted_span = try self.replaceByWeight(&inserted, start_offset, end_offset, segments.segments.items);
         } else if (bytes.len > 0) {
             start.offset = iter_mod.coordsToOffset(self.tb.rope(), start.row, start.col) orelse return EditBufferError.InvalidCursor;
-            inserted_span = try inserted.insertSliceByWeight(start.offset, insertBias(start), segments.segments.items, &self.segment_splitter);
+            inserted_span = try inserted.insertSliceByWeight(start.offset, insertBias(start.col, bytes), segments.segments.items, &self.segment_splitter);
         }
         const deleted_cursor = if (has_deletion) endCursor(start, 0, &deleted, deletedCursorOffset(deleted_span)) else start;
         const inserted_cursor = if (bytes.len > 0) endCursor(start, iter_mod.getLineCount(&inserted) - iter_mod.getLineCount(&deleted), &inserted, inserted_span.end) else start;
@@ -552,7 +602,8 @@ pub const EditBuffer = struct {
         // One splice byte for both steps: seeking the cell again in the deleted text can land
         // elsewhere when the deletion joined graphemes. Both mark versions precede publication.
         // after_delete may set a layer, which the insertion must move too.
-        var splice = self.editSplice(start.row, start.col, start.offset, true);
+        const takes_line_start = start.col == 0 and (has_deletion or insertBias(0, bytes) == .right);
+        var splice = self.editSplice(if (takes_line_start) start.row else null, start.offset, true);
         const deleted_marks = if (has_deletion) try splice.nextMarks(self.tb.rope().allocator, &deleted) else 0;
         const inserted_marks = if (bytes.len > 0) try splice.nextMarks(self.tb.rope().allocator, &inserted) else 0;
         if (has_deletion) {
@@ -617,16 +668,16 @@ pub const EditBuffer = struct {
         }
     };
 
-    inline fn editSplice(self: *const EditBuffer, row: u32, col: u32, offset: u32, always: bool) EditSplice {
+    /// `line_start` names the row whose start a deletion or a leading line break begins at, before
+    /// the zero-width text there (`replaceByWeight`, `insertBias`). Any other edit starts after it.
+    inline fn editSplice(self: *const EditBuffer, line_start: ?u32, offset: u32, always: bool) EditSplice {
         if (!always and self.tb.layers.isEmpty() and self.tb.marks().len == 0) return .{ .active = false };
-        return self.activeSplice(row, col, offset);
+        return self.activeSplice(line_start, offset);
     }
 
-    fn activeSplice(self: *const EditBuffer, row: u32, col: u32, offset: u32) EditSplice {
+    fn activeSplice(self: *const EditBuffer, line_start: ?u32, offset: u32) EditSplice {
         const marks = self.tb.rope().aux;
-        // At a line start an edit goes before zero-width text (`insertBias`, `replaceByWeight`);
-        // elsewhere after it, where the weight seek lands.
-        const start_byte = if (col == 0) self.tb.lineStartByte(row) else self.tb.byteOffsetAtWeight(offset);
+        const start_byte = if (line_start) |row| self.tb.lineStartByte(row) else self.tb.byteOffsetAtWeight(offset);
         const marks_byte_count = iter_mod.textBytes(&self.tb.rope().root.metrics());
         return .{ .active = true, .start_byte = start_byte, .byte_count = self.tb.getByteSize(), .marks = marks, .marks_byte_count = marks_byte_count, .marked = marks != 0 };
     }
@@ -656,9 +707,10 @@ pub const EditBuffer = struct {
         return span.end;
     }
 
-    /// An insert goes before zero-width text at a line start and after it elsewhere, as in one chunk.
-    fn insertBias(cursor: Cursor) UnifiedRope.Node.Bias {
-        return if (cursor.col == 0) .right else .left;
+    /// An insert goes after zero-width text, as the cell maps, but one that adds a line break at a line start goes
+    /// before the zero-width text that starts the line, so the line keeps it.
+    fn insertBias(col: u32, bytes: []const u8) UnifiedRope.Node.Bias {
+        return if (col == 0 and std.mem.indexOfAny(u8, bytes, "\r\n") != null) .right else .left;
     }
 
     /// A weight lies on both sides of zero-weight leaves. A range takes those at its start only from a line start,
@@ -883,8 +935,9 @@ pub const EditBuffer = struct {
     }
 
     fn encodeCurrentCursorMeta(self: *EditBuffer, out_buffer: []u8) ![]const u8 {
-        const cursor = self.getPrimaryCursor();
-        return CursorMeta.fromCursor(cursor, self.tb.tabWidth()).encode(out_buffer);
+        const cursor = CursorMeta.fromCursor(self.getPrimaryCursor(), self.tb.tabWidth());
+        if (self.width_method_changed) return (MethodMeta{ .cursor = cursor, .width_method = self.tb.widthMethod() }).encode(out_buffer);
+        return cursor.encode(out_buffer);
     }
 
     fn autoStoreUndo(self: *EditBuffer) !void {
@@ -905,15 +958,33 @@ pub const EditBuffer = struct {
 
     /// Moves the cursor to a restored step's metadata and returns its public part.
     fn restoreHistoryStep(self: *EditBuffer, meta: []const u8) ![]const u8 {
+        if (self.width_method_changed) return self.restoreRemeasuredStep(meta);
         const current = self.getPrimaryCursor();
         // Unknown metadata keeps the cursor, clamped to the restored text.
         const decoded = CursorMeta.decode(meta) orelse
             CursorMeta{ .row = current.row, .col = current.col, .desired_col = current.col };
         const width_changed = if (decoded.tab_width) |width| width != self.tb.tabWidth() else false;
         const col = if (width_changed)
-            self.remapCol(decoded.row, decoded.col, decoded.tab_width.?) orelse decoded.col
+            self.remapCol(decoded.row, decoded.col, .{ .tab_width = decoded.tab_width.?, .width_method = self.start_width_method }) orelse decoded.col
         else
             decoded.col;
+        return self.placeHistoryCursor(meta, decoded, col, width_changed);
+    }
+
+    /// Records of a buffer whose method changed name the method they were written under; a plain
+    /// record was written under the starting method.
+    noinline fn restoreRemeasuredStep(self: *EditBuffer, meta: []const u8) ![]const u8 {
+        const current = self.getPrimaryCursor();
+        const tagged = MethodMeta.decode(meta);
+        const decoded = (if (tagged) |value| value.cursor else CursorMeta.decode(meta)) orelse
+            CursorMeta{ .row = current.row, .col = current.col, .desired_col = current.col };
+        const old: ?Measure = if (decoded.tab_width) |width| .{ .tab_width = width, .width_method = if (tagged) |value| value.width_method else self.start_width_method } else null;
+        const width_changed = if (old) |measured| !std.meta.eql(measured, self.measure()) else false;
+        const col = if (width_changed) self.remapCol(decoded.row, decoded.col, old.?) orelse decoded.col else decoded.col;
+        return self.placeHistoryCursor(if (tagged == null) meta else meta[0..std.mem.lastIndexOfScalar(u8, meta, ':').?], decoded, col, width_changed);
+    }
+
+    inline fn placeHistoryCursor(self: *EditBuffer, meta: []const u8, decoded: CursorMeta, col: u32, width_changed: bool) ![]const u8 {
         try self.setCursor(decoded.row, col);
         self.cursor.desired_col = if (width_changed and decoded.desired_col == decoded.col)
             col
@@ -965,12 +1036,14 @@ pub const EditBuffer = struct {
         const rope = self.tb.rope();
         if (self.tb.marks().len == edit_marks.count_max or self.next_mark_id == std.math.maxInt(u32)) return error.ObjectLimit;
         const style = if (options.style_value) |value| try self.tb.internMarkStyle(value) else options.style;
+        // A mark that ends at a line start ends before the zero-width text there, where a line break goes in.
+        const end = iter_mod.offsetToCoords(rope, @min(options.end, rope.totalWeight())).?;
         const mark: edit_marks.Mark = .{
             .id = self.next_mark_id,
             .kind = options.kind,
             .style = style,
-            .start_byte = self.tb.byteAtOffset(options.start),
-            .end_byte = self.tb.byteAtOffset(options.end),
+            .start_byte = self.tb.byteOffsetAtWeight(options.start),
+            .end_byte = if (@min(options.end, rope.totalWeight()) > options.start and end.col == 0) self.tb.lineStartByte(end.row) else self.tb.byteOffsetAtWeight(options.end),
             .priority = options.priority,
             .atomic = options.atomic,
             .style_value = options.style_value != null,
@@ -1080,7 +1153,8 @@ pub const EditBuffer = struct {
     /// to its end. Each steps over one chip; a move ends outside every mark.
     pub fn moveAtomic(self: *EditBuffer, right: bool) !void {
         const c = self.cursor.offset;
-        const mark = if (right) self.oldestAtomic(c + 1, c, std.math.maxInt(u32)) else if (c > 0) self.oldestAtomic(c - 1, 0, c) else null;
+        const max = std.math.maxInt(u32);
+        const mark = if (right) self.oldestAtomic(c, c, max) orelse self.oldestAtomic(c + 1, c, max) else if (c > 0) self.oldestAtomic(c - 1, 0, c) else null;
         if (mark) |m| {
             try self.setCursorByOffset(if (right) m.end else self.unitBefore(m.start));
         } else if (right) self.moveRight() else self.moveLeft();

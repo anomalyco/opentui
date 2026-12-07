@@ -262,7 +262,22 @@ impl EditBuffer {
     /// `width_method` is normally the Session's detected method, such as
     /// [`App::width_method`](crate::App::width_method).
     pub fn new(context: &Context, width_method: WidthMethod) -> Result<Self> {
-        let options = sys::ot_edit_buffer_options { width_method: width_method.raw(), ..Default::default() };
+        Self::create(context, width_method, 0)
+    }
+
+    /// Like [`new`](Self::new), but measures with the width method of the Session whose scene shows it,
+    /// including after the terminal's replies change that method; the cursor, selections, marks and undo points keep
+    /// their text.
+    ///
+    /// One Session at a time may show it: binding a view of it to a node of another Session fails with
+    /// `OT_WRONG_SESSION` until the first Session's nodes no longer show it. `WidthMethod::NoZwj` is rejected, as no
+    /// Session measures with it.
+    pub fn following(context: &Context, width_method: WidthMethod) -> Result<Self> {
+        Self::create(context, width_method, sys::OT_EDIT_BUFFER_FOLLOW_SESSION_WIDTH)
+    }
+
+    fn create(context: &Context, width_method: WidthMethod, flags: u32) -> Result<Self> {
+        let options = sys::ot_edit_buffer_options { width_method: width_method.raw(), flags, ..Default::default() };
         let resource = Resource::create(
             context,
             "ot_edit_buffer_create",
@@ -614,6 +629,29 @@ impl Context {
         })?;
         Ok(id)
     }
+
+    /// The document cell offset at the end of `text` as an [`EditBuffer`] with this width method and tab width lays
+    /// it out, without a buffer: its cells, control notation included, plus one per line break (LF, CR, or CRLF). A
+    /// `tab_width` of 0 gives a new buffer's tab width; other values round as in [`EditBuffer::set_tab_width`], and
+    /// one over 255 fails. Core's `measureEditText`.
+    pub fn measure_edit_text(&self, text: &str, width_method: WidthMethod, tab_width: u32) -> Result<u32> {
+        let length = count("ot_edit_measure_text", text.len())?;
+        let mut width = 0;
+        check("ot_edit_measure_text", unsafe {
+            sys::ot_edit_measure_text(self.as_raw(), text.as_ptr(), length, width_method.raw(), tab_width, &mut width)
+        })?;
+        Ok(width)
+    }
+
+    /// The selection colors of every text and editor view of this Context whose selection has none of its own, per
+    /// color. Current selections take them at their next draw.
+    pub fn set_selection_colors(&self, colors: SelectionColors) -> Result<()> {
+        let (bg, fg) = (colors.bg.map(Color::to_raw), colors.fg.map(Color::to_raw));
+        let ptr = |raw: &Option<[u16; 4]>| raw.as_ref().map_or(std::ptr::null(), |raw| raw.as_ptr());
+        check("ot_context_set_selection_colors", unsafe {
+            sys::ot_context_set_selection_colors(self.as_raw(), ptr(&bg), ptr(&fg))
+        })
+    }
 }
 
 /// The visible region of an editor or text view, in display cells.
@@ -670,7 +708,8 @@ impl SelectionUnit {
     }
 }
 
-/// Selection colors. `None` keeps the text's own color.
+/// Selection colors. `None` takes the color from [`Context::set_selection_colors`]; with no background from either,
+/// the selection inverts its cells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SelectionColors {
     pub fg: Option<Color>,

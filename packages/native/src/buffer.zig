@@ -1376,26 +1376,17 @@ pub const OptimizedBuffer = struct {
                 blendColors(overlayCell.bg, destCell.bg, self.blendBackdropColor)
             else
                 overlayCell.bg;
-            const charIsDefaultSpace = overlayCell.char == DEFAULT_SPACE_CHAR;
-            const destNotZero = destCell.char != 0;
-            const destNotDefaultSpace = destCell.char != DEFAULT_SPACE_CHAR;
-            const destWidthIsOne = gp.encodedCharWidth(destCell.char) == 1;
-
-            const preserveChar = (charIsDefaultSpace and
-                destNotZero and
-                destNotDefaultSpace and
-                destWidthIsOne);
+            const preserveChar = overlayCell.char == DEFAULT_SPACE_CHAR and destCell.char != 0 and
+                destCell.char != DEFAULT_SPACE_CHAR and gp.encodedCharWidth(destCell.char) == 1;
             const finalChar = if (preserveChar) destCell.char else overlayCell.char;
 
-            var finalFg: RGBA = undefined;
-            if (preserveChar) {
-                finalFg = blendColors(overlayCell.bg, destCell.fg, self.blendBackdropColor);
-            } else {
-                finalFg = if (hasFgAlpha)
-                    blendColors(overlayCell.fg, blendedBg, self.blendBackdropColor)
-                else
-                    overlayCell.fg;
-            }
+            // A Kitty Unicode placeholder's foreground is its image id: a blended one shows no image.
+            const finalFg = if (!preserveChar)
+                (if (hasFgAlpha) blendColors(overlayCell.fg, blendedBg, self.blendBackdropColor) else overlayCell.fg)
+            else if (hasBgAlpha and self.isKittyPlaceholder(destCell.char))
+                destCell.fg
+            else
+                blendColors(overlayCell.bg, destCell.fg, self.blendBackdropColor);
 
             // When preserving char, preserve its base attributes but NOT its link
             // Links ALWAYS come from overlay, never from destination
@@ -1417,6 +1408,11 @@ pub const OptimizedBuffer = struct {
         }
 
         return overlayCell;
+    }
+
+    fn isKittyPlaceholder(self: *const OptimizedBuffer, char: u32) bool {
+        if (!gp.isGraphemeChar(char)) return char == 0x10eeee;
+        return ansi.isKittyPlaceholder(self.pool.get(gp.graphemeIdFromChar(char)) catch return false);
     }
 
     inline fn opaqueCell(cell: Cell) Cell {
@@ -2328,20 +2324,22 @@ pub const OptimizedBuffer = struct {
         x: i32,
         y: i32,
     ) void {
-        self.drawTextBufferInternal(TextBufferView, false, text_buffer_view, x, y) catch |err| {
+        self.drawTextBufferInternal(TextBufferView, false, text_buffer_view, x, y, .{}) catch |err| {
             self.logger.warn("drawTextBuffer failed: {}", .{err});
         };
     }
 
     /// Errors can leave partial cells. The frame owner must clear or discard them.
     /// Every cell write has tracker capacity and a live glyph reference prepared.
+    /// `selection_default` colors a selection per color where it has none of its own.
     pub fn drawTextBufferChecked(
         self: *OptimizedBuffer,
         text_buffer_view: *TextBufferView,
         x: i32,
         y: i32,
+        selection_default: tbv.SelectionStyle,
     ) !void {
-        return self.drawTextBufferInternal(TextBufferView, true, text_buffer_view, x, y);
+        return self.drawTextBufferInternal(TextBufferView, true, text_buffer_view, x, y, selection_default);
     }
 
     /// Internal implementation that accepts either TextBufferView or EditorView
@@ -2353,6 +2351,7 @@ pub const OptimizedBuffer = struct {
         view: *ViewType,
         x: i32,
         y: i32,
+        selection_default: tbv.SelectionStyle,
     ) !void {
         view.setDrawY(y);
         const opacity = self.getCurrentOpacity();
@@ -2414,7 +2413,11 @@ pub const OptimizedBuffer = struct {
         const total_line_count = text_buffer.lineCount();
 
         const line_info = view.getCachedLineInfo();
-        const selection = view.getSelection();
+        var selection = view.getSelection();
+        if (selection) |*sel| {
+            sel.bgColor = sel.bgColor orelse selection_default.bgColor;
+            sel.fgColor = sel.fgColor orelse selection_default.fgColor;
+        }
         var document_cell_offset: u32 = if (firstVisibleLine < line_info.line_start_cols.len)
             line_info.line_start_cols[firstVisibleLine]
         else
@@ -2919,7 +2922,7 @@ pub const OptimizedBuffer = struct {
         x: i32,
         y: i32,
     ) void {
-        self.drawTextBufferInternal(EditorView, false, editor_view, x, y) catch |err| {
+        self.drawTextBufferInternal(EditorView, false, editor_view, x, y, .{}) catch |err| {
             self.logger.warn("drawEditorView failed: {}", .{err});
         };
     }
@@ -2929,8 +2932,9 @@ pub const OptimizedBuffer = struct {
         editor_view: *EditorView,
         x: i32,
         y: i32,
+        selection_default: tbv.SelectionStyle,
     ) !void {
-        return self.drawTextBufferInternal(EditorView, true, editor_view, x, y);
+        return self.drawTextBufferInternal(EditorView, true, editor_view, x, y, selection_default);
     }
 
     /// Draw a complete border grid in a single call.

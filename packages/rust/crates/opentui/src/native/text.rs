@@ -46,7 +46,21 @@ impl TextBuffer {
     /// `width_method` is normally the Session's detected method, such as
     /// [`App::width_method`](crate::App::width_method).
     pub fn new(context: &Context, width_method: WidthMethod) -> Result<Self> {
-        let options = sys::ot_edit_buffer_options { width_method: width_method.raw(), ..Default::default() };
+        Self::create(context, width_method, 0)
+    }
+
+    /// Like [`new`](Self::new), but measures with the width method of the Session whose scene shows it,
+    /// including after the terminal's replies change that method; selections keep their text.
+    ///
+    /// One Session at a time may show it: binding a view of it to a node of another Session fails with
+    /// `OT_WRONG_SESSION` until the first Session's nodes no longer show it. `WidthMethod::NoZwj` is rejected, as no
+    /// Session measures with it.
+    pub fn following(context: &Context, width_method: WidthMethod) -> Result<Self> {
+        Self::create(context, width_method, sys::OT_EDIT_BUFFER_FOLLOW_SESSION_WIDTH)
+    }
+
+    fn create(context: &Context, width_method: WidthMethod, flags: u32) -> Result<Self> {
+        let options = sys::ot_edit_buffer_options { width_method: width_method.raw(), flags, ..Default::default() };
         let resource = Resource::create(
             context,
             "ot_text_buffer_create",
@@ -176,6 +190,16 @@ impl TextBuffer {
     pub fn set_tab_width(&self, width: u32) -> Result<()> {
         let (context, handle) = self.raw();
         check("ot_text_buffer_set_tab_width", unsafe { sys::ot_text_buffer_set_tab_width(context, handle, width) })
+    }
+
+    /// Measures the text with `width_method` from now on; views keep their selections on the same text. For buffers
+    /// made with [`new`](Self::new) that are drawn outside the scene; `WidthMethod::NoZwj` and buffers made with
+    /// [`following`](Self::following) are rejected.
+    pub fn set_width_method(&self, width_method: WidthMethod) -> Result<()> {
+        let (context, handle) = self.raw();
+        check("ot_text_buffer_set_width_method", unsafe {
+            sys::ot_text_buffer_set_width_method(context, handle, width_method.raw())
+        })
     }
 }
 
@@ -337,6 +361,12 @@ impl TextView {
         })
     }
 
+    /// Selects the whole character that starts at document offset `offset`.
+    pub fn select_character(&self, offset: u32) -> Result<()> {
+        let raw = sys::ot_editor_selection { operation: sys::OT_EDITOR_SELECT_INCLUSIVE, ..Default::default() };
+        self.select(sys::ot_editor_selection { start: offset, end: offset, ..raw }).map(drop)
+    }
+
     pub fn clear_selection(&self) -> Result<()> {
         self.select(sys::ot_editor_selection { operation: sys::OT_EDITOR_SELECT_RESET, ..Default::default() })?;
         self.select(sys::ot_editor_selection { operation: sys::OT_EDITOR_SELECT_LOCAL_RESET, ..Default::default() })
@@ -396,6 +426,27 @@ pub enum ImageProtocol {
     Sixel,
     /// Unicode half blocks: works everywhere at low resolution.
     Blocks,
+}
+
+/// A region of an image or video frame in source pixels, which [`Node::set_crop`] shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Crop {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Crop {
+    /// Whether the region has pixels and lies inside a `width` x `height` source, or any source with `None`.
+    pub(crate) fn fits(self, source: Option<(u32, u32)>) -> bool {
+        let inside = |start: u32, size: u32, limit: u32| u64::from(start) + u64::from(size) <= u64::from(limit);
+        self.width > 0
+            && self.height > 0
+            && source.is_none_or(|(width, height)| {
+                inside(self.left, self.width, width) && inside(self.top, self.height, height)
+            })
+    }
 }
 
 /// Decoded image metadata.
@@ -480,6 +531,17 @@ impl Node {
                 protocol,
                 std::ptr::null(),
             )
+        })
+    }
+
+    /// Shows only a region of an image or video node's source, which its fit then scales, or the whole source with
+    /// `None` or an all-zero region. Any other region with a zero side returns
+    /// [`Status::InvalidArgument`](crate::Status); one outside the source shows the whole source. Setting the image or
+    /// video keeps it.
+    pub fn set_crop(&self, crop: Option<Crop>) -> Result<()> {
+        let Crop { left, top, width, height } = crop.unwrap_or_default();
+        check("ot_scene_set_crop", unsafe {
+            sys::ot_scene_set_crop(self.context_raw(), &self.handle(), left, top, width, height)
         })
     }
 }

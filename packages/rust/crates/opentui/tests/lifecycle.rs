@@ -51,7 +51,7 @@ impl Run {
 
     fn fixture(arguments: &[&str]) -> Self {
         let mut command = Command::new(fixture());
-        command.args(arguments);
+        command.args(arguments).env("OSC7577_TOKEN", "dummy-token-replace-me");
         Self::start(command)
     }
 
@@ -92,9 +92,16 @@ fn quitting_restores_the_terminal() {
     for arguments in MODES {
         let run = Run::fixture(arguments);
         run.wait_for(DRAWN);
-        run.press("q");
+        // With --app, a forbidden resume command clears the record, and so does quitting, before restoration.
+        run.press("iq");
         assert_eq!(run.code(), Some(0), "{arguments:?}");
-        run.after_leaving();
+        let (text, after) = (run.text(), run.after_leaving());
+        // ConPTY may not pass the reports on.
+        let clears = if arguments.is_empty() { 0 } else { 2 };
+        assert!(cfg!(windows) || text[..text.len() - after.len()].matches(":clear=1:").count() == clears, "{text:?}");
+        // The pseudo-terminal reports no default color, so the app asks for no palette colors. Windows' pseudoconsole
+        // may answer queries itself rather than pass them on.
+        assert!(cfg!(windows) || !run.text().contains("\x1b]4;"), "{arguments:?}: {:?}", run.text());
     }
 }
 
@@ -148,6 +155,7 @@ fn a_copy_reaches_the_terminal_after_the_host_clipboard() {
     const NEWEST: &str = "bGlmZWN5Y2xlIGNvcHkgMTY="; // "lifecycle copy 16"
     // A compositor that accepts connections and never answers holds host operations until they time out.
     let socket = std::env::temp_dir().join(format!("opentui-lifecycle-{}.wayland", std::process::id()));
+    #[expect(clippy::let_underscore_must_use, reason = "an earlier run may have left no socket")]
     let _ = std::fs::remove_file(&socket);
     let _compositor = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let wayland = ["/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"]
@@ -209,6 +217,7 @@ fn a_copy_reaches_the_terminal_after_the_host_clipboard() {
         }
         assert!(text.contains(line), "{keys}: {line:?} missing: {text:?}");
     }
+    #[expect(clippy::let_underscore_must_use, reason = "teardown goes on whatever this returns")]
     let _ = std::fs::remove_file(&socket);
 }
 
@@ -244,14 +253,18 @@ impl XServer {
 #[cfg(target_os = "linux")]
 impl Drop for XServer {
     fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "the server may already have exited")]
         let _ = self.child.kill();
+        #[expect(clippy::let_underscore_must_use, reason = "the server may already have exited")]
         let _ = self.child.wait();
     }
 }
 
-/// A released terminal is the program's to read in cooked mode, and the app draws again afterwards.
+/// A released terminal is the program's to read in cooked mode, and the app draws again afterwards, reporting its
+/// resume command again.
 #[test]
 fn releasing_hands_the_terminal_over_and_takes_it_back() {
+    const RESUME: &str = "\x1b]7577;pid=";
     let run = Run::fixture(&["--app"]);
     run.wait_for(DRAWN);
     // The emulator does not answer the pixel size query: a terminal that does.
@@ -262,6 +275,8 @@ fn releasing_hands_the_terminal_over_and_takes_it_back() {
     let text = run.text();
     let released = text.find("lifecycle released 1").unwrap();
     assert!(text[..released].contains(LEAVE_ALT), "the alternate screen is still active: {text:?}");
+    // ConPTY may not pass the report on.
+    assert!(cfg!(windows) || text[..released].contains(RESUME), "no resume report at startup: {text:?}");
     // The program's terminal echoes what it reads.
     run.press("hello");
     run.wait_for("hello");
@@ -272,7 +287,7 @@ fn releasing_hands_the_terminal_over_and_takes_it_back() {
     run.wait_for("lifecycle read hello");
     let read = run.text().find("lifecycle read hello").unwrap();
     let wanted: &[&str] =
-        if cfg!(windows) { &[ENTER_ALT, "size 100x30"] } else { &[ENTER_ALT, "size 100x30", "\x1b[14t"] };
+        if cfg!(windows) { &[ENTER_ALT, "size 100x30"] } else { &[ENTER_ALT, "size 100x30", "\x1b[14t", RESUME] };
     let taken = || wanted.iter().all(|text| run.text()[read..].contains(text));
     let seen = run.app.wait_until(Duration::from_secs(10), taken);
     assert!(seen, "the app never took the terminal back: {:?}", run.text());

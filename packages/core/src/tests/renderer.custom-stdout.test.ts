@@ -9,10 +9,15 @@ import {
 } from "../renderer.js"
 import { NativeSession } from "../NativeSession.js"
 import { BoxRenderable } from "../renderables/Box.js"
+import { CodeRenderable } from "../renderables/Code.js"
 import { ImageRenderable } from "../renderables/Image.js"
 import { MarkdownRenderable } from "../renderables/Markdown.js"
 import { TextRenderable } from "../renderables/Text.js"
-import { link, t } from "../lib/styled-text.js"
+import { TextareaRenderable } from "../renderables/Textarea.js"
+import { TextTableRenderable } from "../renderables/TextTable.js"
+import { fg, link, t } from "../lib/styled-text.js"
+import { RGBA } from "../lib/RGBA.js"
+import { Selection } from "../lib/selection.js"
 import { SyntaxStyle } from "../syntax-style.js"
 import { forceRenderStatus, holdOutputIdle, serviceReadyFrames, settleUntil } from "../testing/harness.js"
 import { ManualClock } from "../testing/manual-clock.js"
@@ -874,13 +879,10 @@ test("split-footer custom stdout: native bytes bypass stdout capture", async () 
   stdout.clear()
 
   renderer.setTerminalTitle("split-footer custom stdout")
-
-  // Renderer-owned ANSI must go straight to the sink, not back through the
-  // split-footer stdout-capture queue.
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
-
   await flushWritable(stdout)
 
+  // Renderer-owned ANSI goes straight to the sink. Through the stdout-capture queue it would reach scrollback as text,
+  // with the OSC removed.
   expect(stdout.bytes().toString("binary")).toContain("\x1b]0;split-footer custom stdout\x07")
 })
 
@@ -1519,6 +1521,329 @@ test("Ghostty width profile reaches renderer-owned buffers", async () => {
   }
 })
 
+test("text made before a width-changing reply measures like text made after it", async () => {
+  const rows = [
+    {
+      environment: { TERM: "xterm-256color" },
+      reply: "\x1b[?2027;0$y",
+      from: "unicode",
+      to: "wcwidth",
+      before: 2,
+      cells: 4,
+    },
+    {
+      environment: { TERM: "screen-256color", SSH_CONNECTION: "1 2 3 4" },
+      reply: "\x1bP>|tmux 3.8\x1b\\",
+      from: "wcwidth",
+      to: "unicode",
+      before: 4,
+      cells: 2,
+    },
+  ] as const
+  for (const row of rows) {
+    const stdin = createTestStdin()
+    const renderer = await createCliRenderer({
+      stdin,
+      stdout: createCollectingStdout(80, 60),
+      environment: row.environment,
+    })
+    destroyFns.push(() => renderer.destroy())
+    const make = (content?: string) => {
+      const textarea = new TextareaRenderable(renderer, { width: 10, height: 2 })
+      renderer.root.add(textarea)
+      if (content) textarea.insertText(content)
+      return textarea
+    }
+    const typed = make("\u{1f44d}\u{1f3fd}")
+    const empty = make()
+    // A selection and a mark over "A" stay on it; the selection's line follows a wide one.
+    const selected = make("\u{1f44d}\u{1f3fd}\nABCD")
+    selected.setSelection(row.before + 1, row.before + 2)
+    const marked = make("\u{1f44d}\u{1f3fd}ABCD")
+    const mark = marked.extmarks.create({ start: row.before, end: row.before + 1 })
+    const placeholder = () => {
+      const textarea = new TextareaRenderable(renderer, {
+        width: 3,
+        height: 3,
+        wrapMode: "char",
+        placeholder: "\u{1f44d}\u{1f3fd}x",
+      })
+      renderer.root.add(textarea)
+      return textarea
+    }
+    const hint = placeholder()
+    // Text paints native scene text, Code a shared text buffer.
+    const shrink = new BoxRenderable(renderer, { alignItems: "flex-start" })
+    renderer.root.add(shrink)
+    const text = new TextRenderable(renderer, { content: "\u{1f44d}\u{1f3fd}x", width: "auto" })
+    const syntaxStyle = SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, renderer.nativeScene)
+    const code = new CodeRenderable(renderer, { content: "\u{1f44d}\u{1f3fd}x", syntaxStyle, width: "auto" })
+    // Styled runs stay on their characters.
+    const styled = new TextRenderable(renderer, {
+      content: t`${fg("#ff0000")("\u{1f44d}\u{1f3fd}")}${fg("#00ff00")("AB")}${fg("#0000ff")("CD")}`,
+      width: "auto",
+    })
+    // Finished drags over "AB" in Text and Code: a colour change restyles them on screen, on the same text.
+    const recolored = [
+      new TextRenderable(renderer, { content: "\u{1f44d}\u{1f3fd}ABCD", width: "auto", selectionBg: "#0000ff" }),
+      new CodeRenderable(renderer, {
+        content: "\u{1f44d}\u{1f3fd}ABCD",
+        syntaxStyle,
+        width: "auto",
+        selectionBg: "#0000ff",
+      }),
+    ]
+    for (const widget of [text, code, styled, ...recolored]) shrink.add(widget)
+    // A press between the emoji's code points under wcwidth, without a drag, selects nothing.
+    const pressed = make("\u{1f44d}\u{1f3fd}ABCD")
+    await renderer.idle()
+    for (const widget of recolored) {
+      const selection = new Selection(
+        widget,
+        { x: widget.x + row.before, y: widget.y },
+        { x: widget.x + row.before, y: widget.y },
+      )
+      selection.isStart = true
+      widget.onSelectionChanged(selection)
+      selection.isStart = false
+      selection.focus = { x: widget.x + row.before + 1, y: widget.y }
+      selection.isDragging = false
+      widget.onSelectionChanged(selection)
+    }
+    renderer.startSelection(pressed, pressed.x + 2, pressed.y)
+    const selections = () => [
+      selected.getSelectedText(),
+      ...recolored.map((widget) => widget.getSelectedText()),
+      pressed.getSelectedText(),
+      renderer.getSelection()?.getSelectedText() ?? "",
+    ]
+    // The text of a widget's row painted with a colour, as a foreground or a background.
+    const painted = (widget: { y: number }, color: string, layer: "fg" | "bg") =>
+      renderer.currentRenderBuffer
+        .getSpanLines()
+        [widget.y].spans.filter((span) => span[layer].equals(RGBA.fromHex(color)))
+        .map((span) => span.text)
+        .join("")
+    // Tables draw their cells outside the scene: they re-measure them in place, styled runs and selections included.
+    const tables = new BoxRenderable(renderer, { alignItems: "flex-start" })
+    renderer.root.add(tables)
+    const cell = (...chunks: [string, string?][]) => [
+      [
+        chunks.map(([text, color]) => ({
+          __isChunk: true as const,
+          text,
+          fg: color ? RGBA.fromHex(color) : undefined,
+        })),
+      ],
+    ]
+    const table = (content = cell(["\u{1f44d}\u{1f3fd}x"])) => {
+      const value = new TextTableRenderable(renderer, {
+        content,
+        border: false,
+        outerBorder: false,
+        columnWidthMode: "content",
+      })
+      tables.add(value)
+      return value
+    }
+    const early = table()
+    // Updated while the reply is handled; its lifecycle pass saved and decorated; one adopted with defineProperty.
+    const [updated, saved, adopted, cleared] = [table(), table(), table(), table()]
+    renderer.once(CliRenderEvents.CAPABILITIES, () => {
+      updated.content = cell(["\u{1f44d}\u{1f3fd}y"])
+    })
+    const calls = { saved: 0, adopted: 0 }
+    const previous = saved.onLifecyclePass
+    saved.onLifecyclePass = function () {
+      calls.saved++
+      previous?.call(this)
+    }
+    // Defined on the mounted table, it runs only once refreshHooks() adopts it.
+    await renderer.idle()
+    Object.defineProperty(adopted, "onLifecyclePass", {
+      value: () => calls.adopted++,
+      writable: true,
+      configurable: true,
+    })
+    adopted.requestRender()
+    await renderer.idle()
+    expect(calls.adopted).toBe(0)
+    adopted.refreshHooks()
+    // A caller's hook set and cleared again leaves the table's own pass in place.
+    cleared.onLifecyclePass = () => {}
+    cleared.onLifecyclePass = null
+    const colored = table(cell(["\u{1f44d}\u{1f3fd}", "#ff0000"], ["AB", "#00ff00"], ["CD", "#0000ff"]))
+    // A finished drag over "AB", and a press on "A" held across the reply.
+    // The held table's second cell starts where its first ends: narrowing moves the press's old column into it.
+    const dragged = table(cell(["\u{1f44d}\u{1f3fd}ABCD"]))
+    const firstSeen: unknown[] = []
+    dragged.onLifecyclePass = () => {
+      if (renderer.widthMethod === row.to && firstSeen.length === 0) firstSeen.push(dragged.getSelection())
+    }
+    const restyled = table(cell(["\u{1f44d}\u{1f3fd}", "#ff0000"], ["AB", "#00ff00"], ["CD", "#0000ff"]))
+    // Restyled while the reply is handled, before the table follows the new method.
+    const restyledInReply = table(cell(["\u{1f44d}\u{1f3fd}", "#ff0000"], ["AB", "#00ff00"], ["CD", "#0000ff"]))
+    renderer.once(CliRenderEvents.CAPABILITIES, () => {
+      restyledInReply.content = cell(["\u{1f44d}\u{1f3fd}", "#0000ff"], ["AB", "#ff0000"], ["CD", "#00ff00"])
+    })
+    const held = table([[cell(["q\u{1f44d}\u{1f3fd}A"])[0][0], cell(["BC"])[0][0]]])
+    // Pressed on "A" on the second line of its cell.
+    const tall = table(cell(["x\nq\u{1f44d}\u{1f3fd}A"]))
+    // Pressed on "A" and dragged into its second cell before the reply.
+    const leaving = table([[cell(["q\u{1f44d}\u{1f3fd}A"])[0][0], cell(["BC"])[0][0]]])
+    await renderer.idle()
+    const left = new Selection(
+      leaving,
+      { x: leaving.x + 1 + row.before, y: leaving.y },
+      { x: leaving.x + 1 + row.before, y: leaving.y },
+    )
+    left.isStart = true
+    leaving.onSelectionChanged(left)
+    const tallPress = new Selection(
+      tall,
+      { x: tall.x + 1 + row.before, y: tall.y + 1 },
+      { x: tall.x + 1 + row.before, y: tall.y + 1 },
+    )
+    tallPress.isStart = true
+    tall.onSelectionChanged(tallPress)
+    left.isStart = false
+    left.focus = { x: leaving.x + 2 + row.before, y: leaving.y }
+    leaving.onSelectionChanged(left)
+    const press = new Selection(
+      held,
+      { x: held.x + 1 + row.before, y: held.y },
+      { x: held.x + 1 + row.before, y: held.y },
+    )
+    press.isStart = true
+    held.onSelectionChanged(press)
+    for (const target of [dragged, restyled, restyledInReply]) {
+      const drag = new Selection(
+        target,
+        { x: target.x + row.before, y: target.y },
+        { x: target.x + row.before, y: target.y },
+      )
+      drag.isStart = true
+      target.onSelectionChanged(drag)
+      drag.isStart = false
+      drag.focus = { x: target.x + row.before + 1, y: target.y }
+      drag.isDragging = false
+      target.onSelectionChanged(drag)
+    }
+    expect([previous, dragged.getSelectedText(), restyled.getSelectedText(), held.getSelectedText()]).toEqual([
+      null,
+      "AB",
+      "AB",
+      "",
+    ])
+    expect(renderer.widthMethod).toBe(row.from)
+    expect(selections()).toEqual(["A", "AB", "AB", "", ""])
+    stdin.emit("data", Buffer.from(row.reply))
+    await settleUntil(() => renderer.widthMethod === row.to)
+    empty.insertText("\u{1f44d}\u{1f3fd}")
+    const late = make("\u{1f44d}\u{1f3fd}")
+    const lateHint = placeholder()
+    await renderer.idle()
+    expect([typed.cursorOffset, empty.cursorOffset, late.cursorOffset]).toEqual([row.cells, row.cells, row.cells])
+    expect([text.lineInfo.lineWidthCols[0], code.lineInfo.lineWidthCols[0]]).toEqual([row.cells + 1, row.cells + 1])
+    expect([text.width, code.width]).toEqual([row.cells + 1, row.cells + 1])
+    const lateTable = table()
+    const lateColored = table(cell(["\u{1f44d}\u{1f3fd}", "#ff0000"], ["AB", "#00ff00"], ["CD", "#0000ff"]))
+    await renderer.idle()
+    expect([early, updated, saved, adopted, cleared, lateTable].map((value) => value.width)).toEqual(
+      Array(6).fill(row.cells + 1),
+    )
+    const colors = ["#ff0000", "#00ff00", "#0000ff"]
+    expect(colors.map((color) => painted(colored, color, "fg"))).toEqual(
+      colors.map((color) => painted(lateColored, color, "fg")),
+    )
+    expect(colors.map((color) => painted(colored, color, "fg")).slice(1)).toEqual(["AB", "CD"])
+    expect([calls.saved > 0, calls.adopted > 0]).toEqual([true, true])
+    // The table's own pass ran before the caller's: the first call with the new method saw the moved selection.
+    expect(firstSeen).toEqual([dragged.getSelection()])
+    expect(firstSeen[0]).not.toBeNull()
+    // Restyled with the same text after the reply: the finished selection stays, and the rest shows the new colours.
+    restyled.content = cell(["\u{1f44d}\u{1f3fd}", "#0000ff"], ["AB", "#ff0000"], ["CD", "#00ff00"])
+    await renderer.idle()
+    expect([
+      restyled.getSelectedText(),
+      painted(restyled, "#0000ff", "fg"),
+      painted(restyled, "#00ff00", "fg"),
+    ]).toEqual(["AB", "\u{1f44d}\u{1f3fd}", "CD"])
+    expect([restyledInReply.getSelectedText(), painted(restyledInReply, "#00ff00", "fg")]).toEqual(["AB", "CD"])
+    // Replaced with other text, the cell drops the range rather than select what took its place.
+    restyled.content = cell(["\u{1f44d}\u{1f3fd}", "#0000ff"], ["XY", "#ff0000"], ["CD", "#00ff00"])
+    await renderer.idle()
+    expect(restyled.getSelectedText()).toBe("")
+    adopted.onLifecyclePass = null
+    const adoptedCalls = calls.adopted
+    adopted.requestRender()
+    await renderer.idle()
+    expect(calls.adopted).toBe(adoptedCalls)
+    // The held press drags to "q", back over its old column, to "q", into the second cell and to "q" again: at each
+    // step it selects what a press on the same "A" made after the reply does.
+    const lateHeld = table([[cell(["q\u{1f44d}\u{1f3fd}A"])[0][0], cell(["BC"])[0][0]]])
+    await renderer.idle()
+    expect(lateHeld.width).toBe(held.width)
+    const latePress = new Selection(
+      lateHeld,
+      { x: lateHeld.x + 1 + row.cells, y: lateHeld.y },
+      { x: lateHeld.x + 1 + row.cells, y: lateHeld.y },
+    )
+    latePress.isStart = true
+    lateHeld.onSelectionChanged(latePress)
+    const steps = [0, 1 + row.before, 0, 2 + row.cells, 0]
+    const drags = (target: TextTableRenderable, selection: Selection) =>
+      steps.map((dx) => {
+        selection.isStart = false
+        selection.focus = { x: target.x + dx, y: target.y }
+        target.onSelectionChanged(selection)
+        return target.getSelectedText()
+      })
+    const heldSteps = drags(held, press)
+    expect(heldSteps).toEqual(drags(lateHeld, latePress))
+    // The press that left its cell before the reply comes back to it, as a later press that left it does.
+    latePress.isStart = true
+    latePress.focus = latePress.anchor
+    lateHeld.onSelectionChanged(latePress)
+    latePress.isStart = false
+    latePress.focus = { x: lateHeld.x + 2 + row.cells, y: lateHeld.y }
+    lateHeld.onSelectionChanged(latePress)
+    expect(drags(leaving, left)).toEqual(drags(lateHeld, latePress))
+    tallPress.isStart = false
+    tallPress.focus = { x: tall.x, y: tall.y + 1 }
+    tall.onSelectionChanged(tallPress)
+    expect(tall.getSelectedText()).toBe("q\u{1f44d}\u{1f3fd}A")
+    // A new press after the gesture starts from its own cell: from "q" to "A".
+    const again = new Selection(held, { x: held.x, y: held.y }, { x: held.x, y: held.y })
+    again.isStart = true
+    held.onSelectionChanged(again)
+    again.isStart = false
+    again.focus = { x: held.x + 1 + row.cells, y: held.y }
+    held.onSelectionChanged(again)
+    expect(held.getSelectedText()).toBe("q\u{1f44d}\u{1f3fd}A")
+    expect([dragged.getSelectedText(), heldSteps[0]]).toEqual(["AB", "q\u{1f44d}\u{1f3fd}A"])
+    expect(["#ff0000", "#00ff00", "#0000ff"].map((color) => painted(styled, color, "fg"))).toEqual([
+      "\u{1f44d}\u{1f3fd}",
+      "AB",
+      "CD",
+    ])
+    for (const widget of recolored) widget.selectionBg = "#00ff00"
+    await renderer.idle()
+    expect(recolored.map((widget) => painted(widget, "#00ff00", "bg"))).toEqual(["AB", "AB"])
+    for (const widget of recolored) widget.selectionFg = "#ff00ff"
+    await renderer.idle()
+    expect(recolored.map((widget) => painted(widget, "#ff00ff", "fg"))).toEqual(["AB", "AB"])
+    expect(selections()).toEqual(["A", "AB", "AB", "", ""])
+    pressed.insertText("X")
+    expect(pressed.plainText).toContain("\u{1f44d}\u{1f3fd}")
+    expect(hint.lineInfo.lineWidthCols).toEqual(lateHint.lineInfo.lineWidthCols)
+    expect(selected.getSelectedText()).toBe("A")
+    selected.editorView.deleteSelectedText()
+    expect(selected.plainText).toBe("\u{1f44d}\u{1f3fd}\nBCD")
+    expect(marked.extmarks.get(mark)).toMatchObject({ start: row.cells, end: row.cells + 1 })
+  }
+})
+
 // ---- Shutdown bytes reach the remote Writable (F1 regression test) ----
 
 test("destroy emits shutdown ANSI sequence through the custom Writable", async () => {
@@ -1665,15 +1990,15 @@ test("split-footer custom stdout publishes captured commits after in-flight cont
   renderer.setTerminalTitle("held-control")
   await settleUntil(() => stdout.pendingWrite)
 
+  const buffered = stdout.writableLength
   stdout.write("captured\n")
+  expect(stdout.writableLength).toBe(buffered)
   const rendering = (renderer as any).loop()
-  expect((renderer as any).externalOutputQueue.size).toBe(1)
 
   stdout.release()
   await rendering
   await renderer.idle()
   await driver.idle()
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
   const output = stdout.bytes().toString("binary")
   expect(output).toContain("held-control")
   expect(output.indexOf("captured")).toBeGreaterThan(output.indexOf("held-control"))
@@ -1693,7 +2018,6 @@ test("split-footer coalesces render requests while waiting for Session idle", as
 
   const idle = holdOutputIdle(renderer)
   destroyFns.unshift(idle.restore)
-  const rendererAny = renderer as any
   const batches = rejectNextSplit(renderer, NativeSessionRenderStatus.Skipped)
 
   stdout.write("first\n")
@@ -1708,14 +2032,13 @@ test("split-footer coalesces render requests while waiting for Session idle", as
 
   expect(batches).toHaveLength(1)
   expect(idle.calls()).toBe(1)
-  expect(rendererAny.externalOutputQueue.size).toBe(2)
+  expect(stdout.text()).not.toMatch(/first|second/)
 
   await idle.release()
   clock.advance(0)
   await finishRender(renderer)
 
   expect(batches).toHaveLength(2)
-  expect(rendererAny.externalOutputQueue.size).toBe(0)
   expect(
     stdout
       .bytes()
@@ -1744,15 +2067,12 @@ test.each(
     const errors = spyOn(console, "error").mockImplementation(() => {})
     destroyFns.unshift(() => errors.mockRestore())
     const batches = rejectNextSplit(renderer, NativeSessionRenderStatus[status])
-    const queue = (renderer as any).externalOutputQueue
     const captured = Array.from({ length: lines }, (_, line) => `captured-${line}`)
 
     stdout.write(captured.map((line) => `${line}\n`).join(""))
-    expect(queue.size).toBe(lines)
     await (renderer as any).loop()
     // The whole batch stays queued, and nothing reaches the terminal.
     expect(batches).toEqual([lines])
-    expect(queue.size).toBe(lines)
     if (!memory) expect((stdout as CollectingStdout).bytes()).toHaveLength(0)
 
     // A skip retries after Session idle; a failure waits for a later render request.
@@ -1766,8 +2086,13 @@ test.each(
       await (renderer as any).loop()
     }
     await renderer.nativeScene.driver.idle()
+    // The retry sends the whole batch once; a later frame sends none of it again.
     expect(batches).toEqual([lines, lines])
-    expect(queue.size).toBe(0)
+    renderer.requestRender()
+    clock.advance(1000)
+    await finishRender(renderer)
+    await renderer.nativeScene.driver.idle()
+    expect(batches.filter((size) => size > 0)).toEqual([lines, lines])
     if (!memory) expect((stdout as CollectingStdout).text().match(/captured-\d/g)).toEqual(captured)
     expect(errors).toHaveBeenCalledTimes(status === "Failed" ? 1 : 0)
   },
@@ -1794,8 +2119,9 @@ test("capture-to-passthrough flushes queued split-footer commits after held Sess
   renderer.setTerminalTitle("held-before-mode-switch")
   await settleUntil(() => stdout.pendingWrite)
 
+  const buffered = stdout.writableLength
   stdout.write("captured-before-mode-switch\n")
-  expect((renderer as any).externalOutputQueue.size).toBeGreaterThan(0)
+  expect(stdout.writableLength).toBe(buffered)
 
   renderer.externalOutputMode = "passthrough"
   stdout.release()
@@ -1803,7 +2129,6 @@ test("capture-to-passthrough flushes queued split-footer commits after held Sess
   await renderer.nativeScene.driver.idle()
 
   expect(stdout.bytes().toString("binary")).toContain("captured-before-mode-switch")
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
   expect(renderer.externalOutputMode).toBe("passthrough")
 })
 
@@ -1831,7 +2156,8 @@ test("destroy resolves idle waiters when an output-idle render was scheduled", a
   rejectNextSplit(renderer, NativeSessionRenderStatus.Skipped)
   stdout.write("captured-before-idle-destroy\n")
   await (renderer as any).loop()
-  expect((renderer as any).outputIdleRenderScheduled).toBe(true)
+  // The skipped frame waits for output idle to retry.
+  expect(renderer.getSchedulerState().hasScheduledRender).toBe(true)
 
   let idleResolved = false
   const idlePromise = renderer.idle().then(() => {
@@ -1845,7 +2171,6 @@ test("destroy resolves idle waiters when an output-idle render was scheduled", a
 
   await renderer.closed
   expect(stdout.bytes().toString("binary")).toContain("captured-before-idle-destroy")
-  expect((renderer as any).externalOutputQueue.size).toBe(0)
 })
 
 test("suspend resolves idle waiters when an output-idle render was scheduled", async () => {
@@ -1873,7 +2198,8 @@ test("suspend resolves idle waiters when an output-idle render was scheduled", a
   rejectNextSplit(renderer, NativeSessionRenderStatus.Skipped)
   stdout.write("captured-before-suspend\n")
   await (renderer as any).loop()
-  expect((renderer as any).outputIdleRenderScheduled).toBe(true)
+  // The skipped frame waits for output idle to retry.
+  expect(renderer.getSchedulerState().hasScheduledRender).toBe(true)
 
   let idleResolved = false
   const idlePromise = renderer.idle().then(() => {
@@ -2106,7 +2432,7 @@ test("resize(w, h) updates dimensions and fires RESIZE event", async () => {
   expect(renderer.height).toBe(40)
 })
 
-test("resize() after destroy is a no-op", async () => {
+test("resize() and setSelectionColors() after destroy are no-ops", async () => {
   const stdin = createTestStdin()
   const stdout = createCollectingStdout(80, 24)
 
@@ -2118,6 +2444,8 @@ test("resize() after destroy is a no-op", async () => {
 
   renderer.destroy()
   expect(() => renderer.resize(100, 50)).not.toThrow()
+  await renderer.closed
+  expect(() => renderer.setSelectionColors("#ff0000", undefined)).not.toThrow()
 })
 
 // ---- Session teardown ----

@@ -14,6 +14,7 @@ import {
   type AnimationTickOptions,
   type CursorStyleOptions,
   type MousePointerStyle,
+  type ProgramResume,
   type ProgramStatus,
   type RenderContext,
   type TerminalCapabilities,
@@ -233,6 +234,10 @@ export interface CliRendererConfig {
 
   // Fill the render buffer with this background color. Default transparent.
   backgroundColor?: ColorInput
+
+  // Selection colours for renderables that set none of their own. Without them a selection inverts its cells.
+  selectionBg?: ColorInput
+  selectionFg?: ColorInput
 
   // Open the console overlay on uncaught errors. Defaults to true in development.
   openConsoleOnError?: boolean
@@ -1154,6 +1159,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   private maxStatSamples: number = 300
   private postProcessFns: ((buffer: OptimizedBuffer, deltaTime: number) => void)[] = []
   private backgroundColor: RGBA = RGBA.fromInts(0, 0, 0, 0)
+  private _selectionBg: RGBA | undefined
+  private _selectionFg: RGBA | undefined
   private waitingForPixelResolution: boolean = false
   private pixelResolutionRequeryPending: boolean = false
   // Pixel replies still owed; each consumes one.
@@ -1389,6 +1396,10 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   // identity checks inline (e.g. rendererTracker compares `stdin` directly)
   // or duck-typed capability checks (e.g. `stdin.setRawMode?.()`).
   private readonly _usesProcessStdout: boolean
+  // OSC 7577: the terminal's token, or empty, and the report kept for each time the terminal becomes active. A
+  // closure keeps the token out of inspect output and logs.
+  private readonly programResumeToken: () => string
+  private programResume: ProgramResume | null = null
 
   private outputIdleRenderScheduled = false
   private ordinaryFrameWaitingForOutput = false
@@ -1430,6 +1441,9 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     this.stdin = stdin
     this.stdout = stdout
     this._usesProcessStdout = stdout === process.stdout
+    // The token belongs to the terminal this process runs in, so another stdout never reports.
+    const programResumeToken = (this._usesProcessStdout && process.env.OSC7577_TOKEN) || ""
+    this.programResumeToken = () => programResumeToken
     this.realStdoutWrite = stdout.write
 
     if ((config as { nativeSceneWorkBudget?: unknown }).nativeSceneWorkBudget !== undefined) {
@@ -1593,6 +1607,9 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       )
       this._capabilities = this.nativeSession.getCapabilities()
       if (config.backgroundColor !== undefined) this.backgroundColor = RGBA.clone(parseColor(config.backgroundColor))
+      if (config.selectionBg !== undefined) this._selectionBg = RGBA.clone(parseColor(config.selectionBg))
+      if (config.selectionFg !== undefined) this._selectionFg = RGBA.clone(parseColor(config.selectionFg))
+      this.lib.contextSetSelectionColors(this.nativeSession.context, this._selectionBg, this._selectionFg)
       this.postProcessFns = config.postProcessFns || []
       this.prependedInputHandlers = config.prependInputHandlers || []
 
@@ -2250,6 +2267,39 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   public setProgramStatus(status: ProgramStatus): boolean {
     if (!this.nativeSession.open) return false
     return this.nativeSession.setProgramStatus(status)
+  }
+
+  /**
+   * Report with OSC 7577 the command that brings the program back after the terminal restarts. The renderer keeps the
+   * report and sends it again, with a new time, when the terminal becomes active: at setup and after resume.
+   * Returns false when the report is not queued: `OSC7577_TOKEN` is unset or stdout is not `process.stdout`, the
+   * renderer is destroyed, the terminal is not active, or output is full. A report the protocol forbids clears the
+   * record and the kept report, then throws.
+   */
+  public setProgramResume(resume: ProgramResume): boolean {
+    if (!this.canReportResume) return false
+    try {
+      const queued = this.nativeSession.setProgramResume(this.programResumeToken(), resume)
+      this.programResume = { argv: [...resume.argv], cwd: resume.cwd }
+      return queued
+    } catch (error) {
+      this.clearProgramResume()
+      throw error
+    }
+  }
+
+  /**
+   * Clear the terminal's OSC 7577 record and forget the kept report. OpenTUI never clears on its own, and this returns
+   * false after `destroy()`, whose listeners also run on SIGHUP and SIGTERM: clear before `destroy()` when the user
+   * ends the program. Returns false as setProgramResume does.
+   */
+  public clearProgramResume(): boolean {
+    this.programResume = null
+    return this.canReportResume && this.nativeSession.setProgramResume(this.programResumeToken(), null)
+  }
+
+  private get canReportResume(): boolean {
+    return this.programResumeToken() !== "" && !this._isDestroyed && this.nativeSession.open
   }
 
   public get themeMode(): ThemeMode | null {
@@ -3501,6 +3551,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
           this._capabilities = this.nativeSession.getCapabilities()
           this.startKittyTransportPolling()
           this.nativeSession.startKittyFileProbe()
+          if (this.programResume) this.nativeSession.setProgramResume(this.programResumeToken(), this.programResume)
         },
       )
     } catch (error) {
@@ -4510,6 +4561,23 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     this.requestRender()
   }
 
+  public get selectionBg(): RGBA | undefined {
+    return this._selectionBg
+  }
+
+  public get selectionFg(): RGBA | undefined {
+    return this._selectionFg
+  }
+
+  /** Sets the selection colours of renderables that set none of their own; `undefined` restores the inverted cells. */
+  public setSelectionColors(bg: ColorInput | undefined, fg: ColorInput | undefined): void {
+    this._selectionBg = bg === undefined ? undefined : RGBA.clone(parseColor(bg))
+    this._selectionFg = fg === undefined ? undefined : RGBA.clone(parseColor(fg))
+    if (!this._isDestroyed)
+      this.lib.contextSetSelectionColors(this.nativeSession.context, this._selectionBg, this._selectionFg)
+    this.requestRender()
+  }
+
   public toggleDebugOverlay(): void {
     const willBeEnabled = !this.debugOverlay.enabled
     this.configureDebugOverlay({ enabled: willBeEnabled })
@@ -4891,6 +4959,22 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     ) {
       throw new Error("Native scene resume requires completed suspension")
     }
+    // A stopped process gets no SIGWINCH (its shell owns the terminal, and `fg` sends only SIGCONT), and the runtime's
+    // stdout size stays stale until refreshed. Native resume reserves main-screen rows for the renderer's height, so a
+    // new terminal size, or else a size requested while suspended, applies first.
+    const stdout = this.stdout as NodeJS.WriteStream & { _refreshSize?: () => void }
+    const { columns, rows } = stdout
+    if (this._usesProcessStdout) stdout._refreshSize?.()
+    const resized = stdout.columns > 0 && stdout.rows > 0 && (stdout.columns !== columns || stdout.rows !== rows)
+    const size = resized ? { width: stdout.columns, height: stdout.rows } : this.pendingNativeResize
+    this.pendingNativeResize = null
+    this.pendingResizeSawDifferentSize = false
+    try {
+      if (size) this.resize(size.width, size.height)
+    } catch (error) {
+      // As for a live resize: a size the Session rejects is reported and dropped.
+      this.handleError(error)
+    }
     if (this.pendingSplitFooterTransition) {
       // Terminal setup requires clean native split state; retain the deferred work on the host.
       this.lib.sessionSplitControl(this.nativeSession.context, this.nativeSession.session, {
@@ -4954,12 +5038,12 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     this.forceFullRepaintRequested = true
     this.startKittyTransportPolling()
     this.nativeSession.startKittyFileProbe()
+    if (this.programResume) this.nativeSession.setProgramResume(this.programResumeToken(), this.programResume)
     this._controlState = this._previousControlState
     // Replies to batches written before suspension may still come; their batches keep their holds for one backstop.
     for (const batch of this.replyBatches) this.armReplyBackstop(batch)
     this.syncReplyContext(false)
     if (this.pixelResolutionRequeryPending) this.queryPixelResolution()
-    this.applyPendingNativeResize()
 
     if (
       this._previousControlState === RendererControlState.AUTO_STARTED ||
