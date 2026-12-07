@@ -25,7 +25,9 @@ export function resolveImageRenderProtocol(
   const configured = capabilities?.image_protocol ?? "auto"
   if (configured !== "auto") return configured === "sixel" && !hasResolution ? "blocks" : configured
   if (!capabilities || capabilities.multiplexer === "tmux") return "blocks"
-  if (capabilities.kitty_graphics) return "kitty"
+  // As in native Terminal.isXtermJs: xterm.js does not show Kitty images the way they are placed.
+  const xtermJs = capabilities.terminal?.from_xtversion && capabilities.terminal.name?.toLowerCase() === "xterm.js"
+  if (capabilities.kitty_graphics && !xtermJs) return "kitty"
   if (capabilities.sixel && hasResolution) return "sixel"
   return "blocks"
 }

@@ -667,6 +667,7 @@ pub const Session = struct {
         const value = self.renderer orelse return error.RendererNotAttached;
         const source = parent.renderer orelse return error.RendererNotAttached;
         value.terminal.caps = source.terminal.caps;
+        value.terminal.term_info = source.terminal.term_info;
         value.terminal.image_protocol = source.terminal.image_protocol;
         value.image_resolution = source.image_resolution;
         self.syncWidthMethod(value);

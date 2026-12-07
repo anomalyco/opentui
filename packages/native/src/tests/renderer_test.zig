@@ -189,10 +189,11 @@ test "renderer emits Sixel only with known pixel dimensions" {
     const image_handle: u32 = 1;
     test_renderer.renderer.terminal.caps.sixel = true;
     test_renderer.renderer.terminal.multiplexer = .none;
+    test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 2, .pixel_width = 6, .pixel_height = 3 };
 
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
-    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q") != null);
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q\"1;1;1;1#") != null);
     try std.testing.expectEqual(@as(u64, 1), test_renderer.renderer.sixelCacheMisses);
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
@@ -208,6 +209,24 @@ test "renderer emits Sixel only with known pixel dimensions" {
     test_renderer.renderer.getNextBuffer().popOpacity();
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expectEqual(@as(u64, 2), test_renderer.renderer.sixelCacheMisses);
+}
+
+// A Sixel never covers more than its cells, and loses under two pixels.
+test "fitPixels keeps a Sixel within its cells" {
+    for (8..25) |scale_eighths| for (20..61) |cell_device_pixels| {
+        const cell = cell_device_pixels * 8; // In pixels / scale_eighths, so it stays an integer.
+        for ([_]usize{ 24, 50, 80 }) |terminal| for (1..terminal + 1) |cells| {
+            const total = (terminal * cell + scale_eighths / 2) / scale_eighths;
+            const drawn = (cells * total + terminal / 2) / terminal;
+            const sent = CliRenderer.fitPixels(@intCast(drawn), @intCast(cells), @intCast(total), @intCast(terminal));
+            if (total % terminal == 0) {
+                try std.testing.expectEqual(drawn, sent);
+            } else {
+                try std.testing.expect(sent * scale_eighths <= cells * cell);
+                try std.testing.expect((sent + 2) * scale_eighths > cells * cell);
+            }
+        };
+    };
 }
 
 test "renderer separates translucent Sixel cache entries by cell geometry" {
@@ -544,6 +563,18 @@ test "renderer honors global image protocol override for auto placements" {
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1b_Ga=t") != null);
+
+    // In auto, xterm.js chooses what it would choose without Kitty graphics.
+    const terminal = &test_renderer.renderer.terminal;
+    terminal.image_protocol = .auto;
+    terminal.processCapabilityResponse("\x1bP>|xterm.js(6.1.0)\x1b\\");
+    for ([_]bool{ false, true }) |sixel| {
+        terminal.caps.sixel = sixel;
+        terminal.caps.kitty_graphics = false;
+        const without_kitty = test_renderer.renderer.resolveImageProtocol(.auto);
+        terminal.caps.kitty_graphics = true;
+        try std.testing.expectEqual(without_kitty, test_renderer.renderer.resolveImageProtocol(.auto));
+    }
 }
 
 test "renderer keeps unresolved Sixel fallback frames as no-ops" {
@@ -3111,12 +3142,13 @@ test "renderer - split scrollback emits native Sixel images when placement geome
     defer snapshot.deinit();
     try std.testing.expect(try snapshot.drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     _ = test_renderer.renderer.resetSplitScrollback(2, 2);
+    test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 3, .pixel_width = 6, .pixel_height = 5 };
 
     const result = test_renderer.commitSplit(snapshot, 1, false, true, 2, false);
     try std.testing.expectEqual(renderer.RenderStatus.rendered, result);
 
     const output = test_renderer.memory.lastWrite();
-    try std.testing.expect(std.mem.find(u8, output, "\x1bP0;1;0q") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1bP0;1;0q\"1;1;1;1#") != null);
     try std.testing.expect(std.mem.find(u8, output, ansi.ANSI.saveCursorState) != null);
     try std.testing.expect(std.mem.find(u8, output, ansi.ANSI.restoreCursorState) != null);
     try std.testing.expect(std.mem.find(u8, output, "█") == null);
