@@ -5,7 +5,7 @@ use core::ffi::c_void;
 
 /// FNV-1a 64-bit hash of the `opentui.h` these declarations were generated from.
 /// The build script rejects native artifacts whose header has a different hash.
-pub const OPENTUI_HEADER_FNV1A64: u64 = 0xc5a63b9a0c654658;
+pub const OPENTUI_HEADER_FNV1A64: u64 = 0x24f8bb196c3e6d30;
 
 pub type ot_status = i32;
 
@@ -381,6 +381,7 @@ pub const OT_EMBEDDED_TERMINAL_BUTTON_FIVE: i32 = 5;
 pub const OT_EMBEDDED_TERMINAL_BUTTON_SIX: i32 = 6;
 pub const OT_EMBEDDED_TERMINAL_BUTTON_SEVEN: i32 = 7;
 pub const OT_EMBEDDED_TERMINAL_INPUT_BYTES_MAX: u32 = 1048576;
+pub const OT_EMBEDDED_TERMINAL_DEFAULT_COLOR: u32 = 16777216;
 pub const OT_EMBEDDED_TERMINAL_INVALIDATE: u32 = 0;
 pub const OT_EMBEDDED_TERMINAL_SCROLL: u32 = 1;
 pub const OT_EMBEDDED_TERMINAL_CLEAR_SELECTION: u32 = 2;
@@ -4651,6 +4652,7 @@ unsafe extern "C" {
     pub fn ot_embedded_terminal_destroy(context: *mut ot_context, terminal: *const ot_handle) -> ot_status;
     pub fn ot_embedded_terminal_write(context: *mut ot_context, terminal: *const ot_handle, bytes: *const u8, byte_count: u32) -> ot_status;
     pub fn ot_embedded_terminal_resize(context: *mut ot_context, terminal: *const ot_handle, cols: u32, rows: u32) -> ot_status;
+    pub fn ot_embedded_terminal_set_default_colors(context: *mut ot_context, terminal: *const ot_handle, palette: *const u32, color_count: u32, foreground: u32, background: u32) -> ot_status;
     pub fn ot_embedded_terminal_command(context: *mut ot_context, terminal: *const ot_handle, command: u32, argument: i32) -> ot_status;
     pub fn ot_embedded_terminal_set_selection(context: *mut ot_context, terminal: *const ot_handle, start_x: u32, start_y: u32, end_x: u32, end_y: u32) -> ot_status;
     pub fn ot_embedded_terminal_get_selected_text(context: *mut ot_context, terminal: *const ot_handle, bytes: *mut u8, capacity: u32, out_count: *mut u32) -> ot_status;

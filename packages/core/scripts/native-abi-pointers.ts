@@ -58,6 +58,7 @@ export const nativePointerPolicies = {
   ot_embedded_terminal_destroy: { 0: context, 1: buffer },
   ot_embedded_terminal_write: { 0: context, 1: buffer, 2: empty },
   ot_embedded_terminal_resize: { 0: context, 1: buffer },
+  ot_embedded_terminal_set_default_colors: { 0: context, 1: buffer, 2: empty },
   ot_embedded_terminal_command: { 0: context, 1: buffer },
   ot_embedded_terminal_set_selection: { 0: context, 1: buffer },
   ot_embedded_terminal_get_selected_text: { 0: context, 1: buffer, 2: empty, 4: buffer },

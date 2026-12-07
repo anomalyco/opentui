@@ -56,6 +56,57 @@ describe("EmbeddedTerminalRenderable", () => {
     expect(setup.captureCharFrame()).toBe(first)
   })
 
+  test("renders configured defaults and restores them after child color resets", async () => {
+    const terminal = new EmbeddedTerminalRenderable(setup.renderer, { width: 20, height: 4 })
+    setup.renderer.root.add(terminal)
+    const sample = "\x1b[44mA\x1b[49;38;5;200mB\x1b[0mC"
+    const frameColors = async () => {
+      await setup.renderOnce()
+      const [indexedBg, indexedFg, defaults] = setup.captureSpans().lines[0]!.spans
+      return [indexedBg.bg, indexedFg.fg, defaults.fg, defaults.bg].map((color) => color.toInts().slice(0, 3))
+    }
+
+    terminal.write(sample)
+    const original = await frameColors()
+    const palette = Array<string | null>(201).fill(null)
+    palette[4] = "#112233"
+    palette[200] = "#334455"
+    terminal.setDefaultColors({ palette, defaultForeground: "#abcdef", defaultBackground: "#123456" })
+    expect(await frameColors()).toEqual([
+      [17, 34, 51],
+      [51, 68, 85],
+      [171, 205, 239],
+      [18, 52, 86],
+    ])
+
+    terminal.write("\x1b]4;4;#ff0000\x07\x1b]10;#00ff00\x07\x1b]11;#0000ff\x07")
+    palette[4] = "#445566"
+    terminal.setDefaultColors({ palette, defaultForeground: "#aabbcc", defaultBackground: "#778899" })
+    expect(await frameColors()).toEqual([
+      [255, 0, 0],
+      [51, 68, 85],
+      [0, 255, 0],
+      [0, 0, 255],
+    ])
+
+    terminal.write("\x1b]104;4\x07\x1b]110\x07\x1b]111\x07")
+    const updated = [
+      [68, 85, 102],
+      [51, 68, 85],
+      [170, 187, 204],
+      [119, 136, 153],
+    ]
+    expect(await frameColors()).toEqual(updated)
+
+    terminal.write("\x1b]4;4;#ff0000\x07\x1b[!p")
+    expect(await frameColors()).toEqual(updated)
+    terminal.write("\x1b]4;4;#ff0000\x07\x1bc" + sample)
+    expect(await frameColors()).toEqual(updated)
+
+    terminal.setDefaultColors({})
+    expect(await frameColors()).toEqual(original)
+  })
+
   test("toggles the pane background between the configured color and the terminal default", async () => {
     const terminal = new EmbeddedTerminalRenderable(setup.renderer, { width: 20, height: 4 })
     setup.renderer.root.add(terminal)

@@ -1873,6 +1873,12 @@ const EMBEDDED_TERMINAL_BUTTONS = new Map<string | undefined, number>([
   ["seven", nativeConstants.OT_EMBEDDED_TERMINAL_BUTTON_SEVEN],
 ])
 
+function embeddedTerminalDefaultColor(hex: string | null | undefined): number {
+  if (hex == null) return nativeConstants.OT_EMBEDDED_TERMINAL_DEFAULT_COLOR
+  if (!/^#[\da-f]{6}$/i.test(hex)) throw new RangeError("Embedded terminal default colors must use #RRGGBB")
+  return Number.parseInt(hex.slice(1), 16)
+}
+
 function embeddedTerminalDimension(value: number, name: string) {
   if (!Number.isInteger(value) || value < 1 || value > 0xffff) {
     throw new RangeError(`Embedded terminal ${name} must be an integer between 1 and 65535`)
@@ -4201,6 +4207,33 @@ export class FFIRenderLib {
     nativeResult(
       "ot_embedded_terminal_resize",
       this.opentui.symbols.ot_embedded_terminal_resize(pointer, handle, width, height),
+    )
+  }
+
+  public contextEmbeddedTerminalSetDefaultColors(
+    context: NativeContextHandle,
+    terminal: ContextEmbeddedTerminalHandle,
+    palette: readonly (string | null)[],
+    foreground: string | null | undefined,
+    background: string | null | undefined,
+  ): void {
+    this.getYogaHost().assertMutable()
+    const handle = encodeContextHandle(context, terminal)
+    if (palette.length > 256) throw new RangeError("Embedded terminal palette cannot exceed 256 colors")
+    const colors = Uint32Array.from(palette, embeddedTerminalDefaultColor)
+    const fg = embeddedTerminalDefaultColor(foreground)
+    const bg = embeddedTerminalDefaultColor(background)
+    const pointer = this.nativeContextPointer(context, "ot_embedded_terminal_set_default_colors")
+    nativeResult(
+      "ot_embedded_terminal_set_default_colors",
+      this.opentui.symbols.ot_embedded_terminal_set_default_colors(
+        pointer,
+        handle,
+        viewOrNull(colors),
+        colors.length,
+        fg,
+        bg,
+      ),
     )
   }
 

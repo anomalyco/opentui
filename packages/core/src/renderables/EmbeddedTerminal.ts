@@ -21,6 +21,12 @@ export interface EmbeddedTerminalOptions extends RenderableOptions<EmbeddedTermi
   selectable?: boolean
 }
 
+export interface EmbeddedTerminalDefaultColors {
+  palette?: readonly (string | null)[]
+  defaultForeground?: string | null
+  defaultBackground?: string | null
+}
+
 export type EmbeddedTerminalScreen = {
   text: string
   lines: string[]
@@ -165,6 +171,19 @@ export class EmbeddedTerminalRenderable extends Renderable {
     } finally {
       this.requestRender()
     }
+  }
+
+  /** Set the VT defaults from #RRGGBB colors or a renderer palette. Missing and null values use built-in defaults. */
+  public setDefaultColors(colors: EmbeddedTerminalDefaultColors): void {
+    if (!this.handle) return
+    this.lib.contextEmbeddedTerminalSetDefaultColors(
+      this.handle.context,
+      this.handle,
+      colors.palette ?? [],
+      colors.defaultForeground,
+      colors.defaultBackground,
+    )
+    this.requestRender()
   }
 
   public invalidate(): void {

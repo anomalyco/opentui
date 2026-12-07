@@ -2,6 +2,7 @@ const std = @import("std");
 const buffer = @import("../buffer.zig");
 const compositor = @import("compositor.zig");
 const ghostty = @import("ghostty.zig");
+const color = @import("../ghostty-vt.zig").vt.color;
 const log = @import("../logger.zig");
 
 pub const Error = error{
@@ -34,6 +35,16 @@ pub const Options = struct {
 const abi = @import("context_abi_c");
 
 pub const response_limit = abi.OT_EMBEDDED_TERMINAL_RESPONSE_BYTES_MAX;
+
+fn unpackDefaultColor(packed_color: u32) Error!?color.RGB {
+    if (packed_color == abi.OT_EMBEDDED_TERMINAL_DEFAULT_COLOR) return null;
+    if (packed_color > 0xffffff) return error.InvalidValue;
+    return .{
+        .r = @truncate(packed_color >> 16),
+        .g = @truncate(packed_color >> 8),
+        .b = @truncate(packed_color),
+    };
+}
 
 const StreamHandler = struct {
     base: ghostty.TerminalStream.Handler,
@@ -163,6 +174,22 @@ pub const EmbeddedTerminal = struct {
 
     pub fn invalidate(self: *EmbeddedTerminal) void {
         self.force_redraw = true;
+    }
+
+    pub fn setDefaultColors(self: *EmbeddedTerminal, palette: []const u32, foreground: u32, background: u32) Error!void {
+        var defaults = color.default;
+        if (palette.len > defaults.len) return error.InvalidValue;
+        for (palette, 0..) |packed_color, index| {
+            if (try unpackDefaultColor(packed_color)) |rgb| defaults[index] = rgb;
+        }
+        const fg = try unpackDefaultColor(foreground) orelse ghostty.RenderState.empty.colors.foreground;
+        const bg = try unpackDefaultColor(background) orelse ghostty.RenderState.empty.colors.background;
+
+        const colors = &self.terminal.colors;
+        try colors.palette.changeDefault(self.allocator, defaults);
+        colors.foreground.default = fg;
+        colors.background.default = bg;
+        self.terminal.flags.dirty.palette = true;
     }
 
     pub fn setTransparentBackground(self: *EmbeddedTerminal, transparent: bool) void {

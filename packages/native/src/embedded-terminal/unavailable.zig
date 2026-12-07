@@ -27,6 +27,9 @@ pub const EmbeddedTerminal = struct {
     pub fn resize(_: *EmbeddedTerminal, _: u16, _: u16) Error!void {
         return error.Unsupported;
     }
+    pub fn setDefaultColors(_: *EmbeddedTerminal, _: []const u32, _: u32, _: u32) Error!void {
+        return error.Unsupported;
+    }
     pub fn scroll(_: *EmbeddedTerminal, _: i32) void {}
     pub fn setSelection(_: *EmbeddedTerminal, _: anytype, _: anytype) Error!void {
         return error.Unsupported;
