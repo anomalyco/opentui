@@ -116,6 +116,19 @@ for (const [name, pair, algorithm] of [
   })
 }
 
+// RFC 4252 section 7: the answer to an offered key names the offered algorithm. ssh2's client ignores the name.
+test.each(["ssh-rsa", "rsa-sha2-256", "rsa-sha2-512"])("an RSA key offered as %s gets that answer", async (offered) => {
+  const key = utils.generateKeyPairSync("rsa", { bits: 2048 })
+  const answer = deferred<string>()
+  const authHandler = () => {
+    const { _protocol: protocol } = conns[0] as any
+    protocol._handlers.USERAUTH_PK_OK = (_: unknown, algorithm: string) => answer.resolve(algorithm)
+    protocol.authPK("alice", key.public, offered)
+  }
+  void connectResult({ publicKey: "any" }, { username: "alice", authHandler })
+  expect(await answer.promise).toBe(offered)
+})
+
 test("authorizedKeys allowlist (file path) is read from disk", async () => {
   const dir = tmpDir("ssh-authkeys-")
   const listed = genKey()
