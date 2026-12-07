@@ -63,6 +63,11 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
       if (!connected) return
       if (outcome.type === "reject") return ctx.reject(outcome.methods)
       if (outcome.type === "accept") identity = outcome.identity
+      // ssh2 reads an offered `rsa-sha2-256` or `rsa-sha2-512` as `ssh-rsa` plus a hash, and would answer `ssh-rsa`.
+      // The answer must name the offered algorithm (RFC 4252 section 7); OpenSSH 10.6 disconnects otherwise.
+      if (outcome.type === "acceptProbe" && ctx.method === "publickey" && ctx.hashAlgo) {
+        ctx.key.algo = ctx.hashAlgo.replace("sha", "rsa-sha2-")
+      }
       return ctx.accept()
     })
 
