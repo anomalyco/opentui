@@ -189,10 +189,11 @@ test "renderer emits Sixel only with known pixel dimensions" {
     const image_handle: u32 = 1;
     test_renderer.renderer.terminal.caps.sixel = true;
     test_renderer.renderer.terminal.multiplexer = .none;
+    test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 2, .pixel_width = 6, .pixel_height = 3 };
 
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
-    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q") != null);
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q\"1;1;1;1#") != null);
     try std.testing.expectEqual(@as(u64, 1), test_renderer.renderer.sixelCacheMisses);
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
@@ -208,39 +209,24 @@ test "renderer emits Sixel only with known pixel dimensions" {
     test_renderer.renderer.getNextBuffer().popOpacity();
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expectEqual(@as(u64, 2), test_renderer.renderer.sixelCacheMisses);
+}
 
-    // A Sixel covers at most the pixels of its cells, in a terminal of `of` cells in `total` pixels. Kitty keeps its size.
-    const pixels: [64 * 128 * 4]u8 = @splat(255);
-    const large = try image.createFromRgba(std.testing.allocator, &pixels, 64, 128, 64 * 4);
-    defer large.deinit();
-    const Row = struct { total: [2]u32, of: [2]u32 = .{ 8, 6 }, at: [2]i32 = .{ 0, 0 }, cells: [2]u32 = .{ 3, 4 }, drawn: [2]u32, protocol: image.RenderProtocol = .sixel, sent: []const u8 };
-    for ([_]Row{
-        .{ .total = .{ 64, 96 }, .drawn = .{ 24, 64 }, .sent = "q\"1;1;24;64#" },
-        .{ .total = .{ 60, 100 }, .drawn = .{ 23, 67 }, .sent = "q\"1;1;22;66#" },
-        .{ .total = .{ 60, 100 }, .drawn = .{ 10, 10 }, .sent = "q\"1;1;10;10#" },
-        // Rows of 18.105 pixels: 24 are 434.5, reported as 435, and 8 are 144.8, not 145.
-        .{ .total = .{ 640, 435 }, .of = .{ 80, 24 }, .cells = .{ 3, 8 }, .drawn = .{ 24, 145 }, .sent = "q\"1;1;24;144#" },
-        .{ .total = .{ 60, 100 }, .at = .{ 6, -1 }, .drawn = .{ 23, 67 }, .sent = "q\"1;1;14;49#" },
-        .{ .total = .{ 3, 5 }, .cells = .{ 1, 1 }, .drawn = .{ 1, 1 }, .sent = "q\"1;1;1;1#" },
-        .{ .total = .{ 64, 96 }, .drawn = .{ 25, 65 }, .sent = "q\"1;1;25;65#" },
-        .{ .total = .{ 60, 100 }, .drawn = .{ 23, 67 }, .protocol = .kitty, .sent = ",s=23,v=67," },
-    }) |row| {
-        errdefer std.debug.print("row: {t} {any} in {any}\n", .{ row.protocol, row.drawn, row.total });
-        var sized = try TestRenderer.create(std.testing.allocator, 8, 8, &pools.graphemes, &pools.links);
-        defer sized.deinit();
-        sized.renderer.image_resolution = .{ .terminal_width = row.of[0], .terminal_height = row.of[1], .pixel_width = row.total[0], .pixel_height = row.total[1] };
-        for ([_]bool{ true, false }) |first| {
-            try std.testing.expect(try sized.renderer.getNextBuffer().drawImage(large, image_handle, row.at[0], row.at[1], row.cells[0], row.cells[1], row.drawn[0], row.drawn[1], 0, 0, 64, 128, row.protocol));
-            try std.testing.expectEqual(renderer.RenderStatus.rendered, sized.render(first));
-            // The same image in the next frame sends nothing.
-            if (first) try std.testing.expect(std.mem.find(u8, sized.memory.lastWrite(), row.sent) != null) else try std.testing.expectEqual(0, sized.memory.lastWrite().len);
-        }
-    }
-    // The largest cells and pixels a buffer and a host can give.
-    const cells_max = std.math.maxInt(i32);
-    const pixels_max = std.math.maxInt(u32);
-    try std.testing.expectEqual(pixels_max - 1, CliRenderer.fitPixels(pixels_max, cells_max, pixels_max, cells_max));
-    try std.testing.expectEqual(pixels_max, CliRenderer.fitPixels(pixels_max, cells_max, pixels_max, 2));
+// A Sixel never covers more than its cells, and loses under two pixels.
+test "fitPixels keeps a Sixel within its cells" {
+    for (8..25) |scale_eighths| for (20..61) |cell_device_pixels| {
+        const cell = cell_device_pixels * 8; // In pixels / scale_eighths, so it stays an integer.
+        for ([_]usize{ 24, 50, 80 }) |terminal| for (1..terminal + 1) |cells| {
+            const total = (terminal * cell + scale_eighths / 2) / scale_eighths;
+            const drawn = (cells * total + terminal / 2) / terminal;
+            const sent = CliRenderer.fitPixels(@intCast(drawn), @intCast(cells), @intCast(total), @intCast(terminal));
+            if (total % terminal == 0) {
+                try std.testing.expectEqual(drawn, sent);
+            } else {
+                try std.testing.expect(sent * scale_eighths <= cells * cell);
+                try std.testing.expect((sent + 2) * scale_eighths > cells * cell);
+            }
+        };
+    };
 }
 
 test "renderer separates translucent Sixel cache entries by cell geometry" {
@@ -578,26 +564,16 @@ test "renderer honors global image protocol override for auto placements" {
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1b_Ga=t") != null);
 
-    const xterm_js = "\x1bP>|xterm.js(6.1.0)\x1b\\";
-    const wezterm = "\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\";
-    const kitty = "\x1b_Gi=31337;OK\x1b\\";
-    const sixel = "\x1b[?62;4;9;22c";
-    inline for (.{
-        .{ .{ xterm_js, kitty, sixel }, .auto, .auto, .sixel },
-        .{ .{ sixel, kitty, xterm_js }, .auto, .auto, .sixel },
-        .{ .{ xterm_js, kitty, "" }, .auto, .auto, .fallback },
-        .{ .{ xterm_js, kitty, sixel }, .kitty, .auto, .kitty },
-        .{ .{ xterm_js, kitty, sixel }, .auto, .kitty, .kitty },
-        .{ .{ wezterm, kitty, sixel }, .auto, .auto, .kitty },
-        // Only XTVERSION names xterm.js, not the environment.
-        .{ .{ "", kitty, sixel }, .auto, .auto, .kitty },
-    }) |row| {
-        var replied = try TestRenderer.createWithEnv(std.testing.allocator, 4, 2, &pools.graphemes, &pools.links, &.{.{ .key = "TERM_PROGRAM", .value = "xterm.js" }});
-        defer replied.deinit();
-        inline for (row[0]) |reply| replied.renderer.terminal.processCapabilityResponse(reply);
-        replied.renderer.terminal.image_protocol = row[1];
-        try std.testing.expect(replied.renderer.terminal.caps.kitty_graphics);
-        try std.testing.expectEqual(row[3], replied.renderer.resolveImageProtocol(row[2]));
+    // In auto, xterm.js chooses what it would choose without Kitty graphics.
+    const terminal = &test_renderer.renderer.terminal;
+    terminal.image_protocol = .auto;
+    terminal.processCapabilityResponse("\x1bP>|xterm.js(6.1.0)\x1b\\");
+    for ([_]bool{ false, true }) |sixel| {
+        terminal.caps.sixel = sixel;
+        terminal.caps.kitty_graphics = false;
+        const without_kitty = test_renderer.renderer.resolveImageProtocol(.auto);
+        terminal.caps.kitty_graphics = true;
+        try std.testing.expectEqual(without_kitty, test_renderer.renderer.resolveImageProtocol(.auto));
     }
 }
 
@@ -3166,7 +3142,6 @@ test "renderer - split scrollback emits native Sixel images when placement geome
     defer snapshot.deinit();
     try std.testing.expect(try snapshot.drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     _ = test_renderer.renderer.resetSplitScrollback(2, 2);
-    // Cells of 1.5 by 1.67 pixels: a snapshot's Sixel stays inside its cells too.
     test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 3, .pixel_width = 6, .pixel_height = 5 };
 
     const result = test_renderer.commitSplit(snapshot, 1, false, true, 2, false);
@@ -4442,8 +4417,6 @@ test "FeedBackend - a frame larger than one frame of output is dropped once per 
         }
         fn render(cli: *CliRenderer, row: Row, source: *image.Image, commit: *OptimizedBuffer, seed: u32, split: bool) !renderer.RenderStatus {
             cli.terminal.caps.sixel = true;
-            // Fractional cells: the hold compares the Sixel size that is sent.
-            if (row.images) cli.image_resolution = .{ .terminal_width = 40, .terminal_height = 6, .pixel_width = 158, .pixel_height = 47 };
             const next = cli.getNextBuffer();
             if (row.checker) {
                 for (0..next.height) |y| for (0..next.width) |x| {

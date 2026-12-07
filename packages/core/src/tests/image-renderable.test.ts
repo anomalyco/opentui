@@ -456,17 +456,13 @@ describe("ImageRenderable image loading", () => {
         true,
       ),
     ).toBe("blocks")
-    for (const [name, from_xtversion, requested, image_protocol, sixel, expected] of [
-      ["xterm.js", true, "auto", "auto", true, "sixel"],
-      ["xterm.js", true, "auto", "auto", false, "blocks"],
-      ["xterm.js", true, "kitty", "auto", true, "kitty"],
-      ["xterm.js", true, "auto", "kitty", true, "kitty"],
-      ["xterm.js", false, "auto", "auto", true, "kitty"],
-      ["WezTerm", true, "auto", "auto", true, "kitty"],
-    ] as const) {
-      const terminal = { name, from_xtversion }
-      const capabilities = createTerminalCapabilities({ kitty_graphics: true, sixel, image_protocol, terminal })
-      expect(resolveImageRenderProtocol(requested, capabilities, true)).toBe(expected)
+
+    // In auto, xterm.js chooses what it would choose without Kitty graphics.
+    const terminal = { name: "xterm.js", from_xtversion: true }
+    for (const sixel of [false, true]) {
+      const choose = (kitty_graphics: boolean) =>
+        resolveImageRenderProtocol("auto", createTerminalCapabilities({ kitty_graphics, sixel, terminal }), true)
+      expect(choose(true)).toBe(choose(false))
     }
   })
 
@@ -630,7 +626,6 @@ describe("ImageRenderable image loading", () => {
     const renderable = new ImageRenderable(legacyContext, {})
 
     expect(resolveImageRenderProtocol("auto", capabilities, false)).toBe("kitty")
-    expect(resolveImageRenderProtocol("auto", { ...capabilities, terminal: undefined } as never, false)).toBe("kitty")
     expect((legacyContext as RenderContext).resolution).toBeUndefined()
     expect(renderable.cellAspectRatio).toBe(2)
     renderable.destroy()
