@@ -158,9 +158,11 @@ library that does not load, a display that does not connect, or a compositor wit
 Windows uses the Win32 clipboard API and does not invoke PowerShell. macOS uses native pasteboard and image APIs and
 does not invoke `pbcopy` or `pbpaste`.
 
-On Windows Subsystem for Linux (WSL), the standard clipboard supports reads and text writes through the available
-display backend. Primary-selection operations and host clear operations return `unsupported`. WSLg can offer BMP image
-data, which OpenTUI converts to PNG for an `image/png` request.
+On Windows Subsystem for Linux (WSL), the standard clipboard supports reads through the available display backend.
+A host text write returns `unsupported` unless the compositor has data-control, which WSLg lacks, because an X11 write
+can crash WSLg; `best-available` and `all-available` then copy through the terminal. Primary-selection operations and
+host clear operations return `unsupported`. WSLg can offer BMP image data, which OpenTUI converts to PNG for an
+`image/png` request.
 
 ## Writing text
 
