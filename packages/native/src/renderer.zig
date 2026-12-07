@@ -1003,6 +1003,8 @@ pub const CliRenderer = struct {
         // The overlay is part of the frame that the hold compares.
         const paint_footer = if (split) |options| options.paint_footer else true;
         if (paint_footer) self.renderDebugOverlay();
+        // Before the hold's hash, the dirty checks and the Sixel cache, so all of them see the size that is sent.
+        self.fitSixelPlacements(self.nextRenderBuffer);
         if (self.dropped_content) |content| {
             if (holds and frameContentHash(self.nextRenderBuffer) == content.hash) {
                 self.clearSkippedFrameState();
@@ -1296,6 +1298,7 @@ pub const CliRenderer = struct {
     ) !SnapshotImageState {
         const placements = snapshot.image_placements.items;
         if (placements.len == 0) return .{};
+        self.fitSixelPlacements(snapshot);
         const protocol = self.nextPlacementProtocol(placements[0]);
         for (placements, 0..) |placement, index| {
             if (self.nextPlacementProtocol(placement) != protocol) {
@@ -1785,9 +1788,30 @@ pub const CliRenderer = struct {
         // Multiplexers need pane-aware placeholder/native graphics handling.
         if (self.terminal.isInTmux()) return .fallback;
         const caps = self.terminal.getCapabilities();
-        if (caps.kitty_graphics) return .kitty;
+        if (caps.kitty_graphics and !self.terminal.isXtermJs()) return .kitty;
         if (caps.sixel) return .sixel;
         return .fallback;
+    }
+
+    /// Fits each Sixel to the pixels its cells cover. Sixel pixels belong to cells, so a Sixel that spills past its own
+    /// cells leaves pixels behind when it moves or goes. Kitty scales to the cells itself.
+    fn fitSixelPlacements(self: *CliRenderer, target: *OptimizedBuffer) void {
+        const resolution = self.image_resolution;
+        for (target.image_placements.items) |*placement| {
+            if (self.resolveImageProtocol(placement.protocol) != .sixel) continue;
+            placement.pixel_width = fitPixels(placement.pixel_width, placement.width, resolution.pixel_width, resolution.terminal_width);
+            placement.pixel_height = fitPixels(placement.pixel_height, placement.height, resolution.pixel_height, resolution.terminal_height);
+        }
+    }
+
+    /// A total that divides evenly is taken as whole-pixel cells, where `pixels` is already exact; it also stays when the
+    /// terminal's size is unknown. Any other total may be rounded up by half a pixel, so fractional cells are sure to
+    /// cover only their share of `total_pixels - 1/2`. That loses less than `1 + cells / total_cells` pixels, and
+    /// nothing when the total is whole-pixel cells and leftover pixels, as xterm reports.
+    /// Cells fit an i32, as buffer sizes do, so the product fits.
+    pub fn fitPixels(pixels: u32, cells: u32, total_pixels: u32, total_cells: u32) u32 {
+        if (total_cells == 0 or total_pixels % total_cells == 0) return pixels;
+        return @intCast(@min(pixels, @max(1, @as(u64, cells) * (2 * @as(u64, total_pixels) - 1) / (2 * @as(u64, total_cells)))));
     }
 
     fn hasCommittedProtocol(self: *CliRenderer, protocol: ImageProtocol) bool {

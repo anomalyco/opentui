@@ -456,6 +456,18 @@ describe("ImageRenderable image loading", () => {
         true,
       ),
     ).toBe("blocks")
+    for (const [name, from_xtversion, requested, image_protocol, sixel, expected] of [
+      ["xterm.js", true, "auto", "auto", true, "sixel"],
+      ["xterm.js", true, "auto", "auto", false, "blocks"],
+      ["xterm.js", true, "kitty", "auto", true, "kitty"],
+      ["xterm.js", true, "auto", "kitty", true, "kitty"],
+      ["xterm.js", false, "auto", "auto", true, "kitty"],
+      ["WezTerm", true, "auto", "auto", true, "kitty"],
+    ] as const) {
+      const terminal = { name, from_xtversion }
+      const capabilities = createTerminalCapabilities({ kitty_graphics: true, sixel, image_protocol, terminal })
+      expect(resolveImageRenderProtocol(requested, capabilities, true)).toBe(expected)
+    }
   })
 
   test("renders Kitty and Sixel bytes through custom output", async () => {
@@ -618,6 +630,7 @@ describe("ImageRenderable image loading", () => {
     const renderable = new ImageRenderable(legacyContext, {})
 
     expect(resolveImageRenderProtocol("auto", capabilities, false)).toBe("kitty")
+    expect(resolveImageRenderProtocol("auto", { ...capabilities, terminal: undefined } as never, false)).toBe("kitty")
     expect((legacyContext as RenderContext).resolution).toBeUndefined()
     expect(renderable.cellAspectRatio).toBe(2)
     renderable.destroy()

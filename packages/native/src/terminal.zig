@@ -1960,6 +1960,12 @@ pub fn isXtversionZellij(self: *Terminal) bool {
     return self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "Zellij");
 }
 
+/// xterm.js, which VS Code's terminal uses. Its Kitty graphics hide a negative z behind the background, drop an image
+/// when its cells are written, and free the upload with a deleted placement, so images don't choose them by default.
+pub fn isXtermJs(self: *Terminal) bool {
+    return self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "xterm.js");
+}
+
 pub fn isInTmux(self: *Terminal) bool {
     return self.multiplexer == .tmux;
 }

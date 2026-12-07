@@ -97,6 +97,8 @@ Sizing uses terminal pixel resolution when available and a 2:1 cell-height fallb
 | `sixel`    | Force Sixel. Falls back to blocks without terminal pixel resolution |
 | `blocks`   | Portable Unicode quadrant-block rendering                           |
 
+In terminals built on xterm.js, such as VS Code's, `auto` skips Kitty, because xterm.js does not show Kitty images the way OpenTUI places them.
+
 The `blocks` protocol renders generated RGBA pixels as terminal cells:
 
 ```text terminal=image-blocks
