@@ -12,6 +12,8 @@ declare module "ssh2" {
   interface Connection {
     /** Calls `setNoDelay()` on the underlying socket. Documented by ssh2; omitted by @types/ssh2. */
     setNoDelay(noDelay?: boolean): this
+    /** Private in ssh2. */
+    _sock: import("node:net").Socket
   }
 
   interface ServerChannel {

@@ -34,7 +34,7 @@ function testClient(setNoDelay: (this: EventEmitter, enabled: boolean) => void =
   const client = Object.assign(new EventEmitter(), {
     setNoDelay,
     end: () => void calls.end++,
-    _sock: { destroy: () => void calls.destroy++ },
+    _sock: Object.assign(new TestChannel(), { destroy: () => void calls.destroy++ }),
   }) as unknown as Connection
   return { client, calls }
 }
@@ -216,6 +216,23 @@ test("per-connection and global limits reject before accepting a shell", async (
   expect(requestShell(connect())).toEqual({ accepted: 0, rejected: 1 })
 
   await handler.closeAll()
+})
+
+test("only before login, a client that leaves answers unread is not read from until it catches up", async () => {
+  for (const state of ["connected", "ending", "logged in"]) {
+    const { client } = testClient()
+    const socket = client._sock as unknown as TestChannel
+    testHandler().onConnection(client, clientInfo)
+    if (state === "logged in") client.emit("ready")
+    socket.hold()
+    socket.write(Buffer.alloc(1 << 20))
+    if (state === "ending") socket.end()
+    socket.emit("data")
+    expect(socket.isPaused()).toBe(state !== "logged in")
+    client.emit("ready")
+    socket.release()
+    await waitFor(() => !socket.isPaused(), 1000)
+  }
 })
 
 const wide = "é".repeat(CLIENT_ENV_VALUE_BYTES_MAX / 2)
