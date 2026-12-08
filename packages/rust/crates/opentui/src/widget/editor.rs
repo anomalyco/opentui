@@ -178,7 +178,7 @@ macro_rules! editor_methods {
 
         /// The longest text it may hold: in UTF-16 code units for an `Input`, as Core counts `maxLength`, 1000 by
         /// default; in characters (Unicode scalar values) for a `Textarea`, unlimited by default. Longer text is cut
-        /// to fit, leaving out a character that does not fit whole.
+        /// to fit, leaving out a grapheme cluster that does not fit whole.
         pub fn max_length(&self, max: usize) -> Self {
             self.0.max_length.set(max);
             let text = self.0.text();
