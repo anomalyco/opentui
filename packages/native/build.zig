@@ -454,6 +454,10 @@ fn addNativeAudioDependencies(
             module.linkSystemLibrary("pthread", .{});
             module.linkSystemLibrary("m", .{});
         },
+        .freebsd => {
+            module.linkSystemLibrary("pthread", .{});
+            module.linkSystemLibrary("m", .{});
+        },
         else => {},
     }
 }
@@ -485,6 +489,7 @@ fn ghosttyVtAvailable(target: std.Build.ResolvedTarget) bool {
         .linux => target.result.abi.isMusl() or target.result.abi == .gnu,
         .macos => true,
         .windows => target.result.abi == .gnu,
+        .freebsd => true,
         else => false,
     };
 }
@@ -890,8 +895,9 @@ fn buildNativeTarget(
         }
     }
 
-    std.debug.print("No matching supported target for native platform ({s}-{s})\n", .{ native_arch, native_os });
-    return error.UnsupportedNativeTarget;
+    // A host without a published package, such as FreeBSD, builds as a custom target named after it.
+    const host = try std.fmt.allocPrint(b.allocator, "{s}-{s}", .{ native_arch, native_os });
+    try buildSingleTarget(b, host, optimize, build_options, macos_sdk_path);
 }
 
 fn buildSingleTarget(
