@@ -84,7 +84,7 @@ jobs:
       - name: Build custom target without Ghostty VT
         if: steps.bottle.outputs.cache-hit != 'true'
         working-directory: packages/native
-        run: zig build -Dlibrary-target=x86_64-freebsd -Doptimize=ReleaseFast
+        run: zig build -Dlibrary-target=riscv64-linux-musl -Doptimize=ReleaseFast
 
       - name: Save native bottle
         if: steps.bottle.outputs.cache-hit != 'true'
