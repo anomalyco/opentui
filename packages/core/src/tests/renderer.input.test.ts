@@ -101,7 +101,7 @@ async function createRoutingRenderer(): Promise<{
   return { renderer, renderOnce, resize, clock }
 }
 
-async function createThemeQueryRenderer(): Promise<{
+async function createThemeQueryRenderer(beforeSetup?: (renderer: TestRenderer, clock: ManualClock) => void): Promise<{
   renderer: TestRenderer
   captureQueries: () => Promise<string[]>
   clock: ManualClock
@@ -117,6 +117,7 @@ async function createThemeQueryRenderer(): Promise<{
     forwardEnvKeys: [],
   })
   themeQueryRenderer = renderer
+  beforeSetup?.(renderer, clock)
   await renderer.setupTerminal()
   await renderer.nativeScene!.driver.idle()
   stdout.clear()
@@ -1779,7 +1780,14 @@ test("OSC 11 alone sets theme mode, also after the startup window", () => {
 })
 
 test("CSI 997 does not set theme mode directly and triggers an OSC refresh query", async () => {
-  const { renderer, captureQueries, clock } = await createThemeQueryRenderer()
+  const keys: string[] = []
+  const { renderer, captureQueries, clock } = await createThemeQueryRenderer((renderer, clock) => {
+    // Before setup the terminal rejects the query: the keys after it arrive, and the refresh ends at its timeout.
+    renderer.keyInput.on("keypress", (key) => keys.push(key.name))
+    renderer.stdin.emit("data", Buffer.from("\x1b[?997;1na"))
+    advanceClock(clock, 300)
+  })
+  expect(keys).toEqual(["a"])
   const themeModes: string[] = []
   renderer.on("theme_mode", (mode) => {
     themeModes.push(mode)
