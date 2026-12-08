@@ -1472,7 +1472,6 @@ test "writeClipboard - generates basic OSC52 sequence" {
     try term.writeClipboard(&writer, .clipboard, "hello");
 
     const output = writer.getWritten();
-    // Should be: ESC]52;c;aGVsbG8=BEL
     try testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x07", output);
 }
 
@@ -1858,11 +1857,7 @@ test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query,
             writer.reset();
             try testing.expect(try term.writeNotification(testing.allocator, &writer, case[1], null));
             const sent = if (row.mux == .screen) case[3] orelse case[2] else case[2];
-            const end = switch (row.mux) {
-                .screen => "\x07",
-                .tmux => "\x1b\x1b\\",
-                else => "\x1b\\",
-            };
+            const end = if (row.mux == .screen) "\x07" else if (row.mux == .tmux) "\x1b\x1b\\" else "\x1b\\";
             const body = try std.mem.concat(testing.allocator, u8, &.{ sent, end });
             defer testing.allocator.free(body);
             const notification = try std.mem.replaceOwned(u8, testing.allocator, row.clipboard, "52;c;dGVzdA==\x07", body);
