@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { createTestRenderer, type TestRendererSetup } from "../testing/test-renderer.js"
 import { KeyEvent } from "../lib/KeyHandler.js"
 import { parseKeypress, terminalNamedSingleStrokeKeys } from "../lib/parse.keypress.js"
-import { RGBA } from "../lib/RGBA.js"
+import { RGBA, rgbToHex } from "../lib/RGBA.js"
 import { resolveRenderLib } from "../zig.js"
 import { nativeSymbols, withStubbedSymbols } from "../tests/native-symbol-stubs.js"
 import { EmbeddedTerminalRenderable } from "./EmbeddedTerminal.js"
@@ -56,55 +56,42 @@ describe("EmbeddedTerminalRenderable", () => {
     expect(setup.captureCharFrame()).toBe(first)
   })
 
-  test("renders configured defaults and restores them after child color resets", async () => {
+  test("paints configured defaults where the child sets no color, and each child reset returns to them", async () => {
     const terminal = new EmbeddedTerminalRenderable(setup.renderer, { width: 20, height: 4 })
     setup.renderer.root.add(terminal)
-    const sample = "\x1b[44mA\x1b[49;38;5;200mB\x1b[0mC"
-    const frameColors = async () => {
+    // Palette 4 as background, palette 200 as foreground, then the default foreground and background.
+    const paint = async (bytes = "") => {
+      terminal.write(`${bytes}\x1b[H\x1b[44mA\x1b[49;38;5;200mB\x1b[0mC`)
       await setup.renderOnce()
-      const [indexedBg, indexedFg, defaults] = setup.captureSpans().lines[0]!.spans
-      return [indexedBg.bg, indexedFg.fg, defaults.fg, defaults.bg].map((color) => color.toInts().slice(0, 3))
+      const [indexedBg, indexedFg, plain] = setup.captureSpans().lines[0]!.spans
+      return [indexedBg.bg, indexedFg.fg, plain.fg, plain.bg].map(rgbToHex)
     }
-
-    terminal.write(sample)
-    const original = await frameColors()
-    const palette = Array<string | null>(201).fill(null)
-    palette[4] = "#112233"
-    palette[200] = "#334455"
-    terminal.setDefaultColors({ palette, defaultForeground: "#abcdef", defaultBackground: "#123456" })
-    expect(await frameColors()).toEqual([
-      [17, 34, 51],
-      [51, 68, 85],
-      [171, 205, 239],
-      [18, 52, 86],
-    ])
-
-    terminal.write("\x1b]4;4;#ff0000\x07\x1b]10;#00ff00\x07\x1b]11;#0000ff\x07")
-    palette[4] = "#445566"
-    terminal.setDefaultColors({ palette, defaultForeground: "#aabbcc", defaultBackground: "#778899" })
-    expect(await frameColors()).toEqual([
-      [255, 0, 0],
-      [51, 68, 85],
-      [0, 255, 0],
-      [0, 0, 255],
-    ])
-
-    terminal.write("\x1b]104;4\x07\x1b]110\x07\x1b]111\x07")
-    const updated = [
-      [68, 85, 102],
-      [51, 68, 85],
-      [170, 187, 204],
-      [119, 136, 153],
-    ]
-    expect(await frameColors()).toEqual(updated)
-
-    terminal.write("\x1b]4;4;#ff0000\x07\x1b[!p")
-    expect(await frameColors()).toEqual(updated)
-    terminal.write("\x1b]4;4;#ff0000\x07\x1bc" + sample)
-    expect(await frameColors()).toEqual(updated)
-
+    const builtin = await paint()
+    const defaults = ["#112233", "#334455", "#abcdef", "#123456"]
+    const configure = () => {
+      const palette = Array<string | null>(201).fill(null)
+      ;[palette[4], palette[200]] = defaults
+      terminal.setDefaultColors({ palette, defaultForeground: defaults[2], defaultBackground: defaults[3] })
+    }
+    configure()
+    expect(await paint()).toEqual(defaults)
+    // A child's colors stay when the defaults change, and the child's reset returns to the new defaults.
+    const red = "\x1b]4;4;#ff0000\x07"
+    const own = red + "\x1b]10;#00ff00\x07\x1b]11;#0000ff\x07"
+    for (const [child, reset] of [
+      [own, "\x1b]104\x07\x1b]110\x07\x1b]111\x07"],
+      [red, "\x1b[!p"],
+      [red, "\x1bc"],
+    ]) {
+      terminal.write(child)
+      defaults.reverse()
+      configure()
+      const kept = child === own ? ["#00ff00", "#0000ff"] : defaults.slice(2)
+      expect(await paint()).toEqual(["#ff0000", defaults[1], ...kept])
+      expect(await paint(reset)).toEqual(defaults)
+    }
     terminal.setDefaultColors({})
-    expect(await frameColors()).toEqual(original)
+    expect(await paint()).toEqual(builtin)
   })
 
   test("toggles the pane background between the configured color and the terminal default", async () => {
