@@ -790,6 +790,13 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
             }
         }
     }
+    // The explicit override configures the app, so it applies in a remote session too and wins over every heuristic.
+    if (env_map.get("FORCE_HYPERLINK")) |value| {
+        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
+    }
+    defer if (self.hyperlinks_override) |enabled| {
+        self.caps.hyperlinks = enabled;
+    };
     if (remote_env) return;
 
     if (env_map.get("TERM")) |term| {
@@ -924,13 +931,6 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
             self.caps.hyperlinks = true;
             self.host_env_hyperlinks = true;
         }
-    }
-
-    if (env_map.get("FORCE_HYPERLINK")) |value| {
-        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
-    }
-    if (self.hyperlinks_override) |enabled| {
-        self.caps.hyperlinks = enabled;
     }
 
     if (!self.caps.osc52 and !self.term_info.from_xtversion) {
