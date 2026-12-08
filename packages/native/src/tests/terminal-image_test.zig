@@ -717,6 +717,49 @@ test "kitty tmux passthrough wraps placement and delete frames" {
     try std.testing.expect(std.mem.find(u8, output.written(), "p=") == null);
 }
 
+test "kitty virtual placement and placeholder cell encoding" {
+    const kitty_diacritics = @import("../kitty-diacritics.zig");
+    try std.testing.expectEqual(@as(usize, 297), kitty_diacritics.table.len);
+    try std.testing.expect(std.sort.isSorted(u21, &kitty_diacritics.table, {}, struct {
+        fn lessThan(_: void, lhs: u21, rhs: u21) bool {
+            return lhs < rhs;
+        }
+    }.lessThan));
+
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    try terminal_image.writeKittyVirtualPlacement(&output.writer, 5, 6, 3, 4, true);
+    try std.testing.expectEqualStrings("\x1bPtmux;\x1b\x1b_Ga=p,U=1,i=5,p=6,c=3,r=4,q=2\x1b\x1b\\\x1b\\", output.written());
+
+    output.clearRetainingCapacity();
+    try terminal_image.writeKittyVirtualPlacement(&output.writer, 5, 6, 3, 4, false);
+    try std.testing.expectEqualStrings("\x1b_Ga=p,U=1,i=5,p=6,c=3,r=4,q=2\x1b\\", output.written());
+
+    // 24-bit image ID encodes into foreground RGB and omits the 3rd diacritic.
+    output.clearRetainingCapacity();
+    try terminal_image.writeKittyPlaceholderFg(&output.writer, 0x0012_3456);
+    try terminal_image.writeKittyPlaceholderGlyph(&output.writer, 0x0012_3456, 0, 1);
+    try std.testing.expectEqualStrings("\x1b[38;2;18;52;86m\u{10EEEE}\u{0305}\u{030D}", output.written());
+
+    // 32-bit image ID appends its MSB via the 3rd diacritic.
+    output.clearRetainingCapacity();
+    const id32: u32 = (2 << 24) | 42;
+    try terminal_image.writeKittyPlaceholderFg(&output.writer, id32);
+    try terminal_image.writeKittyPlaceholderGlyph(&output.writer, id32, 1, 0);
+    try std.testing.expectEqualStrings("\x1b[38;2;0;0;42m\u{10EEEE}\u{030D}\u{0305}\u{030E}", output.written());
+
+    // Row or column >= 297 has no diacritic encoding.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        terminal_image.writeKittyPlaceholderGlyph(&output.writer, id32, 0, 297),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        terminal_image.writeKittyPlaceholderGlyph(&output.writer, 42, 297, 0),
+    );
+}
+
 test "sixel tmux passthrough wraps the framed payload" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();

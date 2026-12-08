@@ -1,5 +1,6 @@
 const std = @import("std");
 const gp = @import("grapheme.zig");
+const kitty_diacritics = @import("kitty-diacritics.zig");
 const native_image = @import("image.zig");
 const base64Encode = @import("utils.zig").base64Encode;
 const tmuxDcsStart = @import("ansi.zig").ANSI.tmuxDcsStart;
@@ -10,6 +11,7 @@ pub const KittyPixelFormat = enum { auto, rgb, rgba };
 pub const KittyEncoding = enum(u32) { raw, zlib, png, file };
 // Bound optional preparation independently of the image decoder's limits.
 pub const KITTY_PREPARE_BYTES_MAX = 64 * 1024 * 1024;
+pub const KITTY_PLACEHOLDER_MAX_CELLS = kitty_diacritics.table.len;
 
 pub fn kittyPayloadSize(image: *native_image.Image) !usize {
     if (image.encoded_png) |png| return png.len;
@@ -231,6 +233,43 @@ pub fn writeKittyPlacementAtCursor(
     if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
     try writer.print("a=p,i={d},p={d},c={d},r={d},C=1,z={d},q=2", .{ id, placement_id, width, height, z });
     if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
+}
+
+pub fn writeKittyVirtualPlacement(
+    writer: anytype,
+    id: u32,
+    placement_id: u32,
+    width: u32,
+    height: u32,
+    tmux: bool,
+) !void {
+    if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
+    try writer.print("a=p,U=1,i={d},p={d},c={d},r={d},q=2", .{ id, placement_id, width, height });
+    if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
+}
+
+pub fn writeKittyPlaceholderFg(writer: anytype, image_id: u32) !void {
+    try writer.print("\x1b[38;2;{d};{d};{d}m", .{
+        (image_id >> 16) & 0xff,
+        (image_id >> 8) & 0xff,
+        image_id & 0xff,
+    });
+}
+
+pub fn writeKittyPlaceholderGlyph(writer: anytype, image_id: u32, row: u32, col: u32) !void {
+    if (row >= KITTY_PLACEHOLDER_MAX_CELLS or col >= KITTY_PLACEHOLDER_MAX_CELLS) return error.InvalidArgument;
+    const high = (image_id >> 24) & 0xff;
+    const cps = [4]u21{
+        kitty_diacritics.placeholder,
+        kitty_diacritics.table[row],
+        kitty_diacritics.table[col],
+        kitty_diacritics.table[high],
+    };
+    var encoded: [4]u8 = undefined;
+    for (cps[0..if (high != 0) 4 else 3]) |cp| {
+        const len = std.unicode.utf8Encode(cp, &encoded) catch unreachable;
+        try writer.writeAll(encoded[0..len]);
+    }
 }
 
 pub fn writeKittyDelete(writer: anytype, id: u32, placement_id: ?u32, free_image: bool, tmux: bool) !void {
