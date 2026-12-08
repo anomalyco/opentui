@@ -3047,6 +3047,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
         left: 0,
         top: 0,
         height: 1,
+        fg: RGBA.defaultForeground(),
       })
       snapshotRoot.add(snapshotRenderable)
       for (const { line, cells, trailingNewline, endsRow } of rows) {
