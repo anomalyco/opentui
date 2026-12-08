@@ -258,7 +258,7 @@ const Sticky = struct {
             .to, .by => |value| {
                 target[self.axis] = value;
                 _ = try self.f.owner.sceneScrollTo(self.box, target, .{ op == .by, op == .by }, false);
-                self.model.scroll(if (op == .by) self.model.offset + value else value);
+                if (op != .by or value != 0) self.model.scroll(if (op == .by) self.model.offset + value else value);
             },
             .ask => |value| {
                 const solves = value.rows != self.rows.items.len;
