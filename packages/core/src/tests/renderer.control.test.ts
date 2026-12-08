@@ -2,10 +2,10 @@ import { test, expect, beforeEach, afterEach, spyOn } from "bun:test"
 import tty from "node:tty"
 import { createTestRenderer, type TestRenderer, type MockInput, type MockMouse } from "../testing/test-renderer.js"
 import { ManualClock } from "../testing/manual-clock.js"
-import { CliRenderEvents, RendererControlState } from "../renderer.js"
+import { CliRenderEvents, createCliRenderer, RendererControlState } from "../renderer.js"
 import { Renderable } from "../Renderable.js"
 import { TextRenderable } from "../renderables/Text.js"
-import { RecordingWriteStream } from "../testing/test-streams.js"
+import { createTestStdin, RecordingWriteStream } from "../testing/test-streams.js"
 
 class TestRenderable extends Renderable {
   constructor(renderer: TestRenderer, options: any) {
@@ -159,25 +159,34 @@ for (const [piped, [columns, rows, requested, width, height]] of [false, true].f
       _refreshSize: { configurable: true, value: () => piped || Object.assign(stdout, terminal) },
     })
     Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: piped || process.stdin.isTTY })
-    const fd0 = spyOn(tty, "WriteStream").mockImplementation((() => ({ ...terminal, destroy() {} })) as never)
+    // As Node: fd 0 opens as a TTY only while stdin is one and the terminal has not hung up.
+    let hungUp = false
+    const fd0 = spyOn(tty, "WriteStream").mockImplementation((() => {
+      if (hungUp || !process.stdin.isTTY) throw new Error("uv_tty_init returned EINVAL")
+      return { ...terminal, destroy() {} }
+    }) as never)
     try {
-      let captureSpans: () => { cols: number; rows: number }
       const clock = new ManualClock()
-      ;({ renderer, renderOnce, captureSpans } = await createTestRenderer({
+      const stdin = createTestStdin()
+      const config = {
+        stdin,
         stdout,
-        width: 80,
-        height: 24,
+        width: 40,
+        height: 12,
         clock,
-        environment: { COLORTERM: "truecolor" },
-      }))
-      await renderer.setupTerminal()
+        bufferedOutput: "memory",
+        consoleMode: "disabled",
+      } as const
+      renderer = await createCliRenderer(config)
+      // Startup takes the terminal's size, not the 40x12 fallback.
+      expect([renderer.width, renderer.height]).toEqual([80, 24])
       await renderer.suspend()
       Object.assign(terminal, { columns, rows })
       if (requested) renderer.requestResize(...requested)
       await renderer.resume()
-      await renderOnce()
-      const frame = captureSpans()
-      expect([renderer.width, renderer.height, frame.cols, frame.rows]).toEqual([width, height, width, height])
+      await (renderer as unknown as { loop(force: boolean): Promise<void> }).loop(true)
+      const frame = renderer.currentRenderBuffer
+      expect([renderer.width, renderer.height, frame.width, frame.height]).toEqual([width, height, width, height])
       // The consumed request leaves nothing behind: asking again for the same size paints nothing.
       const frames = renderer.getStats().nativeFrameCount
       renderer.requestResize(width, height)
@@ -190,6 +199,9 @@ for (const [piped, [columns, rows, requested, width, height]] of [false, true].f
       clock.advance(200)
       await renderer.idle()
       expect([renderer.width, renderer.height]).toEqual([90, 30])
+      // A resize signal after a hangup keeps the size and throws nothing.
+      hungUp = true
+      process.emit("SIGWINCH")
     } finally {
       fd0.mockRestore()
       Object.defineProperty(process.stdin, "isTTY", stdinTTY ?? { configurable: true, value: undefined })
