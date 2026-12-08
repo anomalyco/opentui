@@ -8,7 +8,7 @@ import {
 import pkgJson from "../../package.json" with { type: "json" }
 import { createContext } from "react"
 import type { HostConfig, ReactContext } from "react-reconciler"
-import { DefaultEventPriority, NoEventPriority } from "react-reconciler/constants.js"
+import { DefaultEventPriority, DiscreteEventPriority, NoEventPriority } from "react-reconciler/constants.js"
 import { getComponentCatalogue } from "../components/index.js"
 import { textNodeKeys, type TextNodeKey } from "../components/text.js"
 import type { Container, HostContext, Instance, Props, PublicInstance, TextInstance, Type } from "../types/host.js"
@@ -16,6 +16,13 @@ import { getNextId } from "../utils/id.js"
 import { setInitialProperties, updateProperties } from "../utils/index.js"
 
 let currentUpdatePriority = NoEventPriority
+// A key or paste makes the updates of the current task discrete, as a browser's key events do.
+let inInputEvent = false
+
+export function startInputEvent() {
+  if (!inInputEvent) queueMicrotask(() => (inInputEvent = false))
+  inInputEvent = true
+}
 
 function initialInstanceProps(type: Type, props: Props): Props {
   if (type !== "image" || props.source === undefined) return props
@@ -235,7 +242,7 @@ export const hostConfig: HostConfig<
       return currentUpdatePriority
     }
 
-    return DefaultEventPriority
+    return inInputEvent ? DiscreteEventPriority : DefaultEventPriority
   },
 
   maySuspendCommit() {
