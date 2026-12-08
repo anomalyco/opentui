@@ -51,6 +51,14 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
     clients.add(client)
     let connected = true
     let connectionSessions = 0
+    const socket = client._sock
+    // ssh2 reads on while its answers wait. Before login, let the client read them first.
+    const waitForClient = () => {
+      if (socket.writableLength > 64 * 1024) socket.pause()
+    }
+    socket.on("data", waitForClient)
+    socket.on("drain", () => socket.resume())
+    socket.on("finish", () => socket.resume()) // An ending socket never drains.
 
     // Updated once authentication accepts a real identity.
     let identity: Identity = { method: "none", username: "unknown" }
@@ -79,6 +87,7 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
     )
 
     client.on("ready", () => {
+      socket.removeListener("data", waitForClient)
       client.on("session", (acceptSession) => {
         const sshSession = acceptSession()
         let pty: PtyInfo = DEFAULT_PTY
@@ -193,9 +202,7 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
       ignoreErrors(() => client.end())
       // Force the socket shut: client.end() is a graceful half-close that hangs
       // net.Server.close() if the peer is already gone.
-      ignoreErrors(() => {
-        ;(client as unknown as { _sock?: { destroy?: () => void } })._sock?.destroy?.()
-      })
+      ignoreErrors(() => client._sock.destroy())
     }
     clients.clear()
   }
