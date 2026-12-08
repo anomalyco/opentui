@@ -362,6 +362,76 @@ fn terminals_take_part_in_mouse_selection() {
 }
 
 #[test]
+fn a_drag_held_outside_a_terminal_scrolls_its_history_and_keeps_the_pressed_text_selected() {
+    // While a drag that started in the terminal holds the pointer outside, the history scrolls toward it at 72 rows a
+    // second, and not otherwise; the selection runs from the pressed cell's text to the pointer's row, or the
+    // terminal's edge row on the pointer's side.
+    let app = TestApp::new(30, 8);
+    let terminal = TerminalView::new(&app).size(20, 4);
+    app.root().add(&View::new(&app).size(30, 2)).add(&terminal).add(&Text::new(&app, "below"));
+    let lines: Vec<String> = (0..30).map(|line| format!("line {line}")).collect();
+    terminal.write(lines.join("\r\n"));
+    let max = 26;
+    let text = |a: (usize, u32), b: (usize, u32)| {
+        let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+        let rows = &lines[start.1 as usize..=end.1 as usize];
+        let cut = |(index, row): (usize, &String)| {
+            let to = if index == rows.len() - 1 { (end.0 + 1).min(row.len()) } else { row.len() };
+            row.get(if index == 0 { start.0 } else { 0 }..to).unwrap_or("").to_owned()
+        };
+        rows.iter().enumerate().map(cut).collect::<Vec<_>>().join("\n")
+    };
+    // The text below the terminal is pressed first (row 4): a selection that starts outside never scrolls the history.
+    for frame in [16u32, 100] {
+        for row in [4, 0, 1, 2, 3] {
+            for _ in 0..2 {
+                app.advance(Duration::from_secs(1));
+                app.render();
+                let anchor = (2, max - terminal.viewport().offset + u32::from(row));
+                app.mouse(MouseEventKind::Down(MouseButton::Left), 2, 2 + row);
+                let (toward, away) = if terminal.viewport().offset == 0 { (0, 7) } else { (7, 0) };
+                for (y, ms) in [(toward, 160), (4, 160), (toward, 1000), (away, 1000), (toward, 1000)] {
+                    app.mouse(MouseEventKind::Drag(MouseButton::Left), 2, y);
+                    let from = f64::from(terminal.viewport().offset);
+                    let speed = match (row, y) {
+                        (4, _) | (_, 4) => 0.0,
+                        (_, 0) => 0.072,
+                        _ => -0.072,
+                    };
+                    for frames in 1..=ms / frame {
+                        app.advance(Duration::from_millis(u64::from(frame)));
+                        app.render();
+                        let offset = terminal.viewport().offset;
+                        let ideal = (from + f64::from(frames * frame) * speed).clamp(0.0, f64::from(max));
+                        assert!((f64::from(offset) - ideal).abs() < 1.0, "offset {offset}, ideal {ideal}");
+                        let top = max - offset;
+                        let focus = match y {
+                            0 => (0, top),
+                            7 => (19, top + 3),
+                            _ => (2, top + 2),
+                        };
+                        if row < 4 {
+                            assert_eq!(terminal.selected_text(), text(anchor, focus));
+                        }
+                        if speed != 0.0 && offset == if speed > 0.0 { max } else { 0 } {
+                            break;
+                        }
+                    }
+                }
+                // A release ends the scroll, even with the pointer outside on the side that could still move.
+                let end = terminal.viewport().offset;
+                let y = if end == 0 { 0 } else { 7 };
+                app.mouse(MouseEventKind::Drag(MouseButton::Left), 2, y);
+                app.mouse(MouseEventKind::Up(MouseButton::Left), 2, y);
+                app.advance(Duration::from_millis(u64::from(frame)));
+                app.render();
+                assert_eq!(terminal.viewport().offset, end);
+            }
+        }
+    }
+}
+
+#[test]
 fn painters_draw_offscreen_buffers() {
     struct Canvas(Buffer);
     impl Component for Canvas {

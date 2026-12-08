@@ -1,5 +1,6 @@
 //! An embedded terminal, ported from OpenTUI Core's `EmbeddedTerminalRenderable`.
 
+use super::scroll::AUTO_SCROLL_SPEEDS;
 use super::{Behavior, Callbacks, Element, Painter, SelectionUpdate, build, handle};
 use crate::app::{App, Cx};
 use crate::error::Result;
@@ -14,7 +15,8 @@ use crate::pty::Pty;
 use crate::style::Color;
 use std::cell::{Cell, RefCell};
 use std::process::{Command, ExitStatus};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 /// Rows one wheel step scrolls the scrollback, as in Core.
 const WHEEL_ROWS: i32 = 3;
@@ -59,6 +61,15 @@ pub(crate) struct TerminalInner {
     size: Cell<(u16, u16)>,
     selectable: Cell<bool>,
     selected: Cell<bool>,
+    /// While a selection drag that started here holds the pointer above (-1) or below (1) the terminal, the scrollback
+    /// scrolls that way, as Core's does. `None` without a running animation; it ends at its next step on 0.
+    auto_scroll: Cell<Option<i32>>,
+    auto_scroll_rows: Cell<f64>,
+    /// Rows the auto-scroll moved the selection's anchor text, and the columns of the anchor's word (its cell outside
+    /// word selections).
+    anchor_shift: Cell<i32>,
+    anchor_word: Cell<(u16, u16)>,
+    this: RefCell<Weak<TerminalInner>>,
     /// Whether the program was told it has focus.
     focused: Cell<bool>,
     on_data: Callbacks<(TerminalData, Vec<u8>)>,
@@ -307,6 +318,46 @@ impl TerminalInner {
         };
         (x as u16, y as u16)
     }
+
+    /// Starts, steers, or stops the selection auto-scroll. One animation runs at a time.
+    fn set_auto_scroll(&self, direction: i32) {
+        match self.auto_scroll.replace(Some(direction)) {
+            Some(previous) if previous != direction => self.auto_scroll_rows.set(0.0),
+            Some(_) => {}
+            None if direction == 0 => self.auto_scroll.set(None),
+            None => {
+                self.auto_scroll_rows.set(0.0);
+                let Some(app) = self.element.app() else { return self.auto_scroll.set(None) };
+                let this = self.this.borrow().clone();
+                app.animate(move |cx, elapsed| this.upgrade().is_some_and(|inner| inner.auto_scroll_step(cx, elapsed)));
+            }
+        }
+    }
+
+    /// Scrolls at a scroll box's speed with the pointer at or past its edge, in whole rows, keeping the fraction.
+    fn auto_scroll_step(&self, cx: &mut Cx<'_>, elapsed: Duration) -> bool {
+        let direction = self.auto_scroll.get().unwrap_or(0);
+        if direction == 0 || !cx.selection_dragging() {
+            self.auto_scroll.set(None);
+            return false;
+        }
+        let rows = self.auto_scroll_rows.get() + f64::from(direction) * AUTO_SCROLL_SPEEDS[0] * elapsed.as_secs_f64();
+        self.auto_scroll_rows.set(rows.fract());
+        if rows.trunc() == 0.0 {
+            return true;
+        }
+        let offset = self.viewport().offset;
+        self.scroll(rows.trunc() as i32);
+        // The offset counts rows back from the live screen, so the anchor's text moves down the view as it grows.
+        let moved = self.viewport().offset as i32 - offset as i32;
+        if moved == 0 {
+            self.auto_scroll.set(None);
+            return false;
+        }
+        self.anchor_shift.set(self.anchor_shift.get() + moved);
+        cx.refresh_selection();
+        true
+    }
 }
 
 fn hidden_cursor() -> CursorUpdate {
@@ -539,6 +590,7 @@ impl Behavior for TerminalInner {
     fn select(&self, selection: Option<&SelectionUpdate>) -> bool {
         let Some(terminal) = &self.terminal else { return false };
         let Some(selection) = selection else {
+            self.set_auto_scroll(0);
             if self.selected.replace(false) {
                 self.report(terminal.clear_selection());
                 self.redraw();
@@ -546,24 +598,40 @@ impl Behavior for TerminalInner {
             return false;
         };
         let (anchor, focus) = selection.local(&self.element);
+        if selection.start {
+            self.anchor_shift.set(0);
+        }
         // A cell drag selects once it leaves its first cell; coming back to it later still selects that cell.
         if !self.selected.get() && selection.unit == SelectionUnit::Cell && anchor == focus {
             return false;
         }
-        let (anchor, focus) = (self.clamp(anchor), self.clamp(focus));
-        let (first, last) = if (anchor.1, anchor.0) <= (focus.1, focus.0) { (anchor, focus) } else { (focus, anchor) };
+        let (cols, rows) = self.size.get();
+        // Only a selection that starts here scrolls the scrollback, and its anchor stays on the text it was pressed on.
+        let anchored = (0..i32::from(cols)).contains(&anchor.0) && (0..i32::from(rows)).contains(&anchor.1);
+        let shift = if anchored { self.anchor_shift.get() } else { 0 };
+        let capture = if selection.unit == SelectionUnit::Word { self.capture() } else { None };
+        let word = |cell: (u16, u16)| capture.as_ref().map_or((cell.0, cell.0), |capture| word_bounds(capture, cell));
+        let (anchor_cell, focus_cell) = (self.clamp(anchor), self.clamp(focus));
+        // The anchor's word is on screen until the auto-scroll moves it; it keeps that word from then.
+        if shift == 0 {
+            self.anchor_word.set(word(anchor_cell));
+        }
+        let ends = [
+            (i32::from(anchor_cell.1) + shift, anchor_cell.0, self.anchor_word.get()),
+            (i32::from(focus_cell.1), focus_cell.0, word(focus_cell)),
+        ];
+        let [first, last] = if (ends[0].0, ends[0].1) <= (ends[1].0, ends[1].1) { ends } else { [ends[1], ends[0]] };
         let (start, end) = match selection.unit {
-            SelectionUnit::Cell => (first, last),
-            SelectionUnit::Line => ((0, first.1), (self.size.get().0 - 1, last.1)),
-            SelectionUnit::Word => match self.capture() {
-                Some(capture) => ((word_bounds(&capture, first).0, first.1), (word_bounds(&capture, last).1, last.1)),
-                None => (first, last),
-            },
+            SelectionUnit::Line => ((0, first.0), (cols - 1, last.0)),
+            SelectionUnit::Cell | SelectionUnit::Word => ((first.2.0, first.0), (last.2.1, last.0)),
         };
         if self.report(terminal.set_selection(start, end)).is_none() {
             return false;
         }
         self.selected.set(true);
+        let dragging = self.element.app().is_some_and(|app| app.selection_dragging());
+        let outside = if focus.1 < 0 { -1 } else { i32::from(focus.1 >= i32::from(rows)) };
+        self.set_auto_scroll(if anchored && dragging { outside } else { 0 });
         self.redraw();
         true
     }
@@ -592,10 +660,10 @@ impl Behavior for TerminalInner {
 /// The terminal follows the widget's size; without a size or grow factor it asks for 80 by 24 cells. While focused,
 /// it encodes keys, pastes, and focus changes as the program asked, and places the real cursor at the program's
 /// cursor. It takes every key that sends something, Tab and Ctrl+C included, so register app-wide shortcuts with
-/// [`App::on_key_capture`]. Mouse events go to the program when it tracks the mouse; otherwise dragging selects text
-/// and the wheel scrolls back through the output. A wheel step the view cannot take, up at the top of the history or
-/// down at the live screen, goes on to a surrounding [`ScrollBox`](super::ScrollBox). [`Self::viewport`] says where
-/// the view sits.
+/// [`App::on_key_capture`]. Mouse events go to the program when it tracks the mouse; otherwise dragging selects text,
+/// a drag held above or below the terminal scrolls through the output, and the wheel scrolls back through it. A wheel
+/// step the view cannot take, up at the top of the history or down at the live screen, goes on to a surrounding
+/// [`ScrollBox`](super::ScrollBox). [`Self::viewport`] says where the view sits.
 ///
 /// ```no_run
 /// use opentui::prelude::*;
@@ -639,6 +707,11 @@ impl TerminalView {
             size: Cell::new((options.cols, options.rows)),
             selectable: Cell::new(true),
             selected: Cell::new(false),
+            auto_scroll: Cell::new(None),
+            auto_scroll_rows: Cell::new(0.0),
+            anchor_shift: Cell::new(0),
+            anchor_word: Cell::new((0, 0)),
+            this: RefCell::new(Weak::new()),
             focused: Cell::new(false),
             on_data: Callbacks::default(),
             on_terminal_resize: Callbacks::default(),
@@ -651,6 +724,7 @@ impl TerminalView {
         element.pointer.set(Some(MousePointer::TEXT));
         element.add_hooks(Hooks::RESIZE | Hooks::RENDER_SELF);
         let weak = Rc::downgrade(&view.0);
+        *view.0.this.borrow_mut() = weak.clone();
         let measurer: std::rc::Weak<dyn Measure> = weak;
         element.apply(|node| node.set_measure(Some(measurer)));
         view.apply_theme(app);

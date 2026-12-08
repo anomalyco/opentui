@@ -151,7 +151,7 @@ When the child does not encode a wheel event, the renderable scrolls its own vie
 
 ## Selection
 
-`selectable` defaults to `true`. The renderable joins the renderer selection and clamps drag endpoints to the visible grid. Selected cells invert on paint. `getSelectedText()` returns the emulator selection, and the renderer selection uses that same text.
+`selectable` defaults to `true`. The renderable joins the renderer selection and clamps the drag's end to the visible grid. A drag that starts in the terminal and is held above or below it scrolls the scrollback at a `ScrollBox`'s auto-scroll speed, and the selection keeps its start on the text it was pressed on. Selected cells invert on paint. `getSelectedText()` returns the emulator selection, and the renderer selection uses that same text.
 
 The renderer starts host selection before it dispatches the mouse event. Encoded mouse bytes still go to the child. `preventDefault()` does not cancel that selection. The same gesture can update host selection and send mouse input.
 

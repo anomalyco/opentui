@@ -39,11 +39,19 @@ const MOD_ALT = nativeConstants.OT_EMBEDDED_TERMINAL_MOD_ALT
 const MOD_SUPER = nativeConstants.OT_EMBEDDED_TERMINAL_MOD_SUPER
 const MOD_CAPS_LOCK = nativeConstants.OT_EMBEDDED_TERMINAL_MOD_CAPS_LOCK
 const MOD_NUM_LOCK = nativeConstants.OT_EMBEDDED_TERMINAL_MOD_NUM_LOCK
+// Rows per second a drag held above or below the pane scrolls: a ScrollBox's speed with the pointer past its edge.
+const AUTO_SCROLL_SPEED = 72
 
 export class EmbeddedTerminalRenderable extends Renderable {
   static override readonly nativeIntegration: NativeRenderableIntegration = {
     kind: "custom",
     body: "host",
+    lifecycle: {
+      update: {
+        idle: this.prototype.onUpdate,
+        active: (renderable) => (renderable as EmbeddedTerminalRenderable).autoScroll !== 0,
+      },
+    },
   }
 
   declare public selectable: boolean
@@ -54,6 +62,11 @@ export class EmbeddedTerminalRenderable extends Renderable {
   private _onScreenChange?: () => void
   private keyreleaseHandler: ((key: KeyEvent) => void) | null = null
   private selection = false
+  // While a drag holds the pointer above (-1) or below (1) the pane, the history scrolls that way; 0 otherwise.
+  private autoScroll = 0
+  private autoScrollAccumulator = 0
+  // Rows the auto-scroll moved the drag's anchor text since the selection started; null without one anchored here.
+  private anchorShift: { selection: Selection; rows: number } | null = null
   private composedHookGeneration = 0n
   private _transparentBackground = false
   private readonly sizeDefaults: { width: number; height: number }
@@ -205,6 +218,7 @@ export class EmbeddedTerminalRenderable extends Renderable {
     if (!this.handle) return false
     const local = convertGlobalToLocalSelection(selection, Math.trunc(this.x), Math.trunc(this.y))
     if (!local?.isActive) {
+      this.setAutoScroll(0)
       if (!this.selection) return false
       this.lib.contextEmbeddedTerminalClearSelection(this.handle.context, this.handle)
       this.selection = false
@@ -228,10 +242,44 @@ export class EmbeddedTerminalRenderable extends Renderable {
     }
     const start = point(local.anchorX, local.anchorY)
     const end = point(local.focusX, local.focusY)
+    // Only a selection that starts here scrolls the history, and its anchor stays on the text it was pressed on.
+    const anchored = this.shouldStartSelection(selection!.anchor.x, selection!.anchor.y)
+    if (this.anchorShift?.selection !== selection)
+      this.anchorShift = anchored ? { selection: selection!, rows: 0 } : null
+    start.y += this.anchorShift?.rows ?? 0
     this.lib.contextEmbeddedTerminalSetSelection(this.handle.context, this.handle, start, end)
     this.selection = true
+    const outside = local.focusY < 0 ? -1 : local.focusY >= this.height ? 1 : 0
+    this.setAutoScroll(anchored && selection!.isDragging ? outside : 0)
     this.requestRender()
     return true
+  }
+
+  private setAutoScroll(direction: number): void {
+    if (direction === this.autoScroll) return
+    const toggled = direction === 0 || this.autoScroll === 0
+    this.autoScroll = direction
+    this.autoScrollAccumulator = 0
+    if (!toggled) return
+    this.live = direction !== 0
+    this.refreshNativeSceneHooks()
+  }
+
+  protected onUpdate(deltaTime: number): void {
+    if (this.autoScroll === 0 || !this.handle) return
+    if (!this._ctx.getSelection()?.isDragging) return this.setAutoScroll(0)
+    this.autoScrollAccumulator += (this.autoScroll * AUTO_SCROLL_SPEED * deltaTime) / 1000
+    const rows = Math.trunc(this.autoScrollAccumulator)
+    if (rows === 0) return
+    this.autoScrollAccumulator -= rows
+    const offset = this.getScroll().offset
+    this.lib.contextEmbeddedTerminalScroll(this.handle.context, this.handle, rows)
+    // The offset counts rows back from the live screen, so the anchor's text moves down the pane as it grows.
+    const moved = this.getScroll().offset - offset
+    if (moved === 0) return this.setAutoScroll(0)
+    if (this.anchorShift) this.anchorShift.rows += moved
+    this.requestRender()
+    this._ctx.requestSelectionUpdate()
   }
 
   public hasSelection(): boolean {

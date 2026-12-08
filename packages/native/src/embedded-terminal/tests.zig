@@ -5,6 +5,7 @@ const buffer = @import("../buffer.zig");
 const gp = @import("../grapheme.zig");
 const link = @import("../link.zig");
 const EmbeddedTerminal = @import("main.zig").EmbeddedTerminal;
+const SelectionPoint = @import("main.zig").SelectionPoint;
 const ghostty = @import("ghostty.zig");
 const utils = @import("../utils.zig");
 
@@ -357,8 +358,8 @@ test "embedded terminal selection highlights text without unused cells" {
 
     const cases = [_]struct {
         output: []const u8,
-        start: ghostty.Coordinate = .{ .x = 0, .y = 0 },
-        end: ghostty.Coordinate = .{ .x = 7, .y = 2 },
+        start: SelectionPoint = .{ .x = 0, .y = 0 },
+        end: SelectionPoint = .{ .x = 7, .y = 2 },
         text: []const u8,
         highlight: [3][]const u8,
     }{
