@@ -252,6 +252,16 @@ describe("native stdin parser: adapter", () => {
     else expect(key).toMatchObject(expected)
   })
 
+  test("a paste keeps at most its first 4 MiB, as Rust's does, and input after its end parses as usual", () => {
+    const max = 4 << 20
+    const bodies = [max - 1, max, max + 1, 2 * max + 3].map((length) => Buffer.alloc(length, "0123456789"))
+    const out = parse(bodies.flatMap((body) => ["\x1b[200~", body, "\x1b[201~z"]))
+    const kept = out.map((event, i) =>
+      event.type === "paste" ? Buffer.compare(event.bytes, bodies[i / 2]!.subarray(0, max)) : summary(event),
+    )
+    expect(kept).toEqual(bodies.flatMap(() => [0, key("z")]))
+  })
+
   test("parseKeypress leaves the caller's Buffer as it was and destroys its native Context", () => {
     const destroy = spyOn(resolveRenderLib(), "destroyContext")
     try {
