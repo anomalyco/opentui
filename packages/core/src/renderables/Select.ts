@@ -274,7 +274,7 @@ export class SelectRenderable extends Renderable {
     } else if (this._wrapSelection && this._options.length > 0) {
       this._selectedIndex = 0
     } else {
-      this._selectedIndex = this._options.length > 0 ? this._options.length - 1 : 0
+      this._selectedIndex = Math.max(0, this._options.length - 1)
     }
 
     this.updateScrollOffset()
