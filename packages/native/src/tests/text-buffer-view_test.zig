@@ -1232,6 +1232,27 @@ test "TextBufferView word wrapping - punctuation boundaries" {
     try std.testing.expect(wrapped_count >= 2);
 }
 
+// Punctuation before a closing mark wraps like a letter in its place.
+test "TextBufferView word wrapping - no break before closing punctuation" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const closings = [_][]const u8{ ".", ",", ";", ":", "!", "?", ")", "]", "}", "\u{201d}", "\u{300d}", "\u{3002}" };
+    for ("-/\\.,;:!?()[]{}") |before| for (closings) |closing| {
+        const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
+        defer tb.deinit();
+        const view = try TextBufferView.init(std.testing.allocator, tb);
+        defer view.deinit();
+        var text: [32]u8 = undefined;
+        try tb.setText(try std.fmt.bufPrint(&text, "aa bb{0c}{1s} cc\naa bbx{1s} cc", .{ before, closing }));
+        view.setWrapMode(.word);
+        for (1..12) |width| {
+            view.setWrapWidth(@intCast(width));
+            const rows = view.getCachedLineInfo().line_width_cols;
+            try std.testing.expectEqualSlices(u32, rows[rows.len / 2 ..], rows[0 .. rows.len / 2]);
+        }
+    };
+}
+
 test "TextBufferView word wrapping - tab boundary width" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
@@ -4527,7 +4548,7 @@ test "TextBufferView edited text wraps like freshly loaded text" {
         "a",              "b",        " ",                  "\t",        "\n",        "\u{65e5}",  "e\u{301}", "\u{1f44d}\u{1f3fd}", "\u{1f468}\u{200d}\u{1f469}",
         "-",              "\u{200b}", "\u{1f1fa}\u{1f1f8}", "x",         "\u{ac00}",  "\u{301}",   "\u{304b}", "\r\n",               "\r",
         "word ",          "\u{fe0f}", "\u{200d}",           "\u{1f3fd}", "\u{1f1fa}", "\u{1f1f8}", "\u{1100}", "\u{1161}",           "\u{e33}",
-        "\u{915}\u{94d}", "\u{937}",
+        "\u{915}\u{94d}", "\u{937}",  ")",                  ",",         "\u{3002}",  "\u{300d}",
     };
     const modes = [_]text_buffer_view.WrapMode{ .none, .char, .word };
     const widths = [_]u32{ 1, 2, 3, 4, 7, 80 };
