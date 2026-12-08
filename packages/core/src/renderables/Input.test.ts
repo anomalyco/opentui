@@ -1298,6 +1298,18 @@ describe("InputRenderable", () => {
       // Right should now move to end
       mockInput.pressArrow("right")
       expect(input.cursorOffset).toBe(5)
+
+      // Replaced bindings keep every Enter key's submit, except on a key they bind themselves.
+      let submits = 0
+      input.on(InputRenderableEvents.ENTER, () => submits++)
+      for (const bindings of [[], null, undefined, [{ name: "return", action: "line-home" as const }]]) {
+        input.keyBindings = bindings
+        for (const [name, sequence] of Object.entries({ return: "\r", linefeed: "\n", kpenter: "\x1b[57414u" })) {
+          const before = submits
+          renderer.stdin.emit("data", Buffer.from(sequence))
+          expect([name, submits - before]).toEqual([name, bindings?.some((b) => b.name === name) ? 0 : 1])
+        }
+      }
     })
 
     it("should allow updating key aliases dynamically", () => {
