@@ -218,18 +218,6 @@ test "graphics detection - tmux ignores unowned Kitty replies" {
     try testing.expect(!late_tmux.caps.kitty_graphics);
 }
 
-test "tmux reports focus tracking without DECRQM" {
-    var env = std.process.Environ.Map.init(testing.allocator);
-    defer env.deinit();
-    try env.put("TMUX", "/tmp/tmux-1000/default,12345,0");
-
-    var term = Terminal.init(.{ .env_map = &env });
-    term.processCapabilityResponse("\x1b[?1004;0$y");
-    try testing.expect(!term.caps.focus_tracking);
-    term.processCapabilityResponse("\x1bP>|tmux 3.5a\x1b\\");
-    try testing.expect(term.caps.focus_tracking);
-}
-
 test "graphics identity - query response upgrades an unknown terminal" {
     var term = Terminal.init(.{});
     term.processCapabilityResponse("\x1bP>|unknown 1.0\x1b\\");

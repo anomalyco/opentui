@@ -71,13 +71,13 @@ when OpenTUI parsed that response. Native storage bounds terminal names to 64 by
 | `unicode`                     | `WidthMethod` | Active `"unicode"` or `"wcwidth"` method in the public snapshot       |
 | `explicit_width`              | `boolean`     | OSC 66 explicit-width text was detected or forced                     |
 | `scaled_text`                 | `boolean`     | Scaled-text support was detected                                      |
-| `focus_tracking`              | `boolean`     | Terminal focus reports are supported                                  |
+| `focus_tracking`              | `boolean`     | Terminal focus reports are enabled or assumed available               |
 | `sync`                        | `boolean`     | Synchronized-output mode is supported                                 |
 | `bracketed_paste`             | `boolean`     | Bracketed paste is enabled or assumed available                       |
 | `explicit_cursor_positioning` | `boolean`     | OpenTUI should use explicit cursor positioning for this terminal path |
 
-`bracketed_paste` defaults to true in native environment setup, even when a query reports no support. It is not a pure
-probe result.
+`bracketed_paste` and `focus_tracking` default to true in native environment setup, even when a query reports no
+support. They are not pure probe results.
 
 ### Images and pixels
 
@@ -221,7 +221,7 @@ Detection changes feature policy:
 
 - tmux receives unwrapped probes and answers the ones it implements. OpenTUI does not probe the outer terminal through
   tmux passthrough because tmux does not route those replies to the pane that asked.
-- tmux skips Kitty and Sixel detection and enables focus tracking.
+- tmux skips Kitty and Sixel detection.
 - GNU Screen disables graphics queries and the 24-bit color queries, gets 256-color output unless
   `OPENTUI_FORCE_TRUECOLOR=1` is set, and selects conservative width behavior.
 - Zellij accepts notification support only from an OSC 99 query or an explicit override.
