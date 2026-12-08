@@ -9,6 +9,7 @@ const gp = @import("../grapheme.zig");
 const link = @import("../link.zig");
 const ansi = @import("../ansi.zig");
 const image = @import("../image.zig");
+const terminal_image = @import("../terminal-image.zig");
 const ghostty_vt = @import("../ghostty-vt.zig");
 const test_renderer_mod = @import("test-renderer.zig");
 const terminal_image_test = @import("terminal-image_test.zig");
@@ -1241,6 +1242,261 @@ test "renderer splits changed background runs around clean Kitty image cells" {
     try std.testing.expect(std.mem.find(u8, output, "\x1b[1;1H") != null);
     try std.testing.expect(std.mem.find(u8, output, "\x1b[0m\x1b[1;4H") != null);
     try std.testing.expect(std.mem.find(u8, output, "\x1b_G") == null);
+}
+
+fn unwrapTmuxPassthrough(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        if (std.mem.startsWith(u8, input[i..], ansi.ANSI.tmuxDcsStart)) {
+            i += ansi.ANSI.tmuxDcsStart.len;
+            while (i < input.len) {
+                if (i + 1 < input.len and input[i] == 0x1b and input[i + 1] == 0x1b) {
+                    try out.append(allocator, 0x1b);
+                    i += 2;
+                } else if (i + 1 < input.len and input[i] == 0x1b and input[i + 1] == '\\') {
+                    i += 2;
+                    break;
+                } else {
+                    try out.append(allocator, input[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            try out.append(allocator, input[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn feedTmux(terminal: *ghostty_vt.vt.Terminal, raw: []const u8) !void {
+    const unwrapped = try unwrapTmuxPassthrough(std.testing.allocator, raw);
+    defer std.testing.allocator.free(unwrapped);
+    var stream = terminal.vtStream();
+    defer stream.deinit();
+    stream.nextSlice(unwrapped);
+}
+
+fn expectGhosttyPlaceholderCell(
+    terminal: *ghostty_vt.vt.Terminal,
+    x: u32,
+    y: u32,
+    expected_image_id: u32,
+    expected_row: u32,
+    expected_col: u32,
+) !void {
+    const kitty_diacritics = @import("../kitty-diacritics.zig");
+    const decoded = terminal.screens.active.pages.getCell(.{ .active = .{ .x = @intCast(x), .y = @intCast(y) } }) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(kitty_diacritics.placeholder, decoded.cell.codepoint());
+    const style = decoded.style();
+    try std.testing.expectEqual(ghostty_vt.vt.Style.Color{ .rgb = .{
+        .r = @intCast((expected_image_id >> 16) & 0xff),
+        .g = @intCast((expected_image_id >> 8) & 0xff),
+        .b = @intCast(expected_image_id & 0xff),
+    } }, style.fg_color);
+    try std.testing.expectEqual(ghostty_vt.vt.Style.Color.none, style.underline_color);
+    const cps = decoded.node.page().lookupGrapheme(decoded.cell) orelse &.{};
+    const high = (expected_image_id >> 24) & 0xff;
+    const expected = [3]u21{ kitty_diacritics.table[expected_row], kitty_diacritics.table[expected_col], kitty_diacritics.table[high] };
+    try std.testing.expectEqualSlices(u21, expected[0..if (high != 0) 3 else 2], cps);
+}
+
+fn expectGhosttyPlaceholderRect(terminal: *ghostty_vt.vt.Terminal, x: u32, y: u32, width: u32, height: u32, image_id: u32) !void {
+    for (0..height) |ry| for (0..width) |rx| {
+        try expectGhosttyPlaceholderCell(terminal, x + @as(u32, @intCast(rx)), y + @as(u32, @intCast(ry)), image_id, @intCast(ry), @intCast(rx));
+    };
+}
+
+test "renderer uses Kitty Unicode placeholders in tmux across movement, overlays, crops, and resize" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 6, 4, &pools.graphemes, &pools.links);
+    defer test_renderer.deinit();
+    test_renderer.renderer.terminal.multiplexer = .tmux;
+    test_renderer.renderer.terminal.caps.rgb = true;
+
+    const pixels = [_]u8{
+        10, 20, 30, 255, 40,  50,  60,  255,
+        70, 80, 90, 255, 100, 110, 120, 255,
+    };
+    const value = try image.createFromRgba(std.testing.allocator, &pixels, 2, 2, 8);
+    defer value.deinit();
+
+    var vt: ghostty_vt.vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 6, .rows = 4 });
+    defer vt.deinit(std.testing.allocator);
+    const image_id = test_renderer.renderer.imageIdSalt + 1;
+    const bg_a = ansi.rgbColor(5, 6, 7, 255);
+    var vp_buf: [96]u8 = undefined;
+
+    // Frame 1: draw 2x2 Kitty image away from origin at (2, 1) with a colored background.
+    var next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, bg_a);
+    try std.testing.expect(try next.drawImage(value, 1, 2, 1, 2, 2, 0, 0, 0, 0, 2, 2, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
+    const frame1 = test_renderer.memory.lastWrite();
+    try std.testing.expect(std.mem.find(u8, frame1, try std.fmt.bufPrint(&vp_buf, "\x1bPtmux;\x1b\x1b_Ga=p,U=1,i={d},p=1,c=2,r=2,q=2\x1b\x1b\\\x1b\\", .{image_id})) != null);
+    try std.testing.expect(std.mem.find(u8, frame1, ",C=1,z=") == null);
+    try feedTmux(&vt, frame1);
+    try expectGhosttyPlaceholderRect(&vt, 2, 1, 2, 2, image_id);
+    try std.testing.expectEqual(ghostty_vt.vt.Style.Color{ .rgb = .{ .r = 5, .g = 6, .b = 7 } }, vt.screens.active.pages.getCell(.{ .active = .{ .x = 2, .y = 1 } }).?.style().bg_color);
+
+    // Frame 2: unchanged frame emits nothing.
+    next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, bg_a);
+    try std.testing.expect(try next.drawImage(value, 1, 2, 1, 2, 2, 0, 0, 0, 0, 2, 2, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    try std.testing.expectEqual(@as(usize, 0), test_renderer.memory.lastWrite().len);
+
+    // Frame 3: overlay text masks one cell with no Kitty graphics escapes.
+    next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, bg_a);
+    try std.testing.expect(try next.drawImage(value, 1, 2, 1, 2, 2, 0, 0, 0, 0, 2, 2, .kitty));
+    try next.drawText("X", 2, 1, ansi.rgbColor(255, 255, 255, 255), bg_a, 0);
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "_G") == null);
+    try feedTmux(&vt, test_renderer.memory.lastWrite());
+    try std.testing.expectEqual(@as(u21, 'X'), vt.screens.active.pages.getCell(.{ .active = .{ .x = 2, .y = 1 } }).?.cell.codepoint());
+    try expectGhosttyPlaceholderCell(&vt, 3, 1, image_id, 0, 1);
+
+    // Frame 4: removing the overlay restores the placeholder cell with no Kitty escapes.
+    next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, bg_a);
+    try std.testing.expect(try next.drawImage(value, 1, 2, 1, 2, 2, 0, 0, 0, 0, 2, 2, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "_G") == null);
+    try feedTmux(&vt, test_renderer.memory.lastWrite());
+    try expectGhosttyPlaceholderCell(&vt, 2, 1, image_id, 0, 0);
+
+    // Frame 5: moving (x, y) shifts placeholder cells without retransmitting or re-placing.
+    next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, bg_a);
+    try std.testing.expect(try next.drawImage(value, 1, 3, 2, 2, 2, 0, 0, 0, 0, 2, 2, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "_G") == null);
+    try feedTmux(&vt, test_renderer.memory.lastWrite());
+    try std.testing.expectEqual(@as(u21, ' '), vt.screens.active.pages.getCell(.{ .active = .{ .x = 2, .y = 1 } }).?.cell.codepoint());
+    try expectGhosttyPlaceholderRect(&vt, 3, 2, 2, 2, image_id);
+
+    // Frame 6: resizing updates the virtual placement (c, r) without retransmitting pixels.
+    next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, bg_a);
+    try std.testing.expect(try next.drawImage(value, 1, 3, 2, 3, 2, 0, 0, 0, 0, 2, 2, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    const frame6 = test_renderer.memory.lastWrite();
+    try std.testing.expect(std.mem.find(u8, frame6, "a=t") == null);
+    try std.testing.expect(std.mem.find(u8, frame6, try std.fmt.bufPrint(&vp_buf, "\x1bPtmux;\x1b\x1b_Ga=p,U=1,i={d},p=1,c=3,r=2,q=2\x1b\x1b\\\x1b\\", .{image_id})) != null);
+    try feedTmux(&vt, frame6);
+    try expectGhosttyPlaceholderCell(&vt, 5, 3, image_id, 1, 2);
+
+    // Frame 7: cropping retransmits the cropped pixels because Ghostty ignores x,y,w,h on U=1.
+    next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, bg_a);
+    try std.testing.expect(try next.drawImage(value, 1, 3, 2, 1, 1, 0, 0, 1, 1, 1, 1, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    const unwrapped7 = try unwrapTmuxPassthrough(std.testing.allocator, test_renderer.memory.lastWrite());
+    defer std.testing.allocator.free(unwrapped7);
+    const t_start = std.mem.find(u8, unwrapped7, "\x1b_Ga=t,f=24,s=1,v=1,") orelse return error.TestExpectedEqual;
+    const t_end = std.mem.findPos(u8, unwrapped7, t_start, "\x1b\\") orelse return error.TestExpectedEqual;
+    const decoded_pixels = try terminal_image_test.decodeKittyChunks(unwrapped7[t_start .. t_end + 2]);
+    defer std.testing.allocator.free(decoded_pixels);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 100, 110, 120 }, decoded_pixels);
+    try feedTmux(&vt, test_renderer.memory.lastWrite());
+    try expectGhosttyPlaceholderCell(&vt, 3, 2, image_id, 0, 0);
+
+    // Frame 8: changing cell background under a clean tmux Kitty image repaints its bg.
+    next = test_renderer.renderer.getNextBuffer();
+    next.fillRect(0, 0, 6, 4, ansi.rgbColor(12, 34, 56, 255));
+    try std.testing.expect(try next.drawImage(value, 1, 3, 2, 1, 1, 0, 0, 1, 1, 1, 1, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "_G") == null);
+    try feedTmux(&vt, test_renderer.memory.lastWrite());
+    try expectGhosttyPlaceholderCell(&vt, 3, 2, image_id, 0, 0);
+    try std.testing.expectEqual(ghostty_vt.vt.Style.Color{ .rgb = .{ .r = 12, .g = 34, .b = 56 } }, vt.screens.active.pages.getCell(.{ .active = .{ .x = 3, .y = 2 } }).?.style().bg_color);
+}
+
+test "renderer falls back to blocks in tmux when Kitty placeholder limits or truecolor are unmet" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
+    defer value.deinit();
+
+    const over = terminal_image.KITTY_PLACEHOLDER_MAX_CELLS + 1;
+    const cases = [_]struct { w: u32, h: u32, rgb: bool }{
+        .{ .w = 1, .h = 1, .rgb = false },
+        .{ .w = 1, .h = over, .rgb = true },
+        .{ .w = over, .h = 1, .rgb = true },
+    };
+    for (cases) |c| {
+        var test_renderer = try TestRenderer.create(std.testing.allocator, c.w, c.h, &pools.graphemes, &pools.links);
+        defer test_renderer.deinit();
+        test_renderer.renderer.terminal.multiplexer = .tmux;
+        test_renderer.renderer.terminal.caps.rgb = c.rgb;
+
+        try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, 1, 0, 0, c.w, c.h, 0, 0, 0, 0, 1, 1, .kitty));
+        try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
+        const output = test_renderer.memory.lastWrite();
+        try std.testing.expect(std.mem.find(u8, output, "_G") == null);
+        try std.testing.expect(std.mem.find(u8, output, "\u{10EEEE}") == null);
+        try std.testing.expect(std.mem.find(u8, output, "█") != null);
+    }
+}
+
+test "renderer switches committed Kitty image to tmux Unicode placeholders on late tmux detection" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 4, 3, &pools.graphemes, &pools.links);
+    defer test_renderer.deinit();
+    test_renderer.renderer.terminal.multiplexer = .none;
+    test_renderer.renderer.terminal.caps.rgb = true;
+
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
+    defer value.deinit();
+    const image_id = test_renderer.renderer.imageIdSalt + 1;
+
+    try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, 1, 1, 1, 2, 1, 0, 0, 0, 0, 1, 1, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\u{10EEEE}") == null);
+
+    test_renderer.renderer.terminal.processCapabilityResponse("\x1bP>|tmux 3.8\x1b\\");
+    try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, 1, 1, 1, 2, 1, 0, 0, 0, 0, 1, 1, .kitty));
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(false));
+    const raw = test_renderer.memory.lastWrite();
+    try std.testing.expect(std.mem.find(u8, raw, "\x1bPtmux;\x1b\x1b_Ga=p,U=1,") != null);
+
+    var vt: ghostty_vt.vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 4, .rows = 3 });
+    defer vt.deinit(std.testing.allocator);
+    try feedTmux(&vt, raw);
+    try expectGhosttyPlaceholderRect(&vt, 1, 1, 2, 1, image_id);
+}
+
+test "renderer stretches mismatched-aspect Kitty images in tmux so U=1 fills the box" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 6, 3, &pools.graphemes, &pools.links);
+    defer test_renderer.deinit();
+    test_renderer.renderer.terminal.multiplexer = .tmux;
+    test_renderer.renderer.terminal.caps.rgb = true;
+
+    const pixels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255 };
+    const value = try image.createFromRgba(std.testing.allocator, &pixels, 2, 2, 8);
+    defer value.deinit();
+
+    const cases = [_]struct { h: u32, pw: u32, ph: u32, force: bool, want: []const u8 }{
+        .{ .h = 1, .pw = 40, .ph = 16, .force = true, .want = "a=t,f=24,s=40,v=16," },
+        .{ .h = 2, .pw = 2000, .ph = 1200, .force = false, .want = "a=t,f=24,s=64,v=38," },
+    };
+    for (cases) |c| {
+        try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, 1, 0, 0, 4, c.h, c.pw, c.ph, 0, 0, 2, 2, .kitty));
+        try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(c.force));
+        const unwrapped = try unwrapTmuxPassthrough(std.testing.allocator, test_renderer.memory.lastWrite());
+        defer std.testing.allocator.free(unwrapped);
+        try std.testing.expect(std.mem.find(u8, unwrapped, c.want) != null);
+    }
 }
 
 test "renderer retransmits Sixel after removing an alpha-colored plane" {
@@ -3020,6 +3276,41 @@ test "renderer - split scrollback uses native Kitty when Kitty is selected" {
     try std.testing.expect(std.mem.find(u8, output, "\u{10EEEE}") == null);
     try std.testing.expect(std.mem.find(u8, output, "█") == null);
     try std.testing.expect(std.mem.find(u8, output, "48;2;1;2;3") == null);
+}
+
+test "renderer - split scrollback uses Kitty Unicode placeholders in tmux" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 6, 4, &pools.graphemes, &pools.links);
+    defer test_renderer.deinit();
+    test_renderer.renderer.terminal.multiplexer = .tmux;
+    test_renderer.renderer.terminal.caps.rgb = true;
+
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
+    defer value.deinit();
+    const snapshot = try OptimizedBuffer.init(std.testing.allocator, 4, 2, .{ .pool = &pools.graphemes, .link_pool = &pools.links });
+    defer snapshot.deinit();
+    snapshot.clear(ansi.rgbColor(1, 2, 3, 255), null);
+    try std.testing.expect(try snapshot.drawImage(value, 1, 1, 0, 2, 2, 0, 0, 0, 0, 1, 1, .kitty));
+    _ = test_renderer.renderer.resetSplitScrollback(3, 1);
+
+    const first_history_id = test_renderer.renderer.kittyHistoryNextImageId.?;
+    const result = test_renderer.commitSplit(snapshot, 4, false, true, 3, false);
+    try std.testing.expectEqual(renderer.RenderStatus.rendered, result);
+
+    const output = test_renderer.memory.lastWrite();
+    try std.testing.expect(std.mem.find(u8, output, "\x1bPtmux;\x1b\x1b_Ga=t") != null);
+    var expected_vp: [96]u8 = undefined;
+    const vp = try std.fmt.bufPrint(&expected_vp, "\x1bPtmux;\x1b\x1b_Ga=p,U=1,i={d},p=1,c=2,r=2,q=2\x1b\x1b\\\x1b\\", .{first_history_id});
+    try std.testing.expect(std.mem.find(u8, output, vp) != null);
+    try std.testing.expect(std.mem.find(u8, output, ",C=1,z=") == null);
+    try std.testing.expect(std.mem.find(u8, output, "\u{10EEEE}") != null);
+    try std.testing.expect(std.mem.find(u8, output, "█") == null);
+
+    var vt: ghostty_vt.vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 6, .rows = 4 });
+    defer vt.deinit(std.testing.allocator);
+    try feedTmux(&vt, output);
+    try expectGhosttyPlaceholderRect(&vt, 1, 0, 2, 2, first_history_id);
 }
 
 test "renderer - split scrollback covered Kitty image uses blocks" {

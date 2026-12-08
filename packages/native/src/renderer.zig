@@ -225,6 +225,8 @@ const CommittedImage = struct {
     copy: KittyCopy = .none,
     // A Kitty image the terminal may have freed since it was sent.
     lost: bool = false,
+    // Kitty placement used U=1 Unicode placeholders (tmux) rather than a cursor placement.
+    placeholder: bool = false,
 };
 
 // What a live Kitty transmit holds (`kittyCopySize`): the image, the source rectangle scaled
@@ -1417,7 +1419,7 @@ pub const CliRenderer = struct {
         placement: OptimizedBuffer.ImagePlacement,
         image_id: u32,
     ) !void {
-        const transmit = try self.kittyPlacementTransmit(placement, .pixels, if (kittyDownscaleApplies(placement)) .crop else .none);
+        const transmit = try self.kittyPlacementTransmit(placement, .pixels, if (self.kittyAlwaysCrop(placement)) .crop else .none);
         defer if (transmit.owned) transmit.image.deinit();
         // Scrollback has no retained source to retry after a failed file upload.
         // Keep it self-contained; compression still applies when explicitly requested.
@@ -1435,6 +1437,16 @@ pub const CliRenderer = struct {
             .compression
         else
             .none;
+        if (self.terminal.isInTmux()) {
+            return terminal_image.writeKittyVirtualPlacement(
+                writer,
+                image_id,
+                placement.placement_id,
+                placement.width,
+                placement.height,
+                true,
+            );
+        }
         try terminal_image.writeKittyPlacementAtCursor(
             writer,
             image_id,
@@ -1442,7 +1454,7 @@ pub const CliRenderer = struct {
             placement.width,
             placement.height,
             terminal_image.kittyPlacementZ(placement.placement_id),
-            self.terminal.isInTmux(),
+            false,
         );
     }
 
@@ -1456,6 +1468,10 @@ pub const CliRenderer = struct {
         for (snapshot.image_placements.items) |placement| {
             const last_row = @as(u32, @intCast(placement.y)) + placement.height - 1;
             if (last_row != row) continue;
+            if (self.usesKittyPlaceholders(image_state.protocol)) {
+                try self.writeSnapshotKittyImage(writer, placement, image_state.kitty_base.? + placement.placement_id);
+                continue;
+            }
             try writer.writeAll(ansi.ANSI.saveCursorState);
             if (placement.height > 1) try writer.print("\x1b[{d}A", .{placement.height - 1});
             try writer.writeByte('\r');
@@ -1467,6 +1483,32 @@ pub const CliRenderer = struct {
             }
             try writer.writeAll(ansi.ANSI.restoreCursorState);
         }
+    }
+
+    fn writeKittyPlaceholderCell(
+        self: *CliRenderer,
+        writer: anytype,
+        placement: OptimizedBuffer.ImagePlacement,
+        image_id: u32,
+        x: u32,
+        y: u32,
+        bg: RGBA,
+        run_id: *u32,
+        run_bg: *RGBA,
+    ) void {
+        if (run_id.* != image_id or !buf.rgbaEqual(run_bg.*, bg)) {
+            writer.writeAll(ansi.ANSI.reset) catch {};
+            self.emitColor(writer, bg, true);
+            terminal_image.writeKittyPlaceholderFg(writer, image_id) catch {};
+            run_id.* = image_id;
+            run_bg.* = bg;
+        }
+        terminal_image.writeKittyPlaceholderGlyph(
+            writer,
+            image_id,
+            @intCast(@as(i32, @intCast(y)) - placement.y),
+            @intCast(@as(i32, @intCast(x)) - placement.x),
+        ) catch {};
     }
 
     /// Serialization for one split append payload.
@@ -1501,22 +1543,44 @@ pub const CliRenderer = struct {
         // Erase before each row, not after it: a row that fills the width leaves the cursor on
         // the last column with a wrap pending, and an erase there removes that cell.
         writer.writeAll(ansi.ANSI.reset ++ ansi.ANSI.eraseToEndOfLine) catch {};
+        const tmux_kitty = self.usesKittyPlaceholders(image_state.protocol);
         for (0..snapshot.height) |uy| {
             const y = @as(u32, @intCast(uy));
             const row_end = snapshotRowEnd(snapshot, y, render_columns);
+            var placeholder_id: u32 = 0;
+            var placeholder_bg: RGBA = ansi.rgbColor(0, 0, 0, 0);
 
             for (0..row_end) |ux| {
                 const x = @as(u32, @intCast(ux));
                 const cell = snapshot.get(x, y) orelse continue;
 
                 if (image_state.protocol == .kitty and gp.isImageChar(cell.char)) {
-                    writer.writeAll(ansi.ANSI.reset) catch {};
-                    writer.writeByte(' ') catch {};
+                    if (tmux_kitty) {
+                        if (hyperlinksEnabled and currentLinkId != 0) {
+                            writer.writeAll("\x1b]8;;\x1b\\") catch {};
+                            currentLinkId = 0;
+                        }
+                        const id = gp.imageIdFromChar(cell.char);
+                        self.writeKittyPlaceholderCell(
+                            writer,
+                            snapshot.image_placements.items[id - 1],
+                            image_state.kitty_base.? + id,
+                            x,
+                            y,
+                            cell.bg,
+                            &placeholder_id,
+                            &placeholder_bg,
+                        );
+                    } else {
+                        writer.writeAll(ansi.ANSI.reset) catch {};
+                        writer.writeByte(' ') catch {};
+                    }
                     currentFg = null;
                     currentBg = null;
                     currentAttributes = null;
                     continue;
                 }
+                placeholder_id = 0;
 
                 const fgMatch = currentFg != null and buf.rgbaEqual(currentFg.?, cell.fg);
                 const bgMatch = currentBg != null and buf.rgbaEqual(currentBg.?, cell.bg);
@@ -1750,6 +1814,10 @@ pub const CliRenderer = struct {
         return self.currentRenderBuffer;
     }
 
+    fn usesKittyPlaceholders(self: *const CliRenderer, protocol: ImageProtocol) bool {
+        return protocol == .kitty and self.terminal.isInTmux();
+    }
+
     fn imageStateChanged(self: *CliRenderer) bool {
         const next = self.nextRenderBuffer.image_placements.items;
         if (next.len != self.currentImages.items.len) return true;
@@ -1758,8 +1826,10 @@ pub const CliRenderer = struct {
                 a.pixel_width != b.pixel_width or a.pixel_height != b.pixel_height) return true;
             if (a.source_x != b.source_x or a.source_y != b.source_y or a.source_width != b.source_width or a.source_height != b.source_height or a.opacity != b.opacity) return true;
             // A Kitty upload that was too large is tried again as a copy.
-            if (self.nextPlacementProtocol(a) != b.protocol or b.lost or (b.oversize and b.protocol == .kitty)) return true;
-            if (self.nextPlacementProtocol(a) == .kitty and index < self.imageDirty.items.len) {
+            const next_protocol = self.nextPlacementProtocol(a);
+            if (next_protocol != b.protocol or b.lost or (b.oversize and b.protocol == .kitty)) return true;
+            if (self.usesKittyPlaceholders(next_protocol) != b.placeholder) return true;
+            if (next_protocol == .kitty and index < self.imageDirty.items.len) {
                 const reservation = self.imageDirty.items[index].reservation;
                 if (reservation.intact != b.reservation_intact or reservation.hash != b.reservation_hash) return true;
             }
@@ -1829,6 +1899,10 @@ pub const CliRenderer = struct {
     fn nextPlacementProtocol(self: *CliRenderer, placement: OptimizedBuffer.ImagePlacement) ImageProtocol {
         const protocol = self.resolveImageProtocol(placement.protocol);
         if (protocol == .sixel and !native_image.dimensionsWithinLimits(placement.pixel_width, placement.pixel_height)) return .fallback;
+        if (self.usesKittyPlaceholders(protocol) and
+            (!self.terminal.getCapabilities().rgb or
+                placement.width > terminal_image.KITTY_PLACEHOLDER_MAX_CELLS or
+                placement.height > terminal_image.KITTY_PLACEHOLDER_MAX_CELLS)) return .fallback;
         if (protocol == .fallback) return protocol;
         const committed = self.sameUpload(placement) orelse return protocol;
         // A full Kitty image that was too large is sent once more as a copy that fits a frame.
@@ -1852,17 +1926,39 @@ pub const CliRenderer = struct {
         return placement.pixel_width != 0 and placement.pixel_height != 0;
     }
 
-    // The live Kitty transmit is a crop by the 4x rule, the whole image when the full upload's
-    // known size is over a frame, or a crop when the full image was too large (a Kitty entry
-    // marked oversize, or a copy not by the rule; blocks and Sixel entries never tried it). The
-    // full upload depends only on the image and its opacity, so the copy outlives a size change.
-    // Scrollback snapshots use the rule alone.
+    // U=1 virtual placements preserve the transmitted image's aspect ratio inside c*r cells.
+    // Stretch-to-fill placements whose pixel box diverges from the source crop by more than one
+    // cell resize to pixel_width x pixel_height so they fill c*r without letterboxing, while
+    // aspect-preserving fits keep PNG passthrough and full source resolution.
+    fn kittyTmuxStretchApplies(sizes: anytype) bool {
+        if (sizes.pixel_width == 0 or sizes.pixel_height == 0 or
+            sizes.width == 0 or sizes.height == 0 or
+            sizes.source_width == 0 or sizes.source_height == 0) return false;
+        const pw: u64 = sizes.pixel_width;
+        const ph: u64 = sizes.pixel_height;
+        const sw: u64 = sizes.source_width;
+        const sh: u64 = sizes.source_height;
+        return if (sw * ph > sh * pw)
+            ph - (pw * sh) / sw > (ph + sizes.height - 1) / sizes.height
+        else
+            pw - (ph * sw) / sh > (pw + sizes.width - 1) / sizes.width;
+    }
+
+    fn kittyAlwaysCrop(self: *const CliRenderer, sizes: anytype) bool {
+        return kittyDownscaleApplies(sizes) or (self.terminal.isInTmux() and kittyTmuxStretchApplies(sizes));
+    }
+
+    // The live Kitty transmit is a crop by the 4x rule (or tmux stretch-to-fill), the whole image
+    // when the full upload's known size is over a frame, or a crop when the full image was too
+    // large (a Kitty entry marked oversize, or a copy not by the rule; blocks and Sixel entries
+    // never tried it). The full upload depends only on the image and its opacity, so the copy
+    // outlives a size change. Scrollback snapshots use the rule alone.
     fn kittyCopy(self: *const CliRenderer, placement: OptimizedBuffer.ImagePlacement) KittyCopy {
-        if (kittyDownscaleApplies(placement)) return .crop;
+        if (self.kittyAlwaysCrop(placement)) return .crop;
         if (self.kittyFullOver(placement)) return .whole;
         const committed = self.currentImageForPlacement(placement.placement_id) orelse return .none;
         const too_large = committed.protocol == .kitty and
-            if (committed.copy != .none) !kittyDownscaleApplies(committed) else committed.oversize;
+            if (committed.copy != .none) !self.kittyAlwaysCrop(committed) else committed.oversize;
         return if (too_large and committed.image_handle == placement.image_handle and committed.opacity == placement.opacity and
             hasPixelSize(placement)) .crop else .none;
     }
@@ -1895,8 +1991,30 @@ pub const CliRenderer = struct {
     // The copy's size: the placement's pixels (a crop) or the image's (whole) when its raw upload
     // fits a frame, else scaled down with its aspect until it fits with an eighth of the frame
     // left for the frame's cells. The terminal scales the copy to the placement's cells.
-    fn kittyCopySize(self: *const CliRenderer, placement: OptimizedBuffer.ImagePlacement, copy: KittyCopy) [2]u32 {
-        const full = if (copy == .whole) [2]u32{ placement.image.width(), placement.image.height() } else [2]u32{ placement.pixel_width, placement.pixel_height };
+    fn kittyCopySize(
+        self: *const CliRenderer,
+        placement: OptimizedBuffer.ImagePlacement,
+        copy: KittyCopy,
+        crop: KittyTransmitCrop,
+    ) [2]u32 {
+        var full = if (copy == .whole)
+            (if (crop == .pixels)
+                [2]u32{ placement.source_width, placement.source_height }
+            else
+                [2]u32{ placement.image.width(), placement.image.height() })
+        else
+            [2]u32{ placement.pixel_width, placement.pixel_height };
+        if (crop == .pixels and copy == .crop and !kittyDownscaleApplies(placement) and kittyTmuxStretchApplies(placement)) {
+            // Only the aspect ratio has to match c*r; avoid upscaling a small image to a full screen.
+            const max_side: u64 = @max(@max(placement.source_width, placement.source_height), 64);
+            const box_max: u64 = @max(full[0], full[1]);
+            if (box_max > max_side) {
+                full = .{
+                    @max(1, @as(u32, @intCast((@as(u64, full[0]) * max_side + box_max / 2) / box_max))),
+                    @max(1, @as(u32, @intCast((@as(u64, full[1]) * max_side + box_max / 2) / box_max))),
+                };
+            }
+        }
         // The inverse of `kittyWireBytes` with 64-byte escapes, less their rounding and the
         // placement escapes the upload carries.
         const payload: u64 = @intCast(@as(u128, self.backend.uploadLimit() -| 256) * 3072 / (4096 + 64));
@@ -1914,7 +2032,7 @@ pub const CliRenderer = struct {
     // The placement's source rectangle in the transmitted image's pixels: x, y, width, height.
     fn kittySource(self: *const CliRenderer, placement: OptimizedBuffer.ImagePlacement, copy: KittyCopy) [4]u32 {
         if (copy == .none) return .{ placement.source_x, placement.source_y, placement.source_width, placement.source_height };
-        const size = self.kittyCopySize(placement, copy);
+        const size = self.kittyCopySize(placement, copy, .escape);
         if (copy == .crop) return .{ 0, 0, size[0], size[1] };
         const x = kittySourceSpan(0, size[0], placement.source_x, placement.source_width, placement.image.width()) orelse SourceSpan{ .start = 0, .len = size[0] };
         const y = kittySourceSpan(0, size[1], placement.source_y, placement.source_height, placement.image.height()) orelse SourceSpan{ .start = 0, .len = size[1] };
@@ -1953,7 +2071,8 @@ pub const CliRenderer = struct {
         if (protocol == .fallback) return false;
         if (forced) return true;
         const committed = self.currentImageForPlacement(placement.placement_id) orelse return true;
-        if (committed.protocol != protocol or committed.x != placement.x or committed.y != placement.y or
+        if (committed.protocol != protocol or committed.placeholder != self.usesKittyPlaceholders(protocol) or
+            committed.x != placement.x or committed.y != placement.y or
             committed.width != placement.width or committed.height != placement.height or
             committed.pixel_width != placement.pixel_width or committed.pixel_height != placement.pixel_height or
             committed.source_x != placement.source_x or committed.source_y != placement.source_y or
@@ -2015,7 +2134,7 @@ pub const CliRenderer = struct {
                 .protocol = protocol,
                 .background_hash = background_hash,
                 .lower_occupancy_hash = lower_occupancy_hash,
-                .reservation = if (protocol == .kitty)
+                .reservation = if (protocol == .kitty and !self.terminal.isInTmux())
                     self.placementReservation(self.nextRenderBuffer, placement)
                 else
                     .{ .intact = true, .hash = 0 },
@@ -2091,12 +2210,13 @@ pub const CliRenderer = struct {
                 .lower_occupancy_hash = if (index < self.imageDirty.items.len) self.imageDirty.items[index].lower_occupancy_hash else 0,
                 .reservation_intact = reservation.intact,
                 .reservation_hash = reservation.hash,
-                .kitty_runs = if (protocol == .kitty and !reservation.intact)
+                .kitty_runs = if (protocol == .kitty and !self.terminal.isInTmux() and !reservation.intact)
                     self.writeKittyReservationRuns({}, placement, 0, self.kittyCopy(placement), false) catch unreachable
                 else
                     0,
                 .oversize = protocol == .fallback and if (self.sameUpload(placement)) |committed| committed.oversize else false,
                 .copy = if (protocol == .kitty) self.kittyCopy(placement) else .none,
+                .placeholder = self.usesKittyPlaceholders(protocol),
             });
         }
     }
@@ -2181,7 +2301,7 @@ pub const CliRenderer = struct {
     ) !KittyTransmit {
         const source = placement.image;
         if (copy != .none or (crop == .pixels and kittyCropApplies(placement))) {
-            const whole = copy == .whole;
+            const whole = copy == .whole and crop == .escape;
             const cropped = try native_image.extract(
                 self.allocator,
                 source,
@@ -2192,7 +2312,7 @@ pub const CliRenderer = struct {
             );
             if (copy != .none) {
                 defer cropped.deinit();
-                const size = self.kittyCopySize(placement, copy);
+                const size = self.kittyCopySize(placement, copy, crop);
                 const resized = try native_image.resize(self.allocator, cropped, size[0], size[1], .area);
                 if (placement.opacity < 255) try applyAlphaOpacity(resized, placement.opacity);
                 return .{ .image = resized, .owned = true };
@@ -2288,24 +2408,34 @@ pub const CliRenderer = struct {
             null) else null;
         const image_id = self.kittyImageId(placement.placement_id);
         const copy = self.kittyCopy(placement);
+        const crop: KittyTransmitCrop = if (tmux) .pixels else .escape;
         const reservation = self.placementReservationState(placement.placement_id);
         // A whole copy depends only on the image and its opacity; a crop also on its rectangle.
+        // Under tmux, U=1 virtual placements bake source crops into transmitted pixels (Ghostty
+        // ignores source rects on U=1), so source changes also retransmit.
         const retransmit = if (previous) |committed| blk: {
             const source_changed = committed.source_x != placement.source_x or committed.source_y != placement.source_y or
                 committed.source_width != placement.source_width or committed.source_height != placement.source_height;
             var shown = placement;
             shown.pixel_width, shown.pixel_height = .{ committed.pixel_width, committed.pixel_height };
             break :blk committed.opacity != placement.opacity or committed.copy != copy or
-                (copy == .crop and (source_changed or !std.mem.eql(u32, &self.kittyCopySize(shown, copy), &self.kittyCopySize(placement, copy))));
+                committed.placeholder != tmux or
+                (tmux and source_changed) or
+                (copy == .crop and (source_changed or !std.mem.eql(u32, &self.kittyCopySize(shown, copy, crop), &self.kittyCopySize(placement, copy, crop))));
         } else false;
         const geometry_changed = if (previous) |committed|
-            committed.x != placement.x or committed.y != placement.y or committed.width != placement.width or
-                committed.height != placement.height or committed.source_x != placement.source_x or
-                committed.source_y != placement.source_y or committed.source_width != placement.source_width or
-                committed.source_height != placement.source_height
+            if (tmux)
+                committed.width != placement.width or committed.height != placement.height
+            else
+                committed.x != placement.x or committed.y != placement.y or committed.width != placement.width or
+                    committed.height != placement.height or committed.source_x != placement.source_x or
+                    committed.source_y != placement.source_y or committed.source_width != placement.source_width or
+                    committed.source_height != placement.source_height
         else
             false;
-        const coverage_changed = if (previous) |committed|
+        const coverage_changed = if (tmux)
+            false
+        else if (previous) |committed|
             committed.reservation_intact != reservation.intact or committed.reservation_hash != reservation.hash
         else
             true;
@@ -2330,13 +2460,24 @@ pub const CliRenderer = struct {
         if (transmits) self.beginUpload(writer, placement);
         defer if (transmits) self.endUpload(writer, placement.placement_id);
         if (transmits) {
-            const transmit = try self.kittyPlacementTransmit(placement, .escape, copy);
+            const transmit = try self.kittyPlacementTransmit(placement, crop, copy);
             defer if (transmit.owned) transmit.image.deinit();
             const directory = if (self.kittyTransport.mode == .file) self.kittyTempDirectory() else "";
             try self.kittyTransport.transmit(self.allocator, writer, transmit.image, image_id, tmux, directory);
             if (self.kittyImageTransportNow()) |now| self.kittyTransport.arm(now);
         }
         if (placement.x < 0 or placement.y < 0) return;
+        if (tmux) {
+            try terminal_image.writeKittyVirtualPlacement(
+                writer,
+                image_id,
+                placement.placement_id,
+                placement.width,
+                placement.height,
+                true,
+            );
+            return;
+        }
         if (!reservation.intact) {
             _ = try self.writeKittyReservationRuns(writer, placement, image_id, copy, tmux);
             return;
@@ -2356,7 +2497,7 @@ pub const CliRenderer = struct {
             source[2],
             source[3],
             terminal_image.kittyPlacementZ(placement.placement_id),
-            tmux,
+            false,
         );
     }
 
@@ -2413,7 +2554,7 @@ pub const CliRenderer = struct {
             if (staged.protocol == .kitty) self.kittyTransport.discard(self.kittyImageId(upload.placement_id));
             // A retry's crop that waits keeps its image, marked to be copied again. A whole copy
             // is chosen again from the image alone, so it waits as a full upload does.
-            const retry = upload.state == .deferred and staged.copy == .crop and !kittyDownscaleApplies(staged.*);
+            const retry = upload.state == .deferred and staged.copy == .crop and !self.kittyAlwaysCrop(staged.*);
             if (upload.state == .too_large or retry) staged.oversize = true else staged.image_handle = 0;
             if (retry) staged.copy = .none;
         }
@@ -2715,6 +2856,7 @@ pub const CliRenderer = struct {
         }
 
         const hyperlinksEnabled = self.terminal.getCapabilities().hyperlinks;
+        const in_tmux = self.terminal.isInTmux();
         var use_row_equality = !should_force and !clears_pending;
         // Rows outside a scene draft's damage equal the presented frame (retained paint).
         const damage = if (clears_pending or has_image_state or tainted or current_written) null else self.scene_damage;
@@ -2738,6 +2880,8 @@ pub const CliRenderer = struct {
 
             self.encode_work.rows_diffed += 1;
             var runLength: u32 = 0;
+            var placeholderRunId: u32 = 0;
+            var placeholderRunBg: RGBA = ansi.rgbColor(0, 0, 0, 0);
             const cells_updated_before_row = cellsUpdated;
 
             for (0..self.width) |ux| {
@@ -2756,43 +2900,70 @@ pub const CliRenderer = struct {
                     // Identical reserved cells still repaint when their
                     // placement's pixels are dirty (e.g. Sixel content change).
                     if (cellsEqual and !(clears_pending and cell_type == gp.CHAR_FLAG_IMAGE and dirtyImageChar(image_dirty_items, cell.char))) {
-                        if (runLength > 0) {
+                        if (runLength > 0 or placeholderRunId != 0) {
                             writer.writeAll(ansi.ANSI.reset) catch {};
                             runLength = 0;
+                            placeholderRunId = 0;
                         }
                         continue;
                     }
                 }
 
-                // Reserved graphics cells display as cleared space; their diff
-                // is placement-level. Only placements whose pixels must be
-                // (re)painted clear their cells, as one batched space run, and
-                // so do cells the presented frame drew on another protocol:
-                // blocks left glyphs there, Sixel its pixels. Fallback
-                // placements materialize as ordinary cells and fall through to
-                // normal diffing.
+                // Reserved graphics cells display as cleared space (or U+10EEEE
+                // placeholders for Kitty inside tmux); their diff is
+                // placement-level. Only placements whose pixels must be
+                // (re)painted update their cells, and so do cells the presented
+                // frame drew on another protocol: blocks left glyphs there,
+                // Sixel its pixels. Fallback placements materialize as ordinary
+                // cells and fall through to normal diffing.
                 if (cell_type == gp.CHAR_FLAG_IMAGE) blk: {
                     const id = gp.imageIdFromChar(cell.char);
                     if (id == 0 or id > image_dirty_items.len) break :blk;
                     const state = &image_dirty_items[id - 1];
                     if (state.protocol == .fallback) break :blk;
-                    if (!should_force and !state.clear and self.shownBlank(currentCell.?.char, state.protocol)) {
-                        if (runLength > 0) {
+                    const tmux_kitty = in_tmux and state.protocol == .kitty;
+                    const skip_clean = self.shownBlank(currentCell.?.char, state.protocol) and
+                        (!tmux_kitty or (gp.imageIdFromChar(currentCell.?.char) == id and buf.rgbaEqual(currentCell.?.bg, cell.bg)));
+                    if (!should_force and !state.clear and skip_clean) {
+                        if (runLength > 0 or placeholderRunId != 0) {
                             writer.writeAll(ansi.ANSI.reset) catch {};
                             runLength = 0;
+                            placeholderRunId = 0;
                         }
-                        if (currentCell.?.char != cell.char) self.currentRenderBuffer.syncCell(x, y, cell);
+                        if (currentCell.?.char != cell.char or tmux_kitty) self.currentRenderBuffer.syncCell(x, y, cell);
                         continue;
                     }
                     if (!frame_started) {
                         self.beginRenderFrame(writer);
                         frame_started = true;
                     }
-                    if (clearRunY != y or clearRunEnd != x) {
-                        writer.writeAll(ansi.ANSI.reset) catch {};
-                        ansi.ANSI.moveToOutput(writer, x + 1, y + 1 + self.renderOffset) catch {};
+                    if (tmux_kitty) {
+                        if (hyperlinksEnabled and currentLinkId != 0) {
+                            writer.writeAll("\x1b]8;;\x1b\\") catch {};
+                            currentLinkId = 0;
+                        }
+                        if (clearRunY != y or clearRunEnd != x) {
+                            placeholderRunId = 0;
+                            ansi.ANSI.moveToOutput(writer, x + 1, y + 1 + self.renderOffset) catch {};
+                        }
+                        self.writeKittyPlaceholderCell(
+                            writer,
+                            next.image_placements.items[id - 1],
+                            self.kittyImageId(id),
+                            x,
+                            y,
+                            cell.bg,
+                            &placeholderRunId,
+                            &placeholderRunBg,
+                        );
+                    } else {
+                        if (clearRunY != y or clearRunEnd != x or placeholderRunId != 0) {
+                            writer.writeAll(ansi.ANSI.reset) catch {};
+                            placeholderRunId = 0;
+                            ansi.ANSI.moveToOutput(writer, x + 1, y + 1 + self.renderOffset) catch {};
+                        }
+                        writer.writeByte(' ') catch {};
                     }
-                    writer.writeByte(' ') catch {};
                     clearRunY = y;
                     clearRunEnd = x + 1;
                     currentFg = null;
@@ -2816,6 +2987,10 @@ pub const CliRenderer = struct {
                 if (!frame_started) {
                     self.beginRenderFrame(writer);
                     frame_started = true;
+                }
+                if (placeholderRunId != 0) {
+                    writer.writeAll(ansi.ANSI.reset) catch {};
+                    placeholderRunId = 0;
                 }
 
                 const fgMatch = currentFg != null and buf.rgbaEqual(currentFg.?, cell.fg);
@@ -2908,7 +3083,9 @@ pub const CliRenderer = struct {
                 cellsUpdated += 1;
             }
             // A new run sets colors but only turns attributes on, so close an attributed run here.
-            if (runLength > 0 and ansi.TextAttributes.getBaseAttributes(currentAttributes.?) != 0) writer.writeAll(ansi.ANSI.reset) catch {};
+            if (placeholderRunId != 0 or (runLength > 0 and ansi.TextAttributes.getBaseAttributes(currentAttributes.?) != 0)) {
+                writer.writeAll(ansi.ANSI.reset) catch {};
+            }
             if (cellsUpdated - cells_updated_before_row == self.width) use_row_equality = false;
         }
 

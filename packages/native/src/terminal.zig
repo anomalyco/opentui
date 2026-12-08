@@ -1963,7 +1963,7 @@ pub fn isXtermJs(self: *Terminal) bool {
     return self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "xterm.js");
 }
 
-pub fn isInTmux(self: *Terminal) bool {
+pub fn isInTmux(self: *const Terminal) bool {
     return self.multiplexer == .tmux;
 }
 
