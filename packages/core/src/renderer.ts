@@ -1,6 +1,7 @@
 import { appendFileSync, writeFileSync } from "node:fs"
 import { Writable } from "node:stream"
 import { StringDecoder } from "node:string_decoder"
+import tty from "node:tty"
 import { ANSI } from "./ansi.js"
 import { destroyTimelineEngine } from "./animation/Timeline.js"
 import { Renderable, RootRenderable } from "./Renderable.js"
@@ -1012,6 +1013,15 @@ export enum MouseButton {
   WHEEL_DOWN = 5,
 }
 
+// A wrapper can pipe process stdout while stdin stays on the terminal (`op run` does to mask secrets). Stdout then has
+// no size, so the terminal's is read from fd 0, which works on Bun and Node alike.
+function terminalSize(stdout: NodeJS.WriteStream): Pick<NodeJS.WriteStream, "columns" | "rows"> {
+  if (stdout.columns || stdout !== process.stdout || !process.stdin.isTTY) return stdout
+  const terminal = new tty.WriteStream(0)
+  terminal.destroy()
+  return { columns: terminal.columns, rows: terminal.rows }
+}
+
 const rendererTracker = singleton("RendererTracker", () => ({
   renderers: new Set<CliRenderer>(),
   streamOwners: new WeakMap<object, CliRenderer>(),
@@ -1032,8 +1042,9 @@ export async function createCliRenderer(config: CliRendererConfig = {}): Promise
   // Prefer real TTY dimensions, then explicit config fallbacks, then defaults.
   // `||` (not `??`) preserves the historical falsy-fallback semantics where
   // `stdout.columns === 0` falls through rather than being treated as valid.
-  const width = stdout.columns || config.width || 80
-  const height = stdout.rows || config.height || 24
+  const { columns, rows } = terminalSize(stdout)
+  const width = columns || config.width || 80
+  const height = rows || config.height || 24
 
   const renderer = new CliRenderer(stdin, stdout, width, height, config)
   try {
@@ -1277,9 +1288,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
 
   private _useConsole: boolean = true
   private sigwinchHandler: () => void = (() => {
-    const width = this.stdout.columns
-    const height = this.stdout.rows
-    if (width > 0 && height > 0) this.requestResize(width, height)
+    const { columns, rows } = terminalSize(this.stdout)
+    if (columns > 0 && rows > 0) this.requestResize(columns, rows)
   }).bind(this)
   private _capabilities: TerminalCapabilities | null = null
   private _latestPointer: { x: number; y: number } = { x: 0, y: 0 }
@@ -4981,10 +4991,12 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     // stdout size stays stale until refreshed. Native resume reserves main-screen rows for the renderer's height, so a
     // new terminal size, or else a size requested while suspended, applies first.
     const stdout = this.stdout as NodeJS.WriteStream & { _refreshSize?: () => void }
-    const { columns, rows } = stdout
+    // A piped stdout has no size of its own; the renderer's stands in for the size before the stop.
+    const { columns = this._terminalWidth, rows = this._terminalHeight } = stdout
     if (this._usesProcessStdout) stdout._refreshSize?.()
-    const resized = stdout.columns > 0 && stdout.rows > 0 && (stdout.columns !== columns || stdout.rows !== rows)
-    const size = resized ? { width: stdout.columns, height: stdout.rows } : this.pendingNativeResize
+    const now = terminalSize(stdout)
+    const resized = now.columns > 0 && now.rows > 0 && (now.columns !== columns || now.rows !== rows)
+    const size = resized ? { width: now.columns, height: now.rows } : this.pendingNativeResize
     this.pendingNativeResize = null
     this.pendingResizeSawDifferentSize = false
     try {
