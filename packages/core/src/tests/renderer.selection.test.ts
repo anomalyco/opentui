@@ -2,6 +2,7 @@ import { test, expect, beforeEach, afterEach } from "bun:test"
 import { createTestRenderer, type MockMouse, type TestRenderer } from "../testing/test-renderer.js"
 import { ManualClock } from "../testing/manual-clock.js"
 import { RGBA } from "../lib/RGBA.js"
+import type { Renderable } from "../Renderable.js"
 import { BoxRenderable } from "../renderables/Box.js"
 import { ScrollBoxRenderable } from "../renderables/ScrollBox.js"
 import { TextRenderable } from "../renderables/Text.js"
@@ -143,6 +144,37 @@ test("selected text merges multiline same-row renderables by visual row", () => 
   renderer.updateSelection(right, right.x + right.width, right.y + 1, { finishDragging: true })
 
   expect(renderer.getSelection()?.getSelectedText()).toBe("A1\nB2")
+})
+
+// A selection over nested boxes selects what it selects over the same lines laid out flat, from every cell and again
+// with a still pointer: a drag that leaves the selection's container widens it at once to the nearest ancestor that
+// holds the renderable under the pointer, and no further (OUT lies outside both layouts).
+test("selection over nested boxes matches a flat layout, also after updates with a still pointer", async () => {
+  const box = (...children: Renderable[]) => {
+    const parent = new BoxRenderable(renderer, { width: 12 })
+    for (const child of children) parent.add(child)
+    return parent
+  }
+  const line = (content: string) => new TextRenderable(renderer, { content })
+  const select = async (layout: BoxRenderable) => {
+    renderer.root.add(layout)
+    await renderOnce()
+    const texts: string[] = []
+    for (let cell = 0; cell < 48; cell++) {
+      clock.advance(1000)
+      await mockMouse.pressDown(0, 0)
+      await mockMouse.moveTo(cell % 12, Math.floor(cell / 12))
+      texts.push(renderer.getSelection()!.getSelectedText())
+      renderer.requestSelectionUpdate()
+      texts.push(renderer.getSelection()!.getSelectedText())
+      await mockMouse.release(0, 0)
+    }
+    layout.destroyRecursively()
+    return texts
+  }
+  renderer.root.add(new TextRenderable(renderer, { content: "OUT", position: "absolute", left: 4, top: 1, zIndex: 1 }))
+  const nested = await select(box(box(box(line("anchor"), line("inner"))), line("outer")))
+  expect(nested).toEqual(await select(box(line("anchor"), line("inner"), line("outer"))))
 })
 
 async function addSelectableText(): Promise<TextRenderable> {

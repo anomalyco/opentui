@@ -2075,6 +2075,40 @@ fn mouse_selection_spans_widgets_in_reading_order() {
     assert_eq!(first.set_text("first line").selected_text(), "");
 }
 
+// A selection over nested views selects what it selects over the same lines laid out flat, from every cell and again
+// with a still pointer: a drag that leaves the selection's container widens it at once to the nearest ancestor that
+// holds the widget under the pointer, and no further (OUT lies outside both layouts).
+#[test]
+fn a_selection_over_nested_views_matches_a_flat_layout_at_a_still_pointer() {
+    let select = |nested: bool| {
+        let app = TestApp::new(12, 4);
+        let lines = ["anchor", "inner", "outer"].map(|line| Text::new(&app, line));
+        let (layout, mid, inner) = (View::new(&app), View::new(&app), View::new(&app));
+        if nested {
+            inner.add(&lines[0]).add(&lines[1]);
+            mid.add(&inner);
+            layout.add(&mid).add(&lines[2]);
+        } else {
+            layout.add(&lines[0]).add(&lines[1]).add(&lines[2]);
+        }
+        let out = Text::new(&app, "OUT").absolute().position(Edge::Left, 4).position(Edge::Top, 1).z_index(1);
+        app.root().add(&layout).add(&out);
+        app.render();
+        let mut texts = Vec::new();
+        for (x, y) in (0..4).flat_map(|y| (0..12).map(move |x| (x, y))) {
+            app.advance(Duration::from_secs(1));
+            app.mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+            for _ in 0..2 {
+                app.mouse(MouseEventKind::Drag(MouseButton::Left), x, y);
+                texts.push(app.selected_text());
+            }
+            app.mouse(MouseEventKind::Up(MouseButton::Left), 0, 0);
+        }
+        texts
+    };
+    assert_eq!(select(true), select(false));
+}
+
 #[test]
 fn double_and_triple_clicks_select_words_and_lines() {
     let app = TestApp::new(24, 2);
