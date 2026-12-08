@@ -4,6 +4,7 @@ import { NativeSession } from "../NativeSession.js"
 import { CliRenderEvents } from "../renderer.js"
 import { Renderable, RenderableEvents } from "../Renderable.js"
 import { BoxRenderable } from "../renderables/Box.js"
+import { RGBA } from "../lib/RGBA.js"
 import { CodeRenderable } from "../renderables/Code.js"
 import { EmbeddedTerminalRenderable } from "../renderables/EmbeddedTerminal.js"
 import { TextRenderable } from "../renderables/Text.js"
@@ -574,6 +575,11 @@ test.each<[string, string | string[], string[], TestRendererOptions?]>([
     expect(snapshot.width).toBe(Math.max(1, rowColumns))
     const row = decoder.decode(snapshot.getRealCharBytes(true)).trimEnd()
     written.push(`${row}:${rowColumns}${trailingNewline ? "\n" : ""}`)
+    // Captured rows are plain text: every cell keeps the terminal's default foreground.
+    const intents = (snapshot as OptimizedBuffer).withBuffers(({ fg }) =>
+      Array.from({ length: rowColumns }, (_, x) => RGBA.fromArray(fg.slice(x * 4, x * 4 + 4)).intent),
+    )
+    expect(intents.filter((intent) => intent !== "default")).toEqual([])
   })
   // A frame after each write: writes within one frame join into one.
   for (const write of [text].flat()) (stdout.write(write), await frame())
