@@ -86,6 +86,16 @@ $ bun test
 
 `screen()` reads the private cell buffer from the last paint. Call it after a frame renders. It trims the end of each line and drops trailing empty rows. `columns` and `rows` are the renderable's current layout size. Cursor state also comes from the last compose, not from `write()` alone.
 
+## Set default colors
+
+Pass the host palette to the embedded terminal before writing child output.
+
+```typescript
+terminal.setDefaultColors(await renderer.getPalette({ size: 256 }))
+```
+
+The method accepts up to 256 palette entries and default foreground and background colors as `#RRGGBB` strings. Missing and `null` values use the built-in defaults. Call it again when the host palette changes. Child OSC color overrides stay active until the child resets them, then resolve to the configured defaults.
+
 ## Attach a process
 
 Give every child output chunk to `write()`. Give every `onData` payload to the child. Resize the child from `onTerminalResize`.

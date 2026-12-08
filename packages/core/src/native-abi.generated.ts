@@ -1,7 +1,7 @@
 // Generated from packages/native/include/opentui.h and scripts/native-abi-pointers.ts.
 // Run `bun run generate:abi` in packages/core. Do not edit.
 // Inspect audit input: bun scripts/native-abi.ts --audit
-// ABI audit SHA-256: c742b59758d009de276ed334fe95e400e8b65c16ff22a859ed1ca750e2149e33
+// ABI audit SHA-256: 76d24bca02c6ca8d3a3784912df799eec1e99c1601f7b1565bb2c54204e9e085
 
 export const OT_CONTEXT_ABI_VERSION = 2
 export const OT_OK = 0
@@ -368,6 +368,7 @@ export const OT_EMBEDDED_TERMINAL_BUTTON_FIVE = 5
 export const OT_EMBEDDED_TERMINAL_BUTTON_SIX = 6
 export const OT_EMBEDDED_TERMINAL_BUTTON_SEVEN = 7
 export const OT_EMBEDDED_TERMINAL_INPUT_BYTES_MAX = 1048576
+export const OT_EMBEDDED_TERMINAL_DEFAULT_COLOR = 16777216
 export const OT_EMBEDDED_TERMINAL_INVALIDATE = 0
 export const OT_EMBEDDED_TERMINAL_SCROLL = 1
 export const OT_EMBEDDED_TERMINAL_CLEAR_SELECTION = 2
@@ -928,6 +929,7 @@ export const nativeSymbols = {
   ot_embedded_terminal_destroy: { args: ["ptr", "buffer"], returns: "i32" },
   ot_embedded_terminal_write: { args: ["ptr", "buffer", "ptr", "u32"], returns: "i32" },
   ot_embedded_terminal_resize: { args: ["ptr", "buffer", "u32", "u32"], returns: "i32" },
+  ot_embedded_terminal_set_default_colors: { args: ["ptr", "buffer", "ptr", "u32", "u32", "u32"], returns: "i32" },
   ot_embedded_terminal_command: { args: ["ptr", "buffer", "u32", "i32"], returns: "i32" },
   ot_embedded_terminal_set_selection: { args: ["ptr", "buffer", "u32", "u32", "u32", "u32"], returns: "i32" },
   ot_embedded_terminal_get_selected_text: { args: ["ptr", "buffer", "ptr", "u32", "buffer"], returns: "i32" },
@@ -2929,6 +2931,7 @@ export const nativeConstants = {
   OT_EMBEDDED_TERMINAL_BUTTON_SIX: 6,
   OT_EMBEDDED_TERMINAL_BUTTON_SEVEN: 7,
   OT_EMBEDDED_TERMINAL_INPUT_BYTES_MAX: 1048576,
+  OT_EMBEDDED_TERMINAL_DEFAULT_COLOR: 16777216,
   OT_EMBEDDED_TERMINAL_INVALIDATE: 0,
   OT_EMBEDDED_TERMINAL_SCROLL: 1,
   OT_EMBEDDED_TERMINAL_CLEAR_SELECTION: 2,

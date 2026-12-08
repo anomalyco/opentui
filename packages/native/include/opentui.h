@@ -1474,6 +1474,14 @@ ot_status ot_embedded_terminal_create(ot_context *, const ot_embedded_terminal_o
 ot_status ot_embedded_terminal_destroy(ot_context *, const ot_handle *terminal);
 ot_status ot_embedded_terminal_write(ot_context *, const ot_handle *terminal, const uint8_t *bytes, uint32_t byte_count);
 ot_status ot_embedded_terminal_resize(ot_context *, const ot_handle *terminal, uint32_t cols, uint32_t rows);
+
+/* Replace VT defaults while retaining colors set by child OSC sequences.
+ * Palette entries and foreground/background are packed 0xRRGGBB.
+ * DEFAULT_COLOR and missing entries use the emulator's built-in defaults.
+ * A NULL palette requires a zero color_count. At most 256 entries are copied. */
+#define OT_EMBEDDED_TERMINAL_DEFAULT_COLOR UINT32_C(0x1000000)
+ot_status ot_embedded_terminal_set_default_colors(ot_context *, const ot_handle *terminal,
+    const uint32_t *palette, uint32_t color_count, uint32_t foreground, uint32_t background);
 #define OT_EMBEDDED_TERMINAL_INVALIDATE UINT32_C(0)
 #define OT_EMBEDDED_TERMINAL_SCROLL UINT32_C(1)
 #define OT_EMBEDDED_TERMINAL_CLEAR_SELECTION UINT32_C(2)
