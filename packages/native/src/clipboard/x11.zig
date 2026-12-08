@@ -330,7 +330,7 @@ pub const Connection = struct {
         const connection_error = self.symbols.xcb_connection_has_error(connection);
         if (connection_error != 0) {
             const display = linux.bounded(posix_io.getEnv("DISPLAY") orelse "");
-            linux.recordCause(.x11, .x11_connect, "X11 connection to display {s} failed (xcb error {d})", .{ display, connection_error });
+            linux.recordCause(.x11, .x11_connect, "X11 connection to display {s} failed (error {d})", .{ display, connection_error });
             self.phase = .unsupported;
             return .unsupported;
         }
@@ -2765,7 +2765,7 @@ test "X11 connect failures report their cause once per process" {
         .{ .display = "example.com:0", .reports = "Clipboard: cannot connect to X11 display example.com:0: UnsupportedDisplay\n" },
         .{ .display = "/nonexistent-427/X0", .reports = "Clipboard: cannot connect to X11 display /nonexistent-427/X0: FileNotFound\n" },
         .{ .display = &long_display, .reports = try std.fmt.bufPrint(&long_report, "Clipboard: cannot connect to X11 display {s}: UnsupportedDisplay\n", .{long_display[0..256]}) },
-        .{ .display = ":0", .connected = true, .error_code = 1, .reports = "Clipboard: X11 connection to display :0 failed (xcb error 1)\n" },
+        .{ .display = ":0", .connected = true, .error_code = 1, .reports = "Clipboard: X11 connection to display :0 failed (error 1)\n" },
         .{ .display = ":0", .connected = true, .reports = "" },
     };
     for (cases) |case| {
