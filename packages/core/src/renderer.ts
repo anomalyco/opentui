@@ -5320,7 +5320,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     try {
       this.stdin.setRawMode?.(false)
     } catch (e) {
-      console.error("Error disabling raw mode:", e)
+      // A terminal that hung up fails with EIO: Node says "setRawMode EIO", Bun "setRawMode failed with errno: 5".
+      if (!/\b(EIO|errno: 5)$/.test(String(e))) console.error("Error disabling raw mode:", e)
     }
     if (flushInput && this.stdin === process.stdin) this.lib.terminalFlushInput()
   }
