@@ -1,4 +1,10 @@
-import { ImageRenderable, TextNodeRenderable, TextRenderable, type Renderable } from "@opentui/core"
+import {
+  ImageRenderable,
+  LineNumberRenderable,
+  TextNodeRenderable,
+  TextRenderable,
+  type Renderable,
+} from "@opentui/core"
 import pkgJson from "../../package.json" with { type: "json" }
 import { createContext } from "react"
 import type { HostConfig, ReactContext } from "react-reconciler"
@@ -78,10 +84,12 @@ export const hostConfig: HostConfig<
   // Remove a child from a parent. During coordinated teardown (for example
   // renderer.destroy() triggering root.unmount() via onDestroy) the renderable
   // tree may already be destroyed when React commits its deletion effects, so
-  // an already-detached child is expected and must not be re-removed.
+  // an already-detached child is expected and must not be re-removed. A
+  // line-number's only attached child is its target, which it must release.
   removeChild(parent: Instance, child: Instance) {
     if (!child.parent) return
-    parent.remove(child)
+    if (parent instanceof LineNumberRenderable) parent.clearTarget()
+    else parent.remove(child)
   },
 
   // Insert a child before another child

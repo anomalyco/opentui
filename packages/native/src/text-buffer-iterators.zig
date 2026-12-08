@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const seg_mod = @import("text-buffer-segment.zig");
 const mem_registry_mod = @import("mem-registry.zig");
 const utf8 = @import("utf8.zig");
+const uucode = @import("uucode");
 
 const Segment = seg_mod.Segment;
 const UnifiedRope = seg_mod.UnifiedRope;
@@ -341,6 +342,8 @@ pub fn getPrevGraphemeWidth(rope: *const UnifiedRope, mem_registry: *const MemRe
 /// Automatically snaps to grapheme boundaries:
 /// - start_offset snaps backward to the containing grapheme
 /// - end_offset snaps forward to include a partially selected grapheme
+/// Zero-width text on a range edge is copied only where it starts a line (start edge) or ends one
+/// (end edge), however the text is split into chunks, and always at the end of the text.
 /// Returns bytes written, or the exact byte count when out_buffer is null.
 pub fn extractTextBetweenOffsets(
     rope: *const UnifiedRope,
@@ -355,7 +358,8 @@ pub fn extractTextBetweenOffsets(
     if (start_offset >= end_offset) return 0;
     if (out_buffer) |out| if (out.len == 0) return 0;
 
-    const first = rope.findByWeight(start_offset) orelse return 0;
+    // The leaf holding the cell before the start: a break when the start is a line start.
+    const first = rope.findByWeight(start_offset -| 1) orelse return 0;
 
     const Context = struct {
         mem_registry: *const MemRegistry,
@@ -366,16 +370,27 @@ pub fn extractTextBetweenOffsets(
         col_offset: u32,
         start: u32,
         end: u32,
+        /// A line break, or the start of the text, came just before `start`.
+        line_start: bool,
+        /// Output length before the zero-width text at the end cell, which a line break must follow.
+        held: ?usize = null,
         width_method: utf8.WidthMethod,
 
         fn walk(ctx_ptr: *anyopaque, segment: *const Segment, _: u32) UnifiedRope.Node.WalkerResult {
             const ctx = @as(*@This(), @ptrCast(@alignCast(ctx_ptr)));
-            if (ctx.col_offset >= ctx.end) return .{ .keep_walking = false };
+            if (ctx.col_offset >= ctx.end) {
+                const chunk = segment.asText() orelse return .{ .keep_walking = false };
+                if (chunk.width_cols > 0 or ctx.held == null) {
+                    ctx.out_index = ctx.held orelse ctx.out_index;
+                    return .{ .keep_walking = false };
+                }
+            }
             if (segment.asText()) |chunk| {
                 ctx.text(chunk);
             } else if (segment.isBreak()) {
                 if (ctx.col_offset >= ctx.start) ctx.append("\n");
                 ctx.col_offset += 1;
+                ctx.line_start = true;
             }
             return .{};
         }
@@ -385,18 +400,18 @@ pub fn extractTextBetweenOffsets(
             const chunk_end_offset = chunk_start_offset + chunk.width_cols;
             ctx.col_offset = chunk_end_offset;
 
-            if (chunk_end_offset <= ctx.start) return;
+            if (chunk_end_offset <= ctx.start and !ctx.line_start) return;
 
             const chunk_bytes = chunk.getBytes(ctx.mem_registry);
             const is_ascii_only = (chunk.flags & TextChunk.Flags.ASCII_ONLY) != 0;
 
             const local_start_col: u32 = if (ctx.start > chunk_start_offset) ctx.start - chunk_start_offset else 0;
-            const local_end_col: u32 = @min(ctx.end - chunk_start_offset, chunk.width_cols);
+            const local_end_col: u32 = @min(ctx.end -| chunk_start_offset, chunk.width_cols);
 
             var byte_start: u32 = 0;
             var byte_end: u32 = @intCast(chunk_bytes.len);
 
-            if (local_start_col > 0) {
+            if (local_start_col > 0 or (ctx.start == chunk_start_offset and !ctx.line_start)) {
                 const start_result = utf8.findGraphemePosByWidth(chunk_bytes, local_start_col, ctx.tab_width, ctx.control_display, is_ascii_only, false, ctx.width_method);
                 byte_start = start_result.byte_offset;
             }
@@ -408,7 +423,27 @@ pub fn extractTextBetweenOffsets(
 
             if (byte_start < byte_end and byte_start < chunk_bytes.len) {
                 const actual_end = @min(byte_end, @as(u32, @intCast(chunk_bytes.len)));
-                ctx.append(chunk_bytes[byte_start..actual_end]);
+                // A whole chunk that reaches the end cell: its zero-width tail is held, and so are the
+                // zero-width chunks after it.
+                const holds = ctx.held == null and chunk_end_offset >= ctx.end and actual_end == chunk_bytes.len;
+                // One pass: the zero-width graphemes after the last one with cells.
+                var zero_width: ?usize = null;
+                var break_state: uucode.grapheme.BreakState = .default;
+                var prev_cp: ?u21 = null;
+                var pos: usize = byte_start;
+                while (holds and pos < actual_end) {
+                    const decoded = utf8.decodeUtf8Unchecked(chunk_bytes, pos);
+                    if (utf8.isGraphemeBreak(prev_cp, decoded.cp, &break_state, ctx.width_method)) {
+                        const width = utf8.getGraphemeWidthAt(chunk_bytes, pos, ctx.tab_width, ctx.control_display, ctx.width_method);
+                        zero_width = if (width > 0) null else zero_width orelse pos;
+                    }
+                    prev_cp = decoded.cp;
+                    pos += decoded.len;
+                }
+                const tail = zero_width orelse actual_end;
+                ctx.append(chunk_bytes[byte_start..tail]);
+                if (holds) ctx.held = ctx.out_index;
+                ctx.append(chunk_bytes[tail..actual_end]);
             }
         }
 
@@ -430,11 +465,12 @@ pub fn extractTextBetweenOffsets(
         .out_buffer = out_buffer,
         .col_offset = first.start_weight,
         .start = start_offset,
-        .end = end_offset,
+        .end = if (end_offset >= rope.totalWeight()) std.math.maxInt(u32) else end_offset,
+        .line_start = start_offset == 0,
         .width_method = width_method,
     };
 
-    rope.walk_from(first.leaf_index, &ctx, Context.walk) catch unreachable;
+    rope.walk_from(if (start_offset == 0) 0 else first.leaf_index, &ctx, Context.walk) catch unreachable;
 
     return ctx.out_index;
 }

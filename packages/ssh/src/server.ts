@@ -44,7 +44,9 @@ function buildServer<Id extends Identity>(
     sessionLimits: runtime.sessionLimits,
   })
 
-  const sshServer = new Ssh2Server({ hostKeys: runtime.hostKeys }, connectionHandler.onConnection)
+  // No compression: ssh2's keepalive timer can throw once its compressor is closed, and that ends the process.
+  const algorithms = { compress: ["none" as const] }
+  const sshServer = new Ssh2Server({ hostKeys: runtime.hostKeys, algorithms }, connectionHandler.onConnection)
   let reportsServerErrors = false
   let bindingAttempts = 0
   sshServer.on("error", (err: Error) => {

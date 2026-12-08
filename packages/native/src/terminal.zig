@@ -398,7 +398,7 @@ pub fn queryTerminalSend(self: *Terminal, tty: anytype) !void {
     self.state.theme_queries_sent = true;
 
     // Send xtversion first (used for tmux detection)
-    try tty.writeAll(ansi.ANSI.xtversion ++ ansi.ANSI.hideCursor);
+    try tty.writeAll(ansi.ANSI.xtversion);
 
     // Capture the startup cursor position, which seeds the split scrollback.
     try tty.writeAll(ansi.ANSI.cursorPositionRequest);
@@ -418,9 +418,11 @@ pub fn queryTerminalSend(self: *Terminal, tty: anytype) !void {
     self.recordKittyQuery();
 
     // Inside tmux, graphics replies cannot describe the passthrough endpoint.
-    if (!self.skip_graphics_query and !self.isInTmux()) try tty.writeAll(ansi.ANSI.kittyGraphicsQuery);
+    if (!self.skip_graphics_query and !self.isInTmux() and !self.remoteTmuxHint()) try tty.writeAll(ansi.ANSI.kittyGraphicsQuery);
     // Its reply settles the 2026 decision and Sixel; sentinel mode sends it at the end of setup instead.
     if (!self.reply_sentinel) try tty.writeAll(ansi.ANSI.primaryDeviceAttrs);
+    // Last: ConEmu holds a write's final `ESC \` and then skips two bytes of the next write, the `ESC [` of `?1049h`.
+    try tty.writeAll(ansi.ANSI.hideCursor);
 
     // Only queryExplicitWidth's own reports count; a key between packets is not one.
     self.explicit_width_probe_reports_pending = 0;
@@ -726,6 +728,8 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
 
     // Always just try to enable bracketed paste, even if it was reported as not supported
     self.caps.bracketed_paste = true;
+    // The same for focus reports: Konsole, Zellij, mosh and tmux before 3.6 send them but answer no DECRQM 1004.
+    self.caps.focus_tracking = true;
 
     if (self.opts.remote_mode == .remote) {
         self.remote = true;
@@ -1319,6 +1323,16 @@ fn identityEnv(self: *const Terminal) ?*const std.process.Environ.Map {
     return env_map;
 }
 
+/// A remote client's TMUX (a tmux server started from an ssh login) or tmux TERM (ssh from a client tmux):
+/// tmux shows an unwrapped graphics query as its pane title, and its XTVERSION reply comes after the startup
+/// batch. The hint only holds that query back; like the other identity keys, it does not name the multiplexer.
+fn remoteTmuxHint(self: *const Terminal) bool {
+    if (self.identityEnv() != null) return false;
+    const env = self.opts.env_map orelse return false;
+    const tmux: []const u8 = env.get("TMUX") orelse "";
+    return tmux.len > 0 or std.mem.startsWith(u8, env.get("TERM") orelse "", "tmux");
+}
+
 /// TERM comes from the innermost terminal. TERM_PROGRAM can be inherited from the terminal that
 /// started it, so it counts only when TERM does not name another terminal.
 fn envWidthIdentity(self: *const Terminal, env: *const std.process.Environ.Map) WidthIdentity {
@@ -1508,16 +1522,11 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     self.caps.unicode = self.selectWidthMethod();
     if (self.isInTmux()) {
         self.caps.explicit_cursor_positioning = true;
-        // tmux has reported pane focus changes since 1.8 but answers DECRQM
-        // for mode 1004 only since 3.6.
-        self.caps.focus_tracking = true;
 
         // Graphics replies inside tmux either have no pane ownership (Kitty
         // passthrough) or describe tmux itself rather than the passthrough
         // endpoint (DA/Sixel). Neither can select an outer image protocol.
-        self.kitty_graphics_queried = false;
         self.caps.kitty_graphics = false;
-        self.sixel_queried = false;
         self.caps.sixel = false;
     }
 }
@@ -1946,6 +1955,12 @@ pub fn isXtversionTmux(self: *Terminal) bool {
 
 pub fn isXtversionZellij(self: *Terminal) bool {
     return self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "Zellij");
+}
+
+/// xterm.js, which VS Code's terminal uses. Its Kitty graphics hide a negative z behind the background, drop an image
+/// when its cells are written, and free the upload with a deleted placement, so images don't choose them by default.
+pub fn isXtermJs(self: *Terminal) bool {
+    return self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "xterm.js");
 }
 
 pub fn isInTmux(self: *Terminal) bool {

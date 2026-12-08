@@ -100,6 +100,10 @@ impl TerminalPalette {
 
 /// Asks the terminal for its first `size` palette colors (OSC 4, at most 256) and its default and cursor colors
 /// (OSC 10, 11, 12), with the same rules as [`query_colors`]. Core asks the same questions with `getPalette`.
+///
+/// It asks for the default colors first, and for the palette and cursor color only when one of them came back, waiting
+/// up to `timeout` for each answer. A terminal that reports neither gets no palette query, and the palette has no
+/// colors; Windows 10's console is reported to be one, and to type the rest of a long palette answer into the app.
 pub fn query_palette(size: u16, timeout: Duration) -> io::Result<Option<TerminalPalette>> {
     let Some(mut port) = LocalPort::open()? else { return Ok(None) };
     palette_on(&mut port, size, timeout).map(Some)
@@ -109,10 +113,8 @@ pub fn query_palette(size: u16, timeout: Duration) -> io::Result<Option<Terminal
 pub(crate) fn palette_on(port: &mut impl QueryPort, size: u16, timeout: Duration) -> io::Result<TerminalPalette> {
     use crate::input::{OscColor, osc_color};
     let size = size.min(256);
-    let mut request: Vec<u8> = (0..size).flat_map(|index| format!("\x1b]4;{index};?\x07").into_bytes()).collect();
-    request.extend_from_slice(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
     let mut palette = TerminalPalette { colors: vec![None; usize::from(size)], ..Default::default() };
-    query(port, &request, timeout, |reply| match osc_color(reply) {
+    let record = |palette: &mut TerminalPalette, reply: &[u8]| match osc_color(reply) {
         Some(OscColor::Palette(index, color)) => {
             if let Some(slot) = palette.colors.get_mut(usize::from(index)) {
                 *slot = Some(color);
@@ -122,8 +124,24 @@ pub(crate) fn palette_on(port: &mut impl QueryPort, size: u16, timeout: Duration
         Some(OscColor::Background(color)) => palette.background = Some(color),
         Some(OscColor::Cursor(color)) => palette.cursor = Some(color),
         None => {}
-    })?;
+    };
+    let answered = query(port, DEFAULT_COLORS_QUERY, timeout, |reply| record(&mut palette, reply))?;
+    // Windows 10's console is reported to send no default color, to cut its replies to a long palette query short, and
+    // to pass the rest on as typed text. The palette gets its own wait, for links slower than half of it.
+    if answered && (palette.foreground.is_some() || palette.background.is_some()) {
+        query(port, &palette_query(size), timeout, |reply| record(&mut palette, reply))?;
+    }
     Ok(palette)
+}
+
+/// Asks for the default foreground and background colors.
+pub(crate) const DEFAULT_COLORS_QUERY: &[u8] = b"\x1b]10;?\x07\x1b]11;?\x07";
+
+/// Asks for the first `size` palette colors and the cursor color.
+pub(crate) fn palette_query(size: u16) -> Vec<u8> {
+    let mut request: Vec<u8> = (0..size).flat_map(|index| format!("\x1b]4;{index};?\x07").into_bytes()).collect();
+    request.extend_from_slice(b"\x1b]12;?\x07");
+    request
 }
 
 /// Where a terminal query goes: the local terminal, or a [`RemoteTerminal`](crate::remote::RemoteTerminal).
@@ -167,13 +185,13 @@ impl QueryPort for LocalPort {
 }
 
 /// Writes `request` followed by a device attributes query, then hands each reply to `on_reply` until the terminal
-/// answers that query or `timeout` passes. Other input is discarded.
+/// answers that query or `timeout` passes. Returns whether the terminal answered. Other input is discarded.
 fn query(
     port: &mut impl QueryPort,
     request: &[u8],
     timeout: Duration,
     mut on_reply: impl FnMut(&[u8]),
-) -> io::Result<()> {
+) -> io::Result<bool> {
     use crate::input::{Expectations, Input, Parser, is_device_attributes};
     // No Session exists yet. A reply split across reads waits for its rest instead of being cut short.
     let (mut parser, mut inputs) = (Parser::standalone().map_err(io::Error::other)?, Vec::new());
@@ -186,20 +204,20 @@ fn query(
     loop {
         let left = deadline.map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()));
         if left.is_zero() {
-            return Ok(());
+            return Ok(false);
         }
         if !port.wait_input(left)? {
             continue;
         }
         match port.read(&mut bytes)? {
-            Some(0) => return Ok(()),
+            Some(0) => return Ok(false),
             Some(count) => parser.feed(&bytes[..count], Instant::now(), &mut inputs).map_err(io::Error::other)?,
             None => continue,
         }
         for input in inputs.drain(..) {
             let Input::Reply(reply) = input else { continue };
             if is_device_attributes(&reply) {
-                return Ok(());
+                return Ok(true);
             }
             on_reply(&reply);
         }
@@ -324,12 +342,89 @@ pub(crate) mod tests {
     /// Writes straight to the process's stderr: the test harness captures `eprintln!`, not the descriptor or handle.
     pub(crate) use super::os::tests::write_stderr;
 
+    /// A terminal that answers each device attributes query with the next of `replies`, one round trip `rtt` later, and
+    /// records what it was sent.
+    struct Script {
+        replies: Vec<Vec<u8>>,
+        rtt: Duration,
+        input: Vec<u8>,
+        due: Instant,
+        sent: Vec<u8>,
+    }
+
+    impl Script {
+        fn new(replies: Vec<Vec<u8>>, rtt: Duration) -> Self {
+            Self { replies, rtt, input: Vec::new(), due: Instant::now(), sent: Vec::new() }
+        }
+    }
+
+    impl QueryPort for Script {
+        fn write_all(&mut self, bytes: &[u8], _deadline: Option<Instant>) -> io::Result<()> {
+            self.sent.extend_from_slice(bytes);
+            if bytes == b"\x1b[c" && !self.replies.is_empty() {
+                self.input.extend(self.replies.remove(0));
+                self.due = Instant::now() + self.rtt;
+            }
+            Ok(())
+        }
+
+        fn wait_input(&mut self, timeout: Duration) -> io::Result<bool> {
+            let left = if self.input.is_empty() { timeout } else { self.due.saturating_duration_since(Instant::now()) };
+            std::thread::sleep(left.min(timeout));
+            Ok(!self.input.is_empty() && Instant::now() >= self.due)
+        }
+
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<Option<usize>> {
+            let count = self.input.len().min(bytes.len());
+            bytes[..count].copy_from_slice(&self.input[..count]);
+            self.input.drain(..count);
+            Ok(Some(count))
+        }
+    }
+
+    // Expected: a terminal that reports no default color gets no palette query, as Windows 10's console is reported to
+    // cut the replies to one short and pass the rest on as typed text; one that reports a default color gets the
+    // palette and cursor queries once, with their own wait.
+    // Actual: every terminal got the whole batch at once.
+    #[test]
+    fn the_palette_is_asked_for_only_after_a_default_color_came_back() {
+        let (defaults, palette) =
+            ("\x1b]10;?\x07\x1b]11;?\x07\x1b[c", "\x1b]4;0;?\x07\x1b]4;1;?\x07\x1b]12;?\x07\x1b[c");
+        let (white, red) = (Some(Color::rgb(255, 255, 255)), Some(Color::rgb(255, 0, 0)));
+        let (da, answered) = (b"\x1b[?62;22c".to_vec(), b"\x1b]11;rgb:ff/ff/ff\x07\x1b[?62;22c".to_vec());
+        // The replies to each device attributes query, what was sent, and the colors and background that came back.
+        // A terminal that answers nothing waits one timeout; one that never answers the palette query, two.
+        let rows = [
+            (vec![], defaults.to_owned(), vec![None, None], None),
+            (vec![da], defaults.to_owned(), vec![None, None], None),
+            (
+                vec![answered.clone(), b"\x1b]4;1;rgb:ff/00/00\x07\x1b[?62;22c".to_vec()],
+                format!("{defaults}{palette}"),
+                vec![None, red],
+                white,
+            ),
+            (vec![answered.clone()], format!("{defaults}{palette}"), vec![None, None], white),
+        ];
+        for (replies, sent, colors, background) in rows {
+            let mut port = Script::new(replies, Duration::ZERO);
+            let got = palette_on(&mut port, 2, Duration::from_millis(50)).unwrap();
+            assert_eq!(String::from_utf8_lossy(&port.sent), sent);
+            assert_eq!((got.colors, got.background), (colors, background), "{sent:?}");
+        }
+        // A link slower than half the wait still gets the palette.
+        let colors: String = (0..16).map(|index| format!("\x1b]4;{index};rgb:ff/00/00\x07")).collect();
+        let mut port =
+            Script::new(vec![answered, format!("{colors}\x1b[?62;22c").into_bytes()], Duration::from_millis(150));
+        assert_eq!(palette_on(&mut port, 16, Duration::from_millis(250)).unwrap().colors, vec![red; 16]);
+    }
+
     // Expected: `StderrCapture::stop` returns everything written to stderr before it was called, so `App::run` can
     // write all of it to the real stderr afterwards.
     // Actual: `stop` restored the descriptor and took the kept bytes at once, without draining the pipe, so text
     // still in the pipe (here, because the reader is busy with an earlier line) was lost; the reader later handed it
     // to the console of an app that was gone.
     #[test]
+    #[expect(clippy::let_underscore_must_use, reason = "either side of a channel may leave first")]
     fn stderr_capture_stop_loses_text_the_reader_has_not_read_yet() {
         use std::sync::mpsc;
         let _guard = STDERR_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

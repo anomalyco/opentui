@@ -46,21 +46,23 @@ use crate::error::{Error, Result, Status};
 use crate::host::{Host, HostOptions};
 use crate::input::{Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use crate::native::{
-    Context, Control, CursorUpdate, Draft, FrameOptions, HostRequest, MousePointer, ProgramStatus, Pump, Remote,
-    RenderOutcome, RendererState, Session, WidthMethod,
+    Context, Control, CursorUpdate, Draft, FrameOptions, Hooks, HostRequest, KittyImageTransport,
+    KittyImageTransportStatus, MousePointer, ProgramResume, ProgramStatus, Pump, Remote, RenderOutcome, RendererState,
+    SelectionColors, Session, WidthMethod,
 };
 use crate::post::{Area, PostState};
 use crate::remote::RemoteTerminal;
+use crate::syntax::SyntaxTheme;
 use crate::term::{QueryPort, TerminalPalette};
 use crate::theme::{Theme, ThemeMode};
 use crate::widget::{AnyWidget, Behavior, Callbacks, Element, Painter, ScrollInner, View, Widget};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
     /// More environment the terminal of a headless app made on this thread reports
@@ -265,6 +267,7 @@ struct AppHandlers {
     color_scheme: Callbacks<()>,
     palette: Callbacks<TerminalPalette>,
     frame_dropped: Callbacks<FrameDropped>,
+    layout_changed: Callbacks<(u32, u32)>,
 }
 
 /// Handlers for one message type. Shared, so delivering a message holds no borrow of the map while they run.
@@ -298,6 +301,8 @@ pub(crate) struct AppInner {
     options: AppOptions,
     /// The theme new widgets read, from [`AppOptions`] until [`App::set_theme`] changes it.
     theme: Cell<Theme>,
+    /// The syntax theme for `theme` that views start with, shared by all of them.
+    syntax: RefCell<Option<(Theme, Arc<SyntaxTheme>)>>,
     /// Whether the app runs on a remote terminal, which waits here until [`App::run`].
     remote: bool,
     remote_terminal: RefCell<Option<RemoteTerminal>>,
@@ -332,9 +337,15 @@ pub(crate) struct AppInner {
     proxy: Arc<proxy::Shared>,
     size: Cell<(u16, u16)>,
     title: RefCell<Option<String>>,
+    /// The terminal's OSC 7577 token, from [`App::set_program_resume_token`].
+    resume_token: RefCell<Option<String>>,
+    /// The last valid OSC 7577 report, `argv` and `cwd`, sent again each time the terminal becomes active.
+    resume_report: RefCell<Option<(Vec<String>, String)>>,
     terminal_active: Cell<bool>,
     theme_mode: Cell<Option<ThemeMode>>,
     palette: RefCell<Option<TerminalPalette>>,
+    /// The terminal reported a default color, so it can answer palette queries ([`crate::term::query_palette`]).
+    default_colors: Cell<bool>,
     palette_epoch: Cell<u32>,
     palette_refresh: RefCell<Option<palette::Refresh>>,
     stats: Cell<FrameStats>,
@@ -410,8 +421,8 @@ fn wants_colors(options: &AppOptions) -> bool {
     options.palette_size > 0 || options.light_theme.is_some()
 }
 
-/// Asks the terminal for the palette `options` wants, or else only for its colors. One round trip answers both
-/// questions; the palette query includes the theme colors.
+/// Asks the terminal for the palette `options` wants, or else only for its colors. The palette query includes the
+/// theme colors.
 fn ask_terminal(options: &AppOptions, port: &mut impl QueryPort) -> (Option<ThemeMode>, Option<TerminalPalette>) {
     if options.palette_size > 0 {
         let palette = crate::term::palette_on(port, options.palette_size, COLOR_QUERY_WAIT).ok();
@@ -445,15 +456,16 @@ impl App {
     ///
     /// To choose between [`AppOptions::theme`] and [`AppOptions::light_theme`], or to read the palette
     /// [`AppOptions::palette_size`] asks for, it first asks the terminal for its colors: it puts the terminal in raw
-    /// mode for up to a quarter second, and input typed meanwhile is lost. [`AppOptions::with_theme`] with no palette
-    /// skips that.
+    /// mode for up to a quarter second, or twice that for a palette from a terminal that reports a default color and
+    /// then answers slowly, and input typed meanwhile is lost. [`AppOptions::with_theme`] with no palette skips that.
+    /// A terminal that reports no default color gets no palette query ([`crate::term::query_palette`]).
     pub fn new(mut options: AppOptions) -> Result<Self> {
         let port = if wants_colors(&options) { crate::term::LocalPort::open().ok().flatten() } else { None };
         // Dropping the port restores the terminal.
         let (mode, palette) = port.map_or((None, None), |mut port| ask_terminal(&options, &mut port));
         apply_theme_mode(&mut options, mode);
         let session = Host::new_session(&options.host)?;
-        Ok(Self::with_session(session, options, Clock::Real(Instant::now()), None)?.detected(mode, palette))
+        Ok(Self::with_session(session, options, Clock::Real(Instant::now()), None, None)?.detected(mode, palette))
     }
 
     /// Creates an app for a [remote terminal](crate::remote), such as an SSH client's, sized to it. Like
@@ -464,12 +476,15 @@ impl App {
         let (mode, palette) = if wants_colors(&options) { ask_terminal(&options, &mut terminal) } else { (None, None) };
         apply_theme_mode(&mut options, mode);
         let session = Host::new_remote_session(&terminal, &options.host)?;
-        let app = Self::with_session(session, options, Clock::Real(Instant::now()), Some(terminal))?;
+        let app = Self::with_session(session, options, Clock::Real(Instant::now()), Some(terminal), None)?;
         Ok(app.detected(mode, palette))
     }
 
     fn detected(self, mode: Option<ThemeMode>, palette: Option<TerminalPalette>) -> Self {
         self.0.theme_mode.set(mode);
+        self.0
+            .default_colors
+            .set(palette.as_ref().is_some_and(|palette| palette.foreground.or(palette.background).is_some()));
         *self.0.palette.borrow_mut() = palette;
         self
     }
@@ -491,7 +506,8 @@ impl App {
     /// [`Self::resize`], and [`Self::capture`]. See [`HeadlessOptions`].
     pub fn headless(options: HeadlessOptions) -> Result<Self> {
         let session = Self::headless_session(options.width, options.height, &options.app)?;
-        let app = Self::with_session(session, options.app, Clock::Real(Instant::now()), None)?;
+        let app = Self::with_session(session, options.app, Clock::Real(Instant::now()), None, None)?;
+        #[expect(clippy::let_underscore_must_use, reason = "a new app's cell is empty")]
         let _ = app.0.headless.set(headless::HeadlessState::default());
         Ok(app)
     }
@@ -500,7 +516,7 @@ impl App {
     pub(crate) fn manual(width: u16, height: u16, options: AppOptions) -> Result<Self> {
         let session = Self::headless_session(width, height, &options)?;
         let start = Instant::now();
-        Self::with_session(session, options, Clock::Manual { start, now: Cell::new(start) }, None)
+        Self::with_session(session, options, Clock::Manual { start, now: Cell::new(start) }, None, None)
     }
 
     fn headless_session(width: u16, height: u16, options: &AppOptions) -> Result<Session> {
@@ -515,9 +531,7 @@ impl App {
     /// An app on a detached Session that never runs, for painting widgets offscreen, with a manual clock.
     pub(crate) fn detached(session: Session, parent: Session, options: AppOptions) -> Result<Self> {
         let start = Instant::now();
-        let app = Self::with_session(session, options, Clock::Manual { start, now: Cell::new(start) }, None)?;
-        let _ = app.0.parent.set(parent);
-        Ok(app)
+        Self::with_session(session, options, Clock::Manual { start, now: Cell::new(start) }, None, Some(parent))
     }
 
     fn with_session(
@@ -525,6 +539,7 @@ impl App {
         options: AppOptions,
         clock: Clock,
         remote_terminal: Option<RemoteTerminal>,
+        parent: Option<Session>,
     ) -> Result<Self> {
         let renderer = session.renderer_state()?;
         let title = options.title.clone();
@@ -532,10 +547,11 @@ impl App {
         let app = Self(Rc::new(AppInner {
             session,
             theme: Cell::new(options.theme),
+            syntax: RefCell::new(None),
             options,
             remote,
             remote_terminal: RefCell::new(remote_terminal),
-            parent: std::cell::OnceCell::new(),
+            parent: parent.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
             root: RefCell::new(None),
             registry: RefCell::new(HashMap::new()),
             next_num: Cell::new(1),
@@ -564,9 +580,12 @@ impl App {
             proxy: Arc::new(proxy::Shared::default()),
             size: Cell::new((renderer.width as u16, renderer.height as u16)),
             title: RefCell::new(title),
+            resume_token: RefCell::new(None),
+            resume_report: RefCell::new(None),
             terminal_active: Cell::new(false),
             theme_mode: Cell::new(None),
             palette: RefCell::new(None),
+            default_colors: Cell::new(false),
             palette_epoch: Cell::new(0),
             palette_refresh: RefCell::new(None),
             stats: Cell::new(FrameStats {
@@ -593,9 +612,8 @@ impl App {
             #[cfg(feature = "tokio")]
             runtime: RefCell::new(tasks::Runtime::default()),
         }));
-        let root = View::root(&app);
-        root.element().update_paint(|paint| paint.background = app.theme().background);
-        *app.0.root.borrow_mut() = Some(root);
+        *app.0.root.borrow_mut() = Some(View::root(&app));
+        app.apply_theme(app.theme());
         app.0.console_id.set(crate::console::register(app.proxy(), !remote));
         app.check()?;
         Ok(app)
@@ -620,13 +638,33 @@ impl App {
         self.0.theme.get()
     }
 
-    /// Changes the theme widgets created from now on start with, and the screen background behind them, including
-    /// the root's. Existing widgets keep their colors: rebuild or recolor them, for example from
-    /// [`Self::on_theme_mode`].
+    /// [`SyntaxTheme::from_theme`] for [`Self::theme`], built once per theme and shared by the views that start with it.
+    pub(crate) fn syntax_theme(&self) -> Arc<SyntaxTheme> {
+        let theme = self.theme();
+        let mut cached = self.0.syntax.borrow_mut();
+        match &*cached {
+            Some((key, syntax)) if *key == theme => Arc::clone(syntax),
+            _ => Arc::clone(&cached.insert((theme, Arc::new(SyntaxTheme::from_theme(&theme)))).1),
+        }
+    }
+
+    /// Changes the theme widgets created from now on start with, the screen background behind them, including the
+    /// root's, and the selection colors of every widget without its own
+    /// [`selection_colors`](crate::widget::Text::selection_colors), current selections included. Existing widgets
+    /// keep their other colors: rebuild or recolor them, for example from [`Self::on_theme_mode`].
     pub fn set_theme(&self, theme: Theme) {
         self.0.theme.set(theme);
-        self.root().element().update_paint(|paint| paint.background = theme.background);
+        self.apply_theme(theme);
         self.request_redraw();
+    }
+
+    /// An app that shares its parent's Context, a scrollback's, leaves the parent's selection colors.
+    fn apply_theme(&self, theme: Theme) {
+        self.root().element().update_paint(|paint| paint.background = theme.background);
+        if self.0.parent.get().is_none() {
+            let colors = SelectionColors { fg: Some(theme.selection_fg), bg: Some(theme.selection_bg) };
+            self.report(self.0.session.context().set_selection_colors(colors));
+        }
     }
 
     pub(crate) fn console_id(&self) -> u64 {
@@ -653,7 +691,7 @@ impl App {
         if !self.0.in_frame.get()
             && let Some(parent) = self.0.parent.get()
         {
-            let _ = self.0.session.sync_detached(parent);
+            self.report(self.0.session.sync_detached(parent));
         }
         &self.0.session
     }
@@ -806,6 +844,69 @@ impl App {
         false
     }
 
+    /// Takes the `OSC7577_TOKEN` the terminal set in the environment, which [`Self::set_program_resume`] needs. Read and
+    /// remove the variable before the process starts threads, so that no program it starts gets the token. A
+    /// [remote](Self::remote) app ignores it: the token belongs to this process's own terminal. An empty token is none.
+    pub fn set_program_resume_token(&self, token: String) {
+        if !self.0.remote && !token.is_empty() {
+            *self.0.resume_token.borrow_mut() = Some(token);
+        }
+    }
+
+    /// Reports the OSC 7577 command that brings the app back after the terminal restarts: `argv`, run in `cwd` when
+    /// given. The app keeps the report and sends it again, with a new time, each time it gets the terminal back: when
+    /// [`Self::run`] starts and after a suspend or [`Self::release_terminal`]. Returns `Ok(true)` when the report was
+    /// queued now, and `Ok(false)` without a token, a running terminal, or room in the output. A terminal ignores the
+    /// report unless it set the token. A report the protocol forbids, such as a relative command path, clears the
+    /// terminal's record and the kept report, then returns the error.
+    pub fn set_program_resume(&self, argv: &[&str], cwd: Option<&str>) -> Result<bool> {
+        if self.0.resume_token.borrow().is_none() {
+            return Ok(false);
+        }
+        let cwd = cwd.unwrap_or_default();
+        match self.send_program_resume(argv, cwd, false) {
+            Ok(sent) => {
+                *self.0.resume_report.borrow_mut() =
+                    Some((argv.iter().map(|&element| element.to_owned()).collect(), cwd.to_owned()));
+                Ok(sent)
+            }
+            Err(error) => {
+                self.clear_program_resume();
+                Err(error)
+            }
+        }
+    }
+
+    /// Clears the terminal's OSC 7577 record and forgets the kept report. OpenTUI never clears on its own, so the
+    /// record survives signals, [`AppOptions::exit_on_ctrl_c`], and errors: clear before quitting when the user ends
+    /// the app. Returns whether the clear was queued, as [`Self::set_program_resume`] does.
+    pub fn clear_program_resume(&self) -> bool {
+        self.0.resume_report.borrow_mut().take();
+        self.send_program_resume(&[], "", true).unwrap_or(false)
+    }
+
+    /// Sends a report with the current time; `Ok(false)` without a token, an active terminal, or room in the output.
+    fn send_program_resume(&self, argv: &[&str], cwd: &str, clear: bool) -> Result<bool> {
+        let token = self.0.resume_token.borrow();
+        let Some(token) = token.as_deref() else { return Ok(false) };
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let report = ProgramResume { token, pid: std::process::id(), time, argv, cwd, clear };
+        match self.0.session.control(Control::ProgramResume(report)) {
+            Err(error) if !matches!(error.status(), Some(Status::InvalidPhase | Status::OutputBackpressure)) => {
+                Err(error)
+            }
+            result => Ok(result.is_ok()),
+        }
+    }
+
+    /// Sends the kept OSC 7577 report again, with a new time, as the terminal becomes active.
+    fn resend_program_resume(&self) {
+        let Some((argv, cwd)) = self.0.resume_report.borrow().clone() else { return };
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        #[expect(clippy::let_underscore_must_use, reason = "a report refused now goes with the next activation")]
+        let _ = self.send_program_resume(&argv, &cwd, false);
+    }
+
     /// Sends a desktop notification through the terminal. Returns `false` when the terminal lacks support. A running
     /// [headless](Self::headless) app hands it to its [`Self::on_headless_write`] handlers and returns `true`.
     pub fn notify(&self, message: &str, title: Option<&str>) -> bool {
@@ -814,6 +915,21 @@ impl App {
             return self.headless_write(HeadlessWrite::Notification { message, title });
         }
         self.0.terminal_active.get() && self.report(self.0.session.notify(message, title)).unwrap_or(false)
+    }
+
+    /// Chooses how Kitty graphics send image pixels, as Core's `kittyImageTransport` does; raw by default.
+    /// [`KittyImageTransport::File`] writes them to temporary files the terminal reads, once it answers the probe
+    /// [`Self::run`] sends, or this call while the app runs. Until then, and on a remote terminal or in a multiplexer,
+    /// images go inline: [`Self::kitty_image_transport_status`] tells which.
+    pub fn set_kitty_image_transport(&self, transport: KittyImageTransport) {
+        self.report(self.0.session.set_kitty_image_transport(transport));
+        self.request_redraw();
+    }
+
+    /// The requested Kitty image transport, the one the last upload used, and the state of file transport, as Core's
+    /// `kittyImageTransportStatus`.
+    pub fn kitty_image_transport_status(&self) -> KittyImageTransportStatus {
+        self.0.session.kitty_image_transport().unwrap_or_default()
     }
 
     /// Runs `task` after the current event finishes, before the next frame. A task still queued when the app ends, or
@@ -859,8 +975,8 @@ impl App {
     }
 
     /// Called when the terminal reports a background of the other brightness, such as when the system switches
-    /// between dark and light mode. Widgets keep their colors: call [`Self::set_theme`] here, then rebuild or recolor
-    /// them.
+    /// between dark and light mode. Widgets keep their colors other than selection colors: call [`Self::set_theme`]
+    /// here, then rebuild or recolor them.
     pub fn on_theme_mode(&self, mut handler: impl FnMut(&mut Cx<'_>, ThemeMode) + 'static) -> HandlerId {
         self.0.handlers.theme_mode.add(move |cx, mode: &ThemeMode| handler(cx, *mode))
     }
@@ -871,6 +987,14 @@ impl App {
     /// larger `max_bytes` draws it.
     pub fn on_frame_dropped(&self, mut handler: impl FnMut(&mut Cx<'_>, FrameDropped) + 'static) -> HandlerId {
         self.0.handlers.frame_dropped.add(move |cx, dropped: &FrameDropped| handler(cx, *dropped))
+    }
+
+    /// Called in a frame whose layout changed, after layout and before anything draws, with the root's width and
+    /// height, as Core's `layout-changed` event on the root: when a widget is added, removed, or resized, or the
+    /// terminal resizes, but not for a scroll or a frame whose layout stayed the same.
+    pub fn on_layout_changed(&self, mut handler: impl FnMut(&mut Cx<'_>, u32, u32) + 'static) -> HandlerId {
+        self.root().element().add_hooks(Hooks::LAYOUT_CHANGED);
+        self.0.handlers.layout_changed.add(move |cx, &(width, height): &(u32, u32)| handler(cx, width, height))
     }
 
     /// Handles messages of type `M` sent with [`AppProxy::send`]. Every handler for `M` gets each message.
@@ -897,6 +1021,7 @@ impl App {
             || handlers.color_scheme.remove(id)
             || handlers.palette.remove(id)
             || handlers.frame_dropped.remove(id)
+            || handlers.layout_changed.remove(id)
             || self.0.messages.borrow().values().any(|messages| messages.remove(id))
             || self.0.headless.get().is_some_and(|headless| headless.remove(id))
     }
@@ -1101,7 +1226,10 @@ impl App {
                 self.request_redraw();
                 self.0.handlers.resize.emit(&mut Cx::new(self), &(width, height));
             }
-            Event::Resumed => self.request_redraw(),
+            Event::Resumed => {
+                self.resend_program_resume();
+                self.request_redraw();
+            }
             Event::ThemeMode(mode) => {
                 if self.0.theme_mode.replace(Some(mode)) != Some(mode) {
                     self.0.handlers.theme_mode.emit(&mut Cx::new(self), &mode);
@@ -1488,11 +1616,32 @@ impl App {
         self.0.filter_areas.borrow_mut().clear();
         self.0.in_frame.set(true);
         // Only an app with ticks tells them which widgets the frame draws, so the others pay nothing per request. A
-        // subscription made during the frame counts it as drawn already.
+        // subscription made during the frame counts it as drawn already. A widget clipped out of view is not drawn;
+        // the root, which has no paint slot, always is.
         let draft = if self.0.animations.borrow().ticks.is_some() {
+            let root = self.root().id();
             self.0.session.frame(&options, |request| {
-                if let HostRequest::Update { num, .. } = request {
-                    self.mark_drawn(num);
+                match &request {
+                    HostRequest::Update { num, .. } if *num == root => self.mark_drawn(|widget| widget == root),
+                    HostRequest::Record { slots, .. } => {
+                        // Drawn when its area, at least one cell per axis since children may overflow it, meets the
+                        // clip.
+                        let meets = |start: f64, size: f32, clip: i32, clip_size: u32| {
+                            start < f64::from(clip) + f64::from(clip_size)
+                                && start + f64::from(size.max(1.0)) > f64::from(clip)
+                        };
+                        let drawn: HashSet<u32> = slots
+                            .iter()
+                            .filter(|slot| {
+                                let ((x, y, width, height), paint) = (slot.clip, &slot.paint);
+                                meets(paint.screen_x, paint.width, x, width)
+                                    && meets(paint.screen_y, paint.height, y, height)
+                            })
+                            .map(|slot| slot.num)
+                            .collect();
+                        self.mark_drawn(|widget| drawn.contains(&widget));
+                    }
+                    _ => {}
                 }
                 self.host_request(request)
             })
@@ -1549,7 +1698,10 @@ impl App {
                     widget.element().handlers.resize.emit(&mut cx, &rect);
                 }
             }
-            HostRequest::LayoutChanged { .. } | HostRequest::Scroll { .. } => {}
+            HostRequest::LayoutChanged { width, height } => {
+                self.0.handlers.layout_changed.emit(&mut Cx::new(self), &(width, height));
+            }
+            HostRequest::Scroll { .. } => {}
             HostRequest::Record { slots, recorder } => {
                 let (context, width_method) = (self.0.session.context().clone(), self.width_method());
                 for slot in slots {
@@ -1609,6 +1761,7 @@ impl App {
         });
         if !captured.is_empty() {
             use std::io::Write;
+            #[expect(clippy::let_underscore_must_use, reason = "stderr is the last place to report to")]
             let _ = std::io::stderr().write_all(&captured);
         }
         self.teardown();
@@ -1623,6 +1776,7 @@ impl App {
         if let Some(title) = title {
             self.report(self.0.session.control(Control::Title(&title)));
         }
+        self.resend_program_resume();
         let palette = self.0.palette.borrow().clone();
         if let Some(palette) = palette {
             self.publish_palette(&palette);
@@ -1727,6 +1881,7 @@ impl App {
         handlers.color_scheme.clear();
         handlers.palette.clear();
         handlers.frame_dropped.clear();
+        handlers.layout_changed.clear();
         if let Some(headless) = self.0.headless.get() {
             headless.clear();
         }

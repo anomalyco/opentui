@@ -148,19 +148,22 @@ All platforms read and write `text/plain`. Image support varies by platform:
 | macOS               | `image/png` from native PNG data, or TIFF converted to PNG                                    |
 
 Linux selects Wayland when `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is nonempty and
-`libwayland-client.so.0` supplies the required symbols. It selects X11 when `DISPLAY` is nonempty and `libxcb.so.1`
-supplies the required symbols. Wayland has priority. It can fall back to X11 when Wayland reports unsupported and both
-are available. OpenTUI talks to these protocols directly. It does not invoke `wl-copy`, `wl-paste`, `xclip`, or `xsel`.
-Wayland needs a data-control protocol; only WSLg reads work without one. GNOME has none, so there the clipboard uses X11
-through Xwayland. When no backend can serve an operation, the process logs once why each backend it tried failed: a
-library that does not load, a display that does not connect, or a compositor without data-control.
+`libwayland-client.so.0` supplies the required symbols. It selects X11 when `DISPLAY` is nonempty; X11 needs no
+library, because OpenTUI speaks the X11 protocol itself. Wayland has priority. It can fall back to X11 when Wayland
+reports unsupported and both are available. OpenTUI talks to these protocols directly. It does not invoke `wl-copy`,
+`wl-paste`, `xclip`, or `xsel`. Wayland needs a data-control protocol; only WSLg reads work without one. GNOME has
+none, so there the clipboard uses X11 through Xwayland. When no backend can serve an operation, the process logs once
+why each backend it tried failed: a library that does not load, a display that does not connect, or a compositor without
+data-control.
 
 Windows uses the Win32 clipboard API and does not invoke PowerShell. macOS uses native pasteboard and image APIs and
 does not invoke `pbcopy` or `pbpaste`.
 
-On Windows Subsystem for Linux (WSL), the standard clipboard supports reads and text writes through the available
-display backend. Primary-selection operations and host clear operations return `unsupported`. WSLg can offer BMP image
-data, which OpenTUI converts to PNG for an `image/png` request.
+On Windows Subsystem for Linux (WSL), the standard clipboard supports reads through the available display backend.
+A host text write returns `unsupported` unless the compositor has data-control, which WSLg lacks, because an X11 write
+can crash WSLg; `best-available` and `all-available` then copy through the terminal. Primary-selection operations and
+host clear operations return `unsupported`. WSLg can offer BMP image data, which OpenTUI converts to PNG for an
+`image/png` request.
 
 ## Writing text
 
@@ -209,6 +212,11 @@ renderer adapter maps `primary` to the OSC 52 primary target.
 When a service reaches `maxConcurrentOperations`, additional operations resolve to `{ status: "failed" }` and do
 not throw. The service exposes the resolved `maxWriteBytes` value, so you can check the text size before you
 write.
+
+On Wayland, a service keeps the text of at most four writes, shared by both selections, to serve pastes. When all four
+are in use, a new write drops the oldest replaced one, one that nobody reads first. A paste from the dropped write,
+which can be of the other selection, ends early and receives cut-off or empty text. The current text of a selection is
+never dropped.
 
 ## Cancellation
 

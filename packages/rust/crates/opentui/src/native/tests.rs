@@ -716,7 +716,7 @@ fn controls_and_capabilities_follow_terminal_setup() -> Result<()> {
 }
 
 #[test]
-fn program_status_reports_encode_every_state_and_reject_bad_records() -> Result<()> {
+fn program_reports_encode_every_state_and_reject_bad_records() -> Result<()> {
     let context = context(1)?;
     let session = session(&context, 8, 2)?;
     session.setup_terminal(TerminalOptions::default())?;
@@ -747,6 +747,34 @@ fn program_status_reports_encode_every_state_and_reject_bad_records() -> Result<
     assert_eq!(status(report(ProgramStatus { id: "has space", ..Default::default() })), Status::InvalidArgument);
     let idle = ProgramStatus { progress: Some(5), ..Default::default() };
     assert_eq!(status(report(idle)), Status::InvalidArgument);
+    // OSC 7577 rev 0.6's examples and token. The third's POSIX cwd is relative on Windows, which gets a drive path.
+    let token = "dummy-token-replace-me";
+    let resume = |pid, argv, cwd, clear| ProgramResume { token, pid, time: 1_795_543_200, argv, cwd, clear };
+    let (cwd, cwd_mac) = if cfg!(windows) {
+        (
+            "C:\\Users\\me\\code",
+            "QzpcVXNlcnNcbWVcY29kZQ==:mac=19f1732b844b32e9a2723d95762aa79b24da39d45689ada3de9171374eceb8b9",
+        )
+    } else {
+        (
+            "/home/user/src/project",
+            "L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1",
+        )
+    };
+    let nvim = ["nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim"];
+    for (record, expected) in [
+        (resume(74877, &nvim[..], "", false), "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b".to_owned()),
+        (resume(74877, &[], "", true), "pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93".to_owned()),
+        (resume(74877, &["lazygit"], cwd, false), format!("pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd={cwd_mac}")),
+        (resume(90412, &["resume-wrap", "ssh", "devbox"], "", false), "pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65".to_owned()),
+    ] {
+        assert!(!format!("{:?}", Control::ProgramResume(record)).contains(token));
+        session.control(Control::ProgramResume(record))?;
+        let output = session.pump_until_quiet(&mut now_ns)?;
+        let wanted = format!("\x1b]7577;{expected}\x1b\\");
+        assert!(contains(&output, wanted.as_bytes()), "{:?}", String::from_utf8_lossy(&output));
+        assert!(!contains(&output, token.as_bytes()));
+    }
     Ok(())
 }
 
@@ -834,7 +862,8 @@ fn editor_converts_byte_indices_and_cells() -> Result<()> {
         };
         let units =
             [("a", 1), ("\t", 4), ("界", 2), emoji[0], emoji[1], ("e\u{301}", 1), ("\n", 1), ("\n", 1), ("\x0c", 2)];
-        buffer.set_text("a\t界👩‍💻e\u{301}\r\n\r\n\x0c", false)?;
+        let text = "a\t界👩‍💻e\u{301}\r\n\r\n\x0c";
+        buffer.set_text(text, false)?;
         let (mut index, mut offset) = (0, 0);
         for (unit, width) in units {
             for i in 0..unit.len() {
@@ -849,8 +878,22 @@ fn editor_converts_byte_indices_and_cells() -> Result<()> {
         }
         assert_eq!(buffer.byte_index_to_cell_offset(index + 1)?, offset);
         assert_eq!(buffer.cell_offset_to_byte_index(offset + 1)?, index);
+        // Without a buffer, the same text measures to the offset at its end, as Core's `measureEditText`.
+        assert_eq!(context.measure_edit_text(text, method, 4)?, offset);
         buffer.set_text("\u{301}界", false)?;
         assert_eq!(buffer.cell_offset_to_byte_index(0)?, "\u{301}".len());
+        // An insert there lands at that index, as does a letter typed after a mark on a new line.
+        for text in ["x", "\n\u{200d}", "y"] {
+            buffer.insert(text)?;
+        }
+        assert_eq!(buffer.text()?, "\u{301}x\n\u{200d}y界");
+        // Enter at a line start moves the whole line down, its leading zero-width text included.
+        for text in ["\u{200f}שלום", "\u{301}x"] {
+            buffer.set_text(text, false)?;
+            buffer.set_cursor(0, 0)?;
+            buffer.insert("\n")?;
+            assert_eq!(buffer.text()?, format!("\n{text}"));
+        }
         let text = "ab\tcd";
         for i in 0..text.len() {
             buffer.set_text(text, false)?;

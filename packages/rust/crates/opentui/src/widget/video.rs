@@ -1,7 +1,7 @@
 use super::{Behavior, Callbacks, Element, build, handle};
 use crate::app::{App, Cx, TimerId};
 use crate::error::{Error, Result};
-use crate::native::{ImageFit, Node, NodeKind, VideoInfo, VideoState, video_path};
+use crate::native::{Crop, ImageFit, Node, NodeKind, VideoInfo, VideoState, video_path};
 use std::cell::{Cell, RefCell};
 use std::fmt::Display;
 use std::path::Path;
@@ -184,7 +184,10 @@ impl VideoView {
 
     /// Closes the open file. A video that was playing plays the next file it opens.
     pub fn close(&self) {
-        // Closing only fails for a node native code never created, which the app already reported.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "closing only fails for a node native code never created, which the app already reported"
+        )]
         let _ = self.load(None);
     }
 
@@ -297,6 +300,17 @@ impl VideoView {
         self.clone()
     }
 
+    /// Shows only this region of each frame, in video pixels, which [`Self::fit`] then scales, or the whole frame
+    /// with `None`, as Core's `crop`. A region with a zero side, or outside the open file's frames, is ignored and the
+    /// previous crop stays. Opening a file keeps the crop; a file whose frames do not contain it shows whole frames.
+    pub fn crop(&self, crop: Option<Crop>) -> Self {
+        let source = self.0.info.get().map(|info| (info.width, info.height));
+        if crop.is_none_or(|crop| crop.fits(source)) {
+            self.0.element.apply(|node| node.set_crop(crop));
+        }
+        self.clone()
+    }
+
     /// Stores an option and, while a file is open, sends it alone. Returns whether it changed.
     fn set<T: Copy + PartialEq>(
         &self,
@@ -375,14 +389,16 @@ impl VideoView {
     }
 
     /// Ticks at the frame rate while the video plays, as Core's animation tick: each tick reads the state, which
-    /// advances the clock, reports it, and asks for a frame, which draws the next video frame.
+    /// advances the clock, reports it, and asks for a frame, which draws the next video frame. A running tick goes on
+    /// when this state read ends playback, so its poll reports the end.
     fn sync(&self) {
         let inner = &self.0;
         let Some(app) = inner.element.app() else { return };
-        if let Some(timer) = inner.ticker.take() {
+        let ticking = inner.ticker.take();
+        if let Some(timer) = ticking {
             app.cancel_timer(timer);
         }
-        if !inner.playing() {
+        if !inner.state().is_some_and(|state| state.playing || (ticking.is_some() && state.ended)) {
             return;
         }
         let this = Rc::downgrade(&self.0);
@@ -400,8 +416,10 @@ impl VideoView {
         inner.element.app().inspect(App::request_redraw);
         let state = inner.state();
         // Stop ticking before the events, so a handler that plays again keeps its new tick.
-        if !state.is_some_and(|state| state.playing) {
-            self.sync();
+        if !state.is_some_and(|state| state.playing)
+            && let (Some(timer), Some(app)) = (inner.ticker.take(), inner.element.app())
+        {
+            app.cancel_timer(timer);
         }
         let Some(state) = state else { return };
         if state.failed {

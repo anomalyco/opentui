@@ -1,0 +1,59 @@
+base 0.9.9
++ @opentui/core: class SlotTree<TNode, TSlots extends object>
++ @opentui/core: constructor SlotTree(options?: SlotTreeOptions<TNode, TSlots>)
++ @opentui/core: function resolveSlotClaims<T extends SlotClaimPlacement>(input: { readonly paths: ReadonlySet<string>; readonly claims: ReadonlyArray<T>; }): SlotResolution<T>
++ @opentui/core: function slotPathContains(ancestor: string, path: string): boolean
++ @opentui/core: interface ResolvedSlotClaim<TNode = unknown, TSlots extends object = any> extends SlotClaimPlacement
++ @opentui/core: interface SlotClaimPlacement
++ @opentui/core: interface SlotOwner<TNode, TSlots extends object>
++ @opentui/core: interface SlotPlaced<T>
++ @opentui/core: interface SlotResolution<T>
++ @opentui/core: interface SlotStage<TNode, TSlots extends object>
++ @opentui/core: interface SlotTreeErrorEvent<TNode = unknown, TSlots extends object = any>
++ @opentui/core: interface SlotTreeOptions<TNode = unknown, TSlots extends object = any>
++ @opentui/core: method SlotOwner.claim(claim: SlotClaim<TNode, TSlots>): () => void
++ @opentui/core: method SlotOwner.remove(): void
++ @opentui/core: method SlotOwner.reset(): void
++ @opentui/core: method SlotOwner.stage(): SlotStage<TNode, TSlots>
++ @opentui/core: method SlotStage.claim(claim: SlotClaim<TNode, TSlots>): () => void
++ @opentui/core: method SlotStage.commit(): void
++ @opentui/core: method SlotStage.dispose(): void
++ @opentui/core: method SlotTree.batch<T>(run: () => T): T
++ @opentui/core: method SlotTree.clear(): void
++ @opentui/core: method SlotTree.mount(path: keyof TSlots & string, options?: { within?: keyof TSlots & string; }): () => void
++ @opentui/core: method SlotTree.order(ids: readonly string[]): void
++ @opentui/core: method SlotTree.owner(id: string): SlotOwner<TNode, TSlots>
++ @opentui/core: method SlotTree.placed(path: keyof TSlots & string): SlotPlaced<ResolvedSlotClaim<TNode, TSlots>>
++ @opentui/core: method SlotTree.reportError(claim: ResolvedSlotClaim<TNode, TSlots>, path: string, error: unknown, phase?: SlotTreeErrorEvent["phase"]): SlotTreeErrorEvent<TNode, TSlots>
++ @opentui/core: method SlotTree.resolution(): SlotResolution<ResolvedSlotClaim<TNode, TSlots>>
++ @opentui/core: method SlotTree.subscribe(listener: () => void): () => void
++ @opentui/core: readonly property ResolvedSlotClaim.claim: SlotClaim<TNode, TSlots>
++ @opentui/core: readonly property ResolvedSlotClaim.owner: string
++ @opentui/core: readonly property SlotClaimPlacement.kind: SlotPlacementKind
++ @opentui/core: readonly property SlotClaimPlacement.target: string
++ @opentui/core: readonly property SlotPlaced.after: readonly T[]
++ @opentui/core: readonly property SlotPlaced.append: readonly T[]
++ @opentui/core: readonly property SlotPlaced.before: readonly T[]
++ @opentui/core: readonly property SlotPlaced.prepend: readonly T[]
++ @opentui/core: readonly property SlotPlaced.replace?: T
++ @opentui/core: readonly property SlotResolution.degraded: ReadonlyArray<{ readonly claim: T; readonly to: string; }>
++ @opentui/core: readonly property SlotResolution.placed: ReadonlyMap<string, SlotPlaced<T>>
++ @opentui/core: readonly property SlotResolution.suppressed: ReadonlyArray<{ readonly claim: T; readonly by?: T; }>
++ @opentui/core: readonly property SlotTreeErrorEvent.claim: SlotClaim<TNode, TSlots>
++ @opentui/core: readonly property SlotTreeErrorEvent.error: Error
++ @opentui/core: readonly property SlotTreeErrorEvent.owner: string
++ @opentui/core: readonly property SlotTreeErrorEvent.path: string
++ @opentui/core: readonly property SlotTreeErrorEvent.phase: "render" | "placeholder"
++ @opentui/core: property SlotTreeOptions.onError?: (event: SlotTreeErrorEvent<TNode, TSlots>) => void
++ @opentui/core: type SlotClaim<TNode, TSlots extends object> = { [Path in keyof TSlots]: { readonly render: SlotClaimRender<TNode, TSlots[Path]>; } & SlotPlacementOf<Path>; }[keyof TSlots]
++ @opentui/core: type SlotClaimRender<TNode, TInput> = (input: TInput) => TNode
++ @opentui/core: type SlotPlacementKind = "before" | "prepend" | "append" | "after" | "replace"
++ @opentui/core: type SlotPlacementOf<Path> = Readonly<ExactlyOne<Record<SlotPlacementKind, Path>>>
++ @opentui/react: function createTreeSlot<TSlots extends TreeSlots<TSlots>>(tree: SlotTree<ReactNode, TSlots>, options?: TreeSlotOptions<TSlots>): <Path extends keyof TSlots>(props: TreeSlotProps<TSlots, Path>) => ReactNode
++ @opentui/react: interface TreeSlotOptions<TSlots extends TreeSlots<TSlots> = any>
++ @opentui/react: property TreeSlotOptions.placeholder?: (failure: SlotTreeErrorEvent<ReactNode, TSlots>) => ReactNode
++ @opentui/react: type TreeSlotProps<TSlots extends TreeSlots<TSlots>, Path extends keyof TSlots> = { path: Path; children?: ReactNode; } & InputProp<TSlots[Path]>
++ @opentui/solid: function createTreeSlot<TSlots extends TreeSlots<TSlots>>(tree: SlotTree<JSX.Element, TSlots>, options?: TreeSlotOptions<TSlots>): <Path extends keyof TSlots>(props: TreeSlotProps<TSlots, Path>) => JSX.Element
++ @opentui/solid: interface TreeSlotOptions<TSlots extends TreeSlots<TSlots> = any>
++ @opentui/solid: property TreeSlotOptions.placeholder?: (failure: SlotTreeErrorEvent<JSX.Element, TSlots>) => JSX.Element
++ @opentui/solid: type TreeSlotProps<TSlots extends TreeSlots<TSlots>, Path extends keyof TSlots> = { path: Path; children?: JSX.Element; } & InputProp<TSlots[Path]>

@@ -5,7 +5,7 @@ import { createRuntimePlugin, runtimeModuleIdForSpecifier, type RuntimeModuleEnt
 import * as solidRuntime from "../index.js"
 import { createSolidTransformPlugin } from "../scripts/solid-plugin.js"
 
-const tempRoot = mkdtempSync(join(import.meta.dir, "solid-plugin-fixture-"))
+const tempRoot = mkdtempSync(join(import.meta.dir, "solid-plugin-#fixture-"))
 const entryPath = join(tempRoot, "entry.tsx")
 
 const additionalRuntimeModules: Record<string, RuntimeModuleEntry> = {

@@ -199,7 +199,7 @@ pub(crate) struct ScrollInner {
     wheel: Cell<(f64, f64)>,
     auto_scroll: Cell<Option<(u16, u16)>>,
     arrow_timer: Cell<Option<TimerId>>,
-    /// The position per axis the program asked for, unclamped, and the frame count then. The next frame applies it
+    /// The position per axis the program asked for, at least 0, and the frame count then. The next frame applies it
     /// again, since it was clamped to limits from the frame before, which may predate content added since. Infinity
     /// stands for the end.
     requested: Cell<Option<(Targets, u64)>>,
@@ -216,7 +216,7 @@ struct Listeners {
     queued: Cell<bool>,
 }
 
-/// Unclamped positions a request aims for along x and y, or `None` for an axis it leaves alone.
+/// Positions of at least 0 a request aims for along x and y, or `None` for an axis it leaves alone.
 type Targets = (Option<f64>, Option<f64>);
 
 impl ScrollInner {
@@ -288,16 +288,18 @@ impl ScrollInner {
 
     /// Scrolls for the program, and again once the next frame's layout is known. A NaN position is ignored.
     ///
-    /// A relative move adds to the target of a request no frame has applied yet, as Core's does, so moves before a
-    /// frame add up and clamp once. A target at or past the end is the end, so moves past the end do not add up,
-    /// while moves past the start do. A zero move keeps that axis's target. `relative` is per axis, x then y.
+    /// A relative move adds to the target of a request no frame has applied yet, as Core's does. A target at or past
+    /// the end is the end and one before the start is the start, so moves past either edge do not add up. A zero move
+    /// keeps that axis's target. `relative` is per axis, x then y.
     fn request(&self, (x, y): (f64, f64), (relative_x, relative_y): (bool, bool), cause: ScrollCause) {
         if x.is_nan() || y.is_nan() {
             return;
         }
         let frame = self.element.app().map_or(0, |app| app.frame_number());
         let pending = self.requested.get().filter(|&(_, at)| at == frame).map_or((None, None), |(target, _)| target);
-        let (content, (max_x, max_y), (offset_x, offset_y)) = (self.content.rect(), self.limits(), self.scroll.get());
+        // The solved size, as the native box's extent: content laid out at zero cells reports one.
+        let content = self.content.element().query(|node| node.layout(Observation::Yoga)).unwrap_or_default();
+        let ((max_x, max_y), (offset_x, offset_y)) = (self.limits(), self.scroll.get());
         let aim = |value: f64, relative: bool, pending: Option<f64>, offset: f64, max: f64, extent: f32| {
             let base = pending.map_or(offset, |target| if target == f64::INFINITY { max } else { target });
             if relative && value == 0.0 {
@@ -305,7 +307,7 @@ impl ScrollInner {
             }
             let position = if relative { base + value } else { value };
             let end = position > 0.0 && position >= max && extent > 0.0;
-            (position, Some(if end { f64::INFINITY } else { position.round() }))
+            (position, Some(if end { f64::INFINITY } else { position.round().max(0.0) }))
         };
         let (x, target_x) = aim(x, relative_x, pending.0, offset_x, max_x, content.width);
         let (y, target_y) = aim(y, relative_y, pending.1, offset_y, max_y, content.height);
@@ -841,9 +843,13 @@ impl ScrollBox {
 
     /// Keeps the view at its [`Self::sticky_start`] edge as content changes, as Core's sticky scrolling does: at the
     /// edge, new content scrolls into view; scrolled away from it, the view stays put; scrolling back to the edge
-    /// follows it again, and so does any scroll while the content overflows by at most one cell. A sticky box follows
-    /// the bottom unless [`Self::sticky_start`] says otherwise.
+    /// follows it again, and so does any scroll while the content overflows by at most one cell. Turning it on follows
+    /// only if the view is at the edge then. A sticky box follows the bottom unless [`Self::sticky_start`] says
+    /// otherwise.
     pub fn sticky(&self, sticky: bool) -> Self {
+        if sticky && !self.0.sticky.get() {
+            self.0.follow_reached_edges((true, true));
+        }
         self.0.sticky.set(sticky);
         self.clone()
     }
@@ -957,9 +963,9 @@ impl ScrollBox {
         self.clone()
     }
 
-    /// Scrolls by a distance, as [`Self::scroll_to`] does. Moves made before the next frame add up and clamp once,
-    /// as Core's do: two moves of 5 from the top of a range of 6 land at 6, and a move of 3 back lands at 3.
-    /// Moving at or past the end stops at the end, so a move back from there starts at the end.
+    /// Scrolls by a distance, as [`Self::scroll_to`] does. Moves made before the next frame add up, and each stops at
+    /// the start and the end, as Core's do: two moves of 5 from the top of a range of 6 land at 6, and a move of 3 back
+    /// lands at 3.
     pub fn scroll_by(&self, dx: f64, dy: f64) -> Self {
         self.0.request((dx, dy), (true, true), ScrollCause::Program);
         self.clone()
@@ -971,8 +977,12 @@ impl ScrollBox {
         self.clone()
     }
 
-    /// Scrolls the least distance that brings `child` fully into view, using the latest frame's layout.
+    /// Scrolls the least distance that brings `child` fully into view, using the latest frame's layout. A
+    /// [`Fragment`](super::Fragment) has no rect, so it does not scroll.
     pub fn scroll_into_view(&self, child: &impl Widget) -> Self {
+        if child.element().node.is_none() {
+            return self.clone();
+        }
         fn delta(start: f64, end: f64, view_start: f64, view_end: f64) -> f64 {
             let (size, view) = (end - start, view_end - view_start);
             match (start < view_start, end > view_end) {

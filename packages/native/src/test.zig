@@ -64,6 +64,7 @@ const buffer_methods_tests = @import("tests/buffer-methods_test.zig");
 const split_scrollback_tests = @import("tests/split-scrollback_test.zig");
 const audio_tests = @import("tests/audio_test.zig");
 const video_tests = @import("tests/video_test.zig");
+const media_clock_model_tests = @import("tests/media_clock_model_test.zig");
 const yoga_tests = @import("tests/yoga_test.zig");
 const ansi_tests = @import("tests/ansi_test.zig");
 const input_parser_tests = @import("tests/input-parser_test.zig");
@@ -71,12 +72,17 @@ const ghostty_vt_tests = @import("tests/ghostty_vt_test.zig");
 const embedded_terminal_tests = @import("embedded-terminal/tests.zig");
 const image_tests = @import("tests/image_test.zig");
 const terminal_image_tests = @import("tests/terminal-image_test.zig");
+const image_placement_model_tests = @import("tests/image_placement_model_test.zig");
 const kitty_transport_tests = @import("tests/kitty-transport_test.zig");
 const markdown_tests = @import("tests/markdown_test.zig");
 const markdown_abi_tests = @import("tests/markdown_abi_test.zig");
+const output_vt_abi_model_tests = @import("tests/output_vt_abi_model_test.zig");
+const text_buffer_abi_tests = @import("tests/text-buffer-abi_test.zig");
+const terminal_replies_tests = @import("tests/terminal_replies_test.zig");
 const markdown_engine_tests = @import("markdown.zig");
 const lib_tests = @import("lib.zig");
 const clipboard_tests = @import("clipboard/host.zig");
+const clipboard_model_tests = @import("tests/clipboard_model_test.zig");
 // Otherwise reached only through lib.zig's comptime export_symbols() or another
 // file's test block. Listing them keeps their tests from dropping out silently.
 const context_abi_tests = @import("context-abi.zig");
@@ -93,6 +99,7 @@ const edit_buffer_atomicity_tests = @import("tests/edit-buffer-atomicity_test.zi
 const editor_view_owner_tests = @import("tests/editor-view-owner_test.zig");
 const scene_editor_tests = @import("tests/scene_editor_test.zig");
 const scene_flush_tests = @import("tests/scene_flush_test.zig");
+const scene_abi_model_tests = @import("tests/scene_abi_model_test.zig");
 const session_split_tests = @import("tests/session-split_test.zig");
 // const example_tests = @import("example_test.zig");
 
@@ -164,6 +171,7 @@ comptime {
     _ = split_scrollback_tests;
     _ = audio_tests;
     _ = video_tests;
+    _ = media_clock_model_tests;
     _ = yoga_tests;
     _ = ansi_tests;
     _ = input_parser_tests;
@@ -171,12 +179,17 @@ comptime {
     _ = embedded_terminal_tests;
     _ = image_tests;
     _ = terminal_image_tests;
+    _ = image_placement_model_tests;
     _ = kitty_transport_tests;
     _ = markdown_tests;
     _ = markdown_abi_tests;
+    _ = output_vt_abi_model_tests;
+    _ = text_buffer_abi_tests;
+    _ = terminal_replies_tests;
     _ = markdown_engine_tests;
     _ = lib_tests;
     _ = clipboard_tests;
+    _ = clipboard_model_tests;
     _ = context_abi_tests;
     _ = context_editor_abi_tests;
     _ = context_image_abi_tests;
@@ -191,6 +204,7 @@ comptime {
     _ = editor_view_owner_tests;
     _ = scene_editor_tests;
     _ = scene_flush_tests;
+    _ = scene_abi_model_tests;
     _ = session_split_tests;
     // _ = example_tests;
 }

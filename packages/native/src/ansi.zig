@@ -231,6 +231,11 @@ pub fn rgbaToRgb24(rgba: RGBA) u32 {
     return (@as(u32, red(rgba)) << 16) | (@as(u32, green(rgba)) << 8) | @as(u32, blue(rgba));
 }
 
+/// A Kitty Unicode placeholder cluster starts with U+10EEEE; its foreground carries the image id.
+pub fn isKittyPlaceholder(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, "\u{10eeee}");
+}
+
 /// ANSI escape sequence constants and writer helpers for terminal output.
 pub const ANSI = struct {
     pub const reset = "\x1b[0m";
@@ -295,7 +300,9 @@ pub const ANSI = struct {
     }
 
     /// OSC 66 takes w up to 7 (kitty clamps larger values, foot ignores them); spaces fill the rest of the glyph.
+    /// A Kitty Unicode placeholder goes out plainly: kitty and Ghostty draw no image for one inside OSC 66.
     pub fn explicitWidthOutput(writer: anytype, width: u32, text: []const u8) AnsiError!void {
+        if (width == 1 and isKittyPlaceholder(text)) return writer.writeAll(text) catch AnsiError.WriteFailed;
         writer.print("\x1b]66;w={d};{s}\x1b\\", .{ @min(width, 7), text }) catch return AnsiError.WriteFailed;
         for (7..@max(width, 7)) |_| writer.writeByte(' ') catch return AnsiError.WriteFailed;
     }

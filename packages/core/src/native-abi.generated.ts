@@ -1,7 +1,7 @@
 // Generated from packages/native/include/opentui.h and scripts/native-abi-pointers.ts.
 // Run `bun run generate:abi` in packages/core. Do not edit.
 // Inspect audit input: bun scripts/native-abi.ts --audit
-// ABI audit SHA-256: 786212e471cc111912efdbf28bc8c8b7a3060976b765a6874c3ad38ac808f8f6
+// ABI audit SHA-256: c742b59758d009de276ed334fe95e400e8b65c16ff22a859ed1ca750e2149e33
 
 export const OT_CONTEXT_ABI_VERSION = 2
 export const OT_OK = 0
@@ -236,6 +236,7 @@ export const OT_ATTR_LINK_MASK = 16777215
 export const OT_SCENE_TEXT_SELECTION_RESET = 0
 export const OT_SCENE_TEXT_SELECTION_SET = 1
 export const OT_SCENE_TEXT_SELECTION_UPDATE = 2
+export const OT_SCENE_TEXT_SELECTION_COLORS = 3
 export const OT_SCENE_TEXT_SELECTION_CELL = 0
 export const OT_SCENE_TEXT_SELECTION_WORD = 1
 export const OT_SCENE_TEXT_SELECTION_LINE = 2
@@ -372,6 +373,7 @@ export const OT_EMBEDDED_TERMINAL_SCROLL = 1
 export const OT_EMBEDDED_TERMINAL_CLEAR_SELECTION = 2
 export const OT_EMBEDDED_TERMINAL_SET_TRANSPARENT_BACKGROUND = 3
 export const OT_EMBEDDED_TERMINAL_RESPONSE_BYTES_MAX = 1048576
+export const OT_EDIT_BUFFER_FOLLOW_SESSION_WIDTH = 1
 export const OT_EDIT_CURSOR_CHANGED = 1
 export const OT_EDIT_CONTENT_CHANGED = 2
 export const OT_EDIT_HISTORY_CURSOR_CHANGED = 4
@@ -636,6 +638,7 @@ export const OT_CONTROL_RESET_BACKGROUND = 9
 export const OT_CONTROL_PALETTE_QUERY = 10
 export const OT_CONTROL_PROGRAM_STATUS = 11
 export const OT_CONTROL_END_REPLY_SENTINEL = 12
+export const OT_CONTROL_PROGRAM_RESUME = 13
 export const OT_CURSOR_POSITION = 1
 export const OT_CURSOR_STYLE = 2
 export const OT_CURSOR_BLINKING = 4
@@ -651,6 +654,7 @@ export const OT_PROGRAM_KIND_PERMISSION = 1
 export const OT_PROGRAM_KIND_QUESTION = 2
 export const OT_PROGRAM_KIND_AUTH = 3
 export const OT_PROGRAM_STATUS_PROGRESS = 1
+export const OT_PROGRAM_RESUME_CLEAR = 1
 export const OT_CAP_KITTY_KEYBOARD = 1
 export const OT_CAP_KITTY_GRAPHICS = 2
 export const OT_CAP_RGB = 4
@@ -1001,6 +1005,7 @@ export const nativeSymbols = {
   ot_editor_view_measure: { args: ["ptr", "buffer", "u32", "u32", "buffer"], returns: "i32" },
   ot_editor_view_set_placeholder: { args: ["ptr", "buffer", "ptr", "u32", "ptr", "u32"], returns: "i32" },
   ot_context_set_edit_event_callback: { args: ["ptr", "ptr"], returns: "i32" },
+  ot_context_set_selection_colors: { args: ["ptr", "ptr", "ptr"], returns: "i32" },
   ot_scene_set_editor_view: { args: ["ptr", "buffer", "ptr"], returns: "i32" },
   ot_scene_set_editor_options: { args: ["ptr", "buffer", "buffer"], returns: "i32" },
   ot_image_destroy: { args: ["ptr", "buffer"], returns: "i32" },
@@ -1072,6 +1077,7 @@ export const nativeSymbols = {
   ot_text_buffer_get_range: { args: ["ptr", "buffer", "u32", "u32", "ptr", "u32", "buffer"], returns: "i32" },
   ot_text_buffer_set_defaults: { args: ["ptr", "buffer", "u32", "buffer"], returns: "i32" },
   ot_text_buffer_set_tab_width: { args: ["ptr", "buffer", "u32"], returns: "i32" },
+  ot_text_buffer_set_width_method: { args: ["ptr", "buffer", "u32"], returns: "i32" },
   ot_text_buffer_highlight: { args: ["ptr", "buffer", "u32", "u32", "ptr"], returns: "i32" },
   ot_text_buffer_get_highlights: { args: ["ptr", "buffer", "u32", "ptr", "u32", "buffer"], returns: "i32" },
   ot_text_buffer_set_layer: { args: ["ptr", "buffer", "u32", "u32", "u32", "ptr", "u32"], returns: "i32" },
@@ -1783,7 +1789,7 @@ export const nativeLayouts = {
       struct_size: { offset: 0, size: 4, alignment: 4, type: "u32" },
       abi_version: { offset: 4, size: 4, alignment: 4, type: "u32" },
       width_method: { offset: 8, size: 4, alignment: 4, type: "u32" },
-      reserved: { offset: 12, size: 4, alignment: 4, type: "u32" },
+      flags: { offset: 12, size: 4, alignment: 4, type: "u32" },
     },
   },
   ot_edit_buffer_info: {
@@ -2277,6 +2283,19 @@ export const nativeLayouts = {
       app_len: { offset: 20, size: 4, alignment: 4, type: "u32" },
       title_len: { offset: 24, size: 4, alignment: 4, type: "u32" },
       message_len: { offset: 28, size: 4, alignment: 4, type: "u32" },
+    },
+  },
+  ot_session_program_resume: {
+    size: 32,
+    alignment: 8,
+    fields: {
+      time: { offset: 0, size: 8, alignment: 8, type: "u64" },
+      pid: { offset: 8, size: 4, alignment: 4, type: "u32" },
+      flags: { offset: 12, size: 4, alignment: 4, type: "u32" },
+      token_len: { offset: 16, size: 4, alignment: 4, type: "u32" },
+      cwd_len: { offset: 20, size: 4, alignment: 4, type: "u32" },
+      argc: { offset: 24, size: 4, alignment: 4, type: "u32" },
+      reserved: { offset: 28, size: 4, alignment: 4, type: "u32" },
     },
   },
   ot_session_capabilities: {
@@ -2778,6 +2797,7 @@ export const nativeConstants = {
   OT_SCENE_TEXT_SELECTION_RESET: 0,
   OT_SCENE_TEXT_SELECTION_SET: 1,
   OT_SCENE_TEXT_SELECTION_UPDATE: 2,
+  OT_SCENE_TEXT_SELECTION_COLORS: 3,
   OT_SCENE_TEXT_SELECTION_CELL: 0,
   OT_SCENE_TEXT_SELECTION_WORD: 1,
   OT_SCENE_TEXT_SELECTION_LINE: 2,
@@ -2914,6 +2934,7 @@ export const nativeConstants = {
   OT_EMBEDDED_TERMINAL_CLEAR_SELECTION: 2,
   OT_EMBEDDED_TERMINAL_SET_TRANSPARENT_BACKGROUND: 3,
   OT_EMBEDDED_TERMINAL_RESPONSE_BYTES_MAX: 1048576,
+  OT_EDIT_BUFFER_FOLLOW_SESSION_WIDTH: 1,
   OT_EDIT_CURSOR_CHANGED: 1,
   OT_EDIT_CONTENT_CHANGED: 2,
   OT_EDIT_HISTORY_CURSOR_CHANGED: 4,
@@ -3178,6 +3199,7 @@ export const nativeConstants = {
   OT_CONTROL_PALETTE_QUERY: 10,
   OT_CONTROL_PROGRAM_STATUS: 11,
   OT_CONTROL_END_REPLY_SENTINEL: 12,
+  OT_CONTROL_PROGRAM_RESUME: 13,
   OT_CURSOR_POSITION: 1,
   OT_CURSOR_STYLE: 2,
   OT_CURSOR_BLINKING: 4,
@@ -3193,6 +3215,7 @@ export const nativeConstants = {
   OT_PROGRAM_KIND_QUESTION: 2,
   OT_PROGRAM_KIND_AUTH: 3,
   OT_PROGRAM_STATUS_PROGRESS: 1,
+  OT_PROGRAM_RESUME_CLEAR: 1,
   OT_CAP_KITTY_KEYBOARD: 1,
   OT_CAP_KITTY_GRAPHICS: 2,
   OT_CAP_RGB: 4,

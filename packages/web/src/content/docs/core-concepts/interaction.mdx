@@ -179,7 +179,7 @@ Focused components apply their own key bindings before editing or changing local
 
 ## Terminal focus reports
 
-The renderer emits `focus` and `blur` when the terminal sends window-focus reports. Capability detection controls whether those reports are available.
+The renderer emits `focus` and `blur` when the terminal sends window-focus reports. It turns the reports on in every terminal; one without them sends none.
 
 These events can pause application work when the terminal window loses focus. They do not change `currentFocusedRenderable`.
 
@@ -231,6 +231,10 @@ Releasing the button ends the drag and emits renderer `selection`. Ctrl+left-cli
 A normal left-button down that does not start or extend selection clears it. A mouse handler can prevent that clear with `preventDefault()`.
 
 You can also call `renderer.clearSelection()`.
+
+A renderable without its own `selectionBg` or `selectionFg` uses the renderer's: set them with the `selectionBg` and
+`selectionFg` options of `createCliRenderer()` or with `renderer.setSelectionColors(bg, fg)`, which also recolours an
+active selection; `undefined` restores the inverted cells.
 
 Use these public values:
 
