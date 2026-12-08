@@ -1377,7 +1377,7 @@ pub const OptimizedBuffer = struct {
             else
                 overlayCell.bg;
             const preserveChar = overlayCell.char == DEFAULT_SPACE_CHAR and destCell.char != 0 and
-                destCell.char != DEFAULT_SPACE_CHAR and gp.encodedCharWidth(destCell.char) == 1;
+                destCell.char != DEFAULT_SPACE_CHAR;
             const finalChar = if (preserveChar) destCell.char else overlayCell.char;
 
             // A Kitty Unicode placeholder's foreground is its image id: a blended one shows no image.
