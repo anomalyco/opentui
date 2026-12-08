@@ -866,6 +866,29 @@ test "renderer updates text after a default-ignorable code point where Ghostty s
     }
 }
 
+test "renderer keeps every glyph under a translucent fill on screen" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const text = "a界b😀c";
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 7, 1, &pools.graphemes, &pools.links);
+    defer test_renderer.deinit();
+    var terminal: ghostty_vt.vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 7, .rows = 1 });
+    defer terminal.deinit(std.testing.allocator);
+    var stream = terminal.vtStream();
+    defer stream.deinit();
+    // Wherever its edges cut narrow or wide glyphs, a fill with alpha below 255 dims the text and keeps all of it.
+    for (0..7) |x| for (1..8 - x) |width| for ([_]u8{ 1, 150, 254 }) |alpha| {
+        const next = test_renderer.renderer.getNextBuffer();
+        try next.drawText(text, 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
+        next.fillRect(@intCast(x), 0, @intCast(width), 1, ansi.rgbColor(0, 0, 255, alpha));
+        _ = test_renderer.render(false);
+        stream.nextSlice(test_renderer.memory.lastWrite());
+        const screen = try terminal.plainString(std.testing.allocator);
+        defer std.testing.allocator.free(screen);
+        try std.testing.expectEqualStrings(text, screen);
+    };
+}
+
 test "renderer closes each attributed run before the next run starts" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
