@@ -346,10 +346,10 @@ describe("EmbeddedTerminalRenderable", () => {
     ["Kitty Caps Lock in legacy mode", 0, "\x1b[57358u", ""],
     ["Kitty Shift+Left Shift", 31, "\x1b[57441;2u", "\x1b[57441;2u"],
     ["Kitty Left Shift in legacy mode", 0, "\x1b[57441u", ""],
-    ["legacy uppercase P into a Kitty child", 1, "P", "P"],
-    ["Kitty Shift+1 with shifted text", 1, "\x1b[49:33;2u", "!"],
+    // Shift that changed the text is consumed, so a Kitty child gets the text; Shift+Space stays a modified Space.
+    ...[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((c) => [`legacy ${c} into a Kitty child`, 1, c, c] as const),
+    ...[...")!@#$%^&*("].map((c, d) => [`Kitty Shift+${d}`, 1, `\x1b[${48 + d}:${c.codePointAt(0)};2u`, c] as const),
     ["Kitty Shift+Space", 1, "\x1b[32;2u", "\x1b[32;2u"],
-    ["uppercase P when the child requests all keys and text", 31, "P", "\x1b[112:80;2;80u"],
     ["plain Dvorak u", 1, "\x1b[117::102;1u", "u"],
     ["plain Dvorak d", 1, "\x1b[100::104;1u", "d"],
     ["Dvorak Ctrl+U", 1, "\x1b[117::102;5u", "\x1b[117;5u"],
