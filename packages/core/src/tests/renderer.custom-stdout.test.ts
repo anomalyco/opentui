@@ -1,6 +1,7 @@
 import { test, expect, afterEach, spyOn } from "bun:test"
 import { Writable } from "stream"
 import { setImmediate } from "node:timers/promises"
+import { constants } from "node:os"
 import {
   createCliRenderer as createRenderer,
   CliRenderer,
@@ -2618,25 +2619,28 @@ test("destroy releases resources when the Session output pump throws", async () 
   }
 })
 
-test.each([
-  { name: "Node EIO code", error: Object.assign(new Error("setRawMode EIO"), { code: "EIO" }), logged: false },
-  { name: "Bun errno message", error: new Error("setRawMode failed with errno: 5"), logged: false },
-  { name: "other failure", error: new Error("setRawMode failed with errno: 9"), logged: true },
-])("destroy after the terminal hung up: $name", async ({ error, logged }) => {
+// Leaving raw mode logs every failure but EIO, which a hung-up terminal gives. Node: "setRawMode EIO", Bun: "... errno: 5".
+test("leaving raw mode logs every failure but EIO", async () => {
   const stdin = createTestStdin()
-  const stdout = createCollectingStdout(80, 24)
-  stdin.setRawMode = (enabled) => {
-    if (!enabled) throw error
-    return stdin
-  }
+  const renderer = await createCliRenderer({ stdin, stdout: createCollectingStdout() })
+  const { setRawMode } = stdin
   const errors = spyOn(console, "error").mockImplementation(() => {})
   try {
-    const renderer = await createCliRenderer({ stdin, stdout })
-    renderer.destroy()
-    await renderer.closed
-    const rawModeErrors = errors.mock.calls.filter(([message]) => message === "Error disabling raw mode:")
-    expect(rawModeErrors).toEqual(logged ? [["Error disabling raw mode:", error]] : [])
+    for (const [code, errno] of Object.entries(constants.errno)) {
+      for (const error of [
+        Object.assign(new Error(`setRawMode ${code}`), { code }),
+        new Error(`setRawMode failed with errno: ${errno}`),
+      ]) {
+        stdin.setRawMode = () => {
+          throw error
+        }
+        errors.mockClear()
+        ;(renderer as any).leaveRawMode()
+        expect([code, errors.mock.calls]).toEqual([code, code === "EIO" ? [] : [["Error disabling raw mode:", error]]])
+      }
+    }
   } finally {
+    stdin.setRawMode = setRawMode
     errors.mockRestore()
   }
 })
