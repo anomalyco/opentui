@@ -15,7 +15,7 @@ const TOGGLES_PER_FRAME: u8 = 2;
 /// Core's auto-scroll while drag-selecting: how close to an edge it starts, in cells, and rows per second within
 /// one, two, and three cells of the edge.
 const AUTO_SCROLL_EDGE: f64 = 3.0;
-const AUTO_SCROLL_SPEEDS: [f64; 3] = [72.0, 36.0, 6.0];
+pub(super) const AUTO_SCROLL_SPEEDS: [f64; 3] = [72.0, 36.0, 6.0];
 
 /// Core's arrow buttons: a press scrolls half a view; holding it scrolls a fifth of a view every 200 ms after 500 ms.
 const ARROW_DELAY: Duration = Duration::from_millis(500);

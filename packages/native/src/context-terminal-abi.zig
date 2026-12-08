@@ -41,7 +41,7 @@ pub fn ot_embedded_terminal_command(context: ?*abi.ContextHandle, id: ?*const c.
     return c.OT_OK;
 }
 
-pub fn ot_embedded_terminal_set_selection(context: ?*abi.ContextHandle, id: ?*const c.ot_handle, start_x: u32, start_y: u32, end_x: u32, end_y: u32) callconv(.c) c.ot_status {
+pub fn ot_embedded_terminal_set_selection(context: ?*abi.ContextHandle, id: ?*const c.ot_handle, start_x: u32, start_y: i32, end_x: u32, end_y: i32) callconv(.c) c.ot_status {
     const status = abi.sessionContextStatus(context);
     if (status != c.OT_OK) return status;
     if (id == null) return fail(context, error.InvalidOptions);
