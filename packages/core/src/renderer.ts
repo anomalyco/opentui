@@ -5852,8 +5852,16 @@ export class CliRenderer extends EventEmitter implements RenderContext {
         const currentContainer = this.selectionContainers[this.selectionContainers.length - 1]
 
         if (!currentRenderable || !this.isWithinContainer(currentRenderable, currentContainer)) {
-          const parentContainer = currentContainer.parent || this.root
-          this.selectionContainers.push(parentContainer)
+          // Widen at once to the nearest ancestor that holds the renderable under the pointer, keeping each level for
+          // narrowing back; the next update with a still pointer then finds it inside.
+          let container = currentContainer
+          do {
+            container = container.parent || this.root
+            this.selectionContainers.push(container)
+          } while (
+            container !== this.root &&
+            !(currentRenderable && this.isWithinContainer(currentRenderable, container))
+          )
         } else if (currentRenderable && this.selectionContainers.length > 1) {
           let containerIndex = this.selectionContainers.indexOf(currentRenderable)
 

@@ -2,8 +2,8 @@
 //!
 //! The app keeps one selection: an anchor fixed to the widget it started on and a focus that follows the pointer.
 //! Every selectable widget that overlaps the rectangle between them selects its part natively. The selection starts
-//! within the anchor's parent and widens to the next ancestor whenever the pointer leaves the current one, so a
-//! drag inside one column of a layout does not select the next column.
+//! within the anchor's parent and, whenever the pointer leaves it, widens to the nearest ancestor that holds the widget
+//! under the pointer, so a drag inside one column of a layout does not select the next column.
 
 use super::{App, Cx, HandlerId};
 use crate::input::{Modifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -205,8 +205,15 @@ impl App {
                         }
                     }
                     _ => {
-                        if let Some(parent) = top.element().parent_behavior() {
+                        // Widen at once to the nearest ancestor that holds the widget under the pointer, keeping each
+                        // level for narrowing back; the next update with a still pointer then finds it inside.
+                        let mut container = top;
+                        while let Some(parent) = container.element().parent_behavior() {
                             selection.containers.push(Rc::downgrade(&parent));
+                            if hit.is_some_and(|hit| hit.element().is_within(parent.element())) {
+                                break;
+                            }
+                            container = parent;
                         }
                     }
                 }

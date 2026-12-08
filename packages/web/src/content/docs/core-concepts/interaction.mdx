@@ -224,7 +224,7 @@ contains only spaces and tabs.
 
 ASCII Font, TextTable, and Embedded Terminal keep their component-specific cell selection behavior.
 
-The active container expands to an ancestor when the pointer leaves its current subtree.
+When the pointer leaves the active container's subtree, the container expands to the nearest ancestor that holds the renderable under the pointer.
 
 Releasing the button ends the drag and emits renderer `selection`. Ctrl+left-click extends an existing selection from its original anchor.
 
