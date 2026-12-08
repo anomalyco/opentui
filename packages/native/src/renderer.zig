@@ -1735,7 +1735,6 @@ pub const CliRenderer = struct {
     fn synchronizedOutput(self: *CliRenderer) bool {
         // tmux redraws its text grid when a synchronized update ends, erasing
         // passthrough Sixel pixels even when the image itself has not changed.
-        // Keep explicit preferences, but avoid those redraws for live Sixel in auto mode.
         if (self.terminal.synchronized_output == .auto and self.terminal.isInTmux() and self.hasNextProtocol(.sixel)) return false;
         return self.terminal.synchronizedOutput();
     }
