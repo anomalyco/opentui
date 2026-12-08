@@ -18,8 +18,6 @@ const SUPPORTED_TARGETS = [_]SupportedTarget{
     .{ .zig_target = "aarch64-linux-musl", .output_name = "aarch64-linux-musl", .description = "Linux aarch64 (musl)" },
     .{ .zig_target = "x86_64-macos.13.0", .output_name = "x86_64-macos", .description = "macOS x86_64 (Intel)" },
     .{ .zig_target = "aarch64-macos.13.0", .output_name = "aarch64-macos", .description = "macOS aarch64 (Apple Silicon)" },
-    .{ .zig_target = "x86_64-freebsd", .output_name = "x86_64-freebsd", .description = "FreeBSD x86_64" },
-    .{ .zig_target = "aarch64-freebsd", .output_name = "aarch64-freebsd", .description = "FreeBSD aarch64" },
     .{ .zig_target = "x86_64-windows-gnu", .output_name = "x86_64-windows", .description = "Windows x86_64" },
     .{ .zig_target = "aarch64-windows-gnu", .output_name = "aarch64-windows", .description = "Windows aarch64" },
 };
@@ -897,8 +895,9 @@ fn buildNativeTarget(
         }
     }
 
-    std.debug.print("No matching supported target for native platform ({s}-{s})\n", .{ native_arch, native_os });
-    return error.UnsupportedNativeTarget;
+    // A host without a published package, such as FreeBSD, builds as a custom target named after it.
+    const host = try std.fmt.allocPrint(b.allocator, "{s}-{s}", .{ native_arch, native_os });
+    try buildSingleTarget(b, host, optimize, build_options, macos_sdk_path);
 }
 
 fn buildSingleTarget(
