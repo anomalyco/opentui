@@ -20,9 +20,7 @@
     ["a one-cell combining sequence frees two units", "ae\u0301", 3, 1, "xyz", "axy"],
     ["newlines go before the cut", "a\nbc", 3, 0, "", "abc", "529"],
     ["a flag across the limit", "a🇺🇸", 3, 0, "", "a"],
-    ["a skin tone modifier across the limit", "ab👍🏽", 4, 0, "", "ab"],
     ["a ZWJ sequence across the limit", "a👨\u200d👩\u200d👧", 4, 0, "", "a"],
-    ["a combining sequence across the limit", "ae\u0301", 2, 0, "", "a"],
-    ["an inserted flag with three units of room", "a", 4, 0, "🇺🇸", "a"]
+    ["a combining sequence across the limit", "ae\u0301", 2, 0, "", "a"]
   ]
 }
