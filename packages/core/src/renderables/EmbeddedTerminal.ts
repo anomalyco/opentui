@@ -1,6 +1,7 @@
 import { type RenderableOptions, Renderable, type NativeRenderableIntegration } from "../Renderable.js"
 import { KeyEvent, type PasteEvent } from "../lib/KeyHandler.js"
 import { RGBA } from "../lib/RGBA.js"
+import type { TerminalColors } from "../lib/terminal-palette.js"
 import type { RenderContext } from "../types.js"
 import type { MouseEvent } from "../renderer.js"
 import type { OptimizedBuffer } from "../buffer.js"
@@ -19,12 +20,6 @@ export interface EmbeddedTerminalOptions extends RenderableOptions<EmbeddedTermi
   onTerminalResize?: (cols: number, rows: number) => void
   onScreenChange?: () => void
   selectable?: boolean
-}
-
-export interface EmbeddedTerminalDefaultColors {
-  palette?: readonly (string | null)[]
-  defaultForeground?: string | null
-  defaultBackground?: string | null
 }
 
 export type EmbeddedTerminalScreen = {
@@ -174,7 +169,7 @@ export class EmbeddedTerminalRenderable extends Renderable {
   }
 
   /** Set the VT defaults from #RRGGBB colors or a renderer palette. Missing and null values use built-in defaults. */
-  public setDefaultColors(colors: EmbeddedTerminalDefaultColors): void {
+  public setDefaultColors(colors: Partial<TerminalColors>): void {
     if (!this.handle) return
     this.lib.contextEmbeddedTerminalSetDefaultColors(
       this.handle.context,
