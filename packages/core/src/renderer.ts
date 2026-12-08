@@ -1017,9 +1017,14 @@ export enum MouseButton {
 // no size, so the terminal's is read from fd 0, which works on Bun and Node alike.
 function terminalSize(stdout: NodeJS.WriteStream): Pick<NodeJS.WriteStream, "columns" | "rows"> {
   if (stdout.columns || stdout !== process.stdout || !process.stdin.isTTY) return stdout
-  const terminal = new tty.WriteStream(0)
-  terminal.destroy()
-  return { columns: terminal.columns, rows: terminal.rows }
+  try {
+    const terminal = new tty.WriteStream(0)
+    terminal.destroy()
+    return { columns: terminal.columns, rows: terminal.rows }
+  } catch {
+    // After a hangup stdin still reports a TTY, but Node cannot open fd 0 as one (ERR_TTY_INIT_FAILED).
+    return stdout
+  }
 }
 
 const rendererTracker = singleton("RendererTracker", () => ({
