@@ -456,6 +456,14 @@ describe("ImageRenderable image loading", () => {
         true,
       ),
     ).toBe("blocks")
+
+    // In auto, xterm.js chooses what it would choose without Kitty graphics.
+    const terminal = { name: "xterm.js", from_xtversion: true }
+    for (const sixel of [false, true]) {
+      const choose = (kitty_graphics: boolean) =>
+        resolveImageRenderProtocol("auto", createTerminalCapabilities({ kitty_graphics, sixel, terminal }), true)
+      expect(choose(true)).toBe(choose(false))
+    }
   })
 
   test("renders Kitty and Sixel bytes through custom output", async () => {

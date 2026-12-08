@@ -49,6 +49,7 @@ test.each(["unmount", "destroy"] as const)("rerenders preserve state and clean u
   flushSync(() => root.render(<Counter label="second" />))
   await setup.renderOnce()
   expect(setup.captureCharFrame()).toContain("second:7")
+  expect(performance.getEntriesByType("measure")).toEqual([])
 
   flushSync(() => root.render(<Counter key="replacement" label="third" />))
   setup.mockInput.pressKey("x")

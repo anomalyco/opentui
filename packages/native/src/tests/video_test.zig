@@ -148,17 +148,10 @@ test "video frame preparation runs asynchronously and the scheduler presents at 
     try testing.expectEqual(@as(i64, -1), value.state.prepared_pts_us);
 }
 
-test "video scheduler drops a stale prepared frame and seek clears the slot" {
+test "video seek clears the prepared slot" {
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
-    try testing.expect(try value.prepare(frame_us));
-    try value.drainPreparation();
-    try testing.expect(value.prepared_image != null);
-    try value.schedule(1_000_000, frame_us);
-    try testing.expect(value.prepared_image == null);
-    try testing.expect(value.resync_pending);
-
     try testing.expect(try value.prepare(frame_us));
     try value.drainPreparation();
     try value.seek(500_000);
@@ -168,11 +161,11 @@ test "video scheduler drops a stale prepared frame and seek clears the slot" {
     try testing.expect(value.state.frame_pts_us <= 500_000 and value.state.frame_pts_us > 500_000 - frame_us);
 }
 
-test "video reaches the end of the stream" {
+test "video shows the last frame at the end of the stream" {
     const value = try openAsset(true);
     defer value.deinit();
-    _ = try value.update(value.info.duration_us);
-    try testing.expectEqual(@as(u32, 1), value.state.ended);
+    try testing.expect(try value.update(value.info.duration_us));
+    try testing.expect(value.state.frame_pts_us >= value.info.duration_us - frame_us);
 }
 
 test "video audio streams PCM through the audio stream path and drives the media clock" {

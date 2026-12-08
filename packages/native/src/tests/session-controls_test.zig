@@ -16,6 +16,22 @@ const Fixture = @import("session-terminal_test.zig").Fixture;
 const utils = @import("../utils.zig");
 const input_parser = @import("../input-parser.zig");
 
+/// A valid OSC 7577 report unless values override its fields.
+fn programResume(values: anytype) session.Control {
+    var report: session.ProgramResume = .{ .token = "t", .pid = 1, .time = 1, .argv = &.{"run"} };
+    inline for (@typeInfo(@TypeOf(values)).@"struct".field_names) |name| @field(report, name) = @field(values, name);
+    return .{ .program_resume = report };
+}
+
+const windows = builtin.os.tag == .windows;
+
+/// A 2048-byte report with pid 10, the longest every terminal accepts: 64 elements, the first an absolute command.
+const resume_longest = argv: {
+    var argv: [session.program_resume_argv_max][]const u8 = @splat("x");
+    argv[0] = if (windows) "C:/" ++ @as([1223]u8, @splat('x')) else "/" ++ @as([1225]u8, @splat('x'));
+    break :argv argv;
+};
+
 test "Session controls gate inactive phases and reject malformed or over-limit inputs" {
     const f = try Fixture.initWithOptions(testing.allocator, testing.io, 4, 2, transport, .{ .object_capacity = 2 });
     defer f.deinit();
@@ -31,6 +47,7 @@ test "Session controls gate inactive phases and reject malformed or over-limit i
         .{ .query_theme_colors = false },
         .reset_background,
         .{ .program_status = .{ .state = .working } },
+        programResume(.{}),
     };
     for (commands) |command| try testing.expectError(error.TerminalInactive, f.value.control(command));
     try testing.expectError(error.InvalidOptions, f.value.control(.{ .program_status = .{ .state = .idle, .id = "a b" } }));
@@ -86,6 +103,24 @@ test "Session controls gate inactive phases and reject malformed or over-limit i
         .{ .program_status = .{ .state = .idle, .title = long_text[0 .. session.program_status_title_bytes_max + 1] } },
         .{ .program_status = .{ .state = .idle, .message = "\x1b\\" } },
         .{ .program_status = .{ .state = .idle, .message = &long_text } },
+        // OSC 7577: one report per rule, then the limits.
+        programResume(.{ .argv = &.{} }),
+        programResume(.{ .argv = &.{"./run.sh"} }),
+        programResume(.{ .argv = &.{"-x"} }),
+        programResume(.{ .argv = &.{""} }),
+        programResume(.{ .cwd = "project" }),
+        programResume(.{ .argv = &.{ "run", "a\nb" } }),
+        programResume(.{ .argv = &.{ "run", "\xc2\x85" } }),
+        programResume(.{ .argv = &@as([session.program_resume_argv_max + 1][]const u8, @splat("a")) }),
+        programResume(.{ .argv = &resume_longest, .pid = 100 }),
+        programResume(.{ .clear = true }),
+        programResume(.{ .clear = true, .argv = &.{}, .cwd = if (windows) "C:\\code" else "/code" }),
+        programResume(.{ .argv = &.{"C:run"} }),
+        programResume(.{ .cwd = "\\code" }),
+        programResume(.{ .cwd = "C:code" }),
+        programResume(.{ .pid = 0 }),
+        programResume(.{ .time = 0 }),
+        programResume(.{ .token = "" }),
     };
     // One reply per rule: framing, DCS, OSC, APC, then each CSI form.
     const replies = [_][]const u8{
@@ -107,6 +142,11 @@ test "Session controls gate inactive phases and reject malformed or over-limit i
     }
     for (replies) |reply| {
         try testing.expectError(error.InvalidOptions, f.value.control(.{ .capability_response = reply }));
+        try testing.expectEqualDeep(before, f.snapshot());
+    }
+    // Absolute on POSIX only.
+    for (if (windows) [_][]const u8{ "/code", "/C:/Users/me/code" } else [_][]const u8{}) |cwd| {
+        try testing.expectError(error.InvalidOptions, f.value.control(programResume(.{ .cwd = cwd })));
         try testing.expectEqualDeep(before, f.snapshot());
     }
     try f.value.control(commands[0]);
@@ -193,6 +233,30 @@ test "Session controls bound input and output without allocation after attachmen
     }) |case| {
         try f.value.control(.{ .program_status = case[0] });
         try testing.expectEqualStrings(case[1], try f.drain(&bytes));
+    }
+    // OSC 7577 rev 0.6's example reports and token. The third's POSIX cwd is relative on Windows, which gets a
+    // drive path instead. Output never contains the token.
+    const token = "dummy-token-replace-me";
+    const cwd = if (builtin.os.tag == .windows)
+        .{ "C:\\Users\\me\\code", "QzpcVXNlcnNcbWVcY29kZQ==:mac=19f1732b844b32e9a2723d95762aa79b24da39d45689ada3de9171374eceb8b9" }
+    else
+        .{ "/home/user/src/project", "L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1" };
+    inline for (.{
+        .{ session.ProgramResume{ .token = token, .pid = 74877, .time = 1795543200, .argv = &.{ "nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim" } }, "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b" },
+        .{ session.ProgramResume{ .token = token, .pid = 74877, .time = 1795543200, .clear = true }, "pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93" },
+        .{ session.ProgramResume{ .token = token, .pid = 74877, .time = 1795543200, .argv = &.{"lazygit"}, .cwd = cwd[0] }, "pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=" ++ cwd[1] },
+        .{ session.ProgramResume{ .token = token, .pid = 90412, .time = 1795543200, .argv = &.{ "resume-wrap", "ssh", "devbox" } }, "pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65" },
+    }) |case| {
+        try f.value.control(.{ .program_resume = case[0] });
+        const output = try f.drain(&bytes);
+        try testing.expectEqualStrings("\x1b]7577;" ++ case[1] ++ "\x1b\\", output);
+        try testing.expect(std.mem.find(u8, output, token) == null);
+    }
+    try f.value.control(programResume(.{ .argv = &resume_longest, .pid = 10 }));
+    try testing.expectEqual(session.program_resume_bytes_max, (try f.drain(&bytes)).len);
+    if (windows) {
+        try f.value.control(programResume(.{ .cwd = "\\\\server\\share\\code" }));
+        _ = try f.drain(&bytes);
     }
     const segment = utils.repeat(u8, "s", session.program_status_id_segment_bytes_max);
     try f.value.control(.{ .program_status = .{

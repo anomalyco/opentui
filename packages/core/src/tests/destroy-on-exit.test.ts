@@ -21,12 +21,13 @@ type ExitMode =
   | "session-error-exit"
   | "setup-throw-exit"
   | "signal"
+  | "signal-hangup"
   | "signal-during-resume"
 
 const runFixture = (code: number, mode: ExitMode) => {
   const result = spawnSync(process.execPath, [...getFixtureRuntimeArgs(), fixturePath, code.toString(), mode], {
     cwd: packageRoot,
-    env: process.env,
+    env: { ...process.env, OSC7577_TOKEN: "dummy-token-replace-me" },
     timeout: 5000,
   })
 
@@ -50,7 +51,8 @@ function getFixtureRuntimeArgs(): string[] {
 
 // Every exit path leaves raw mode. A Session that can still write restores the alternate screen and bracketed paste
 // first; a cleanup callback that terminates the process runs only after restoration. A status reported from a destroy
-// listener reaches the terminal before restoration only when destroy() runs before process exit.
+// listener reaches the terminal before restoration only when destroy() runs before process exit. The OSC 7577 record
+// stays on every exit path; only destroy-first clears it, before destroy().
 const exitCases: Array<[mode: ExitMode, code: number, cleanupExits: boolean, restores: boolean, reports?: true]> = [
   ["idle", 0, false, true],
   ["idle", 1, false, true],
@@ -62,6 +64,7 @@ const exitCases: Array<[mode: ExitMode, code: number, cleanupExits: boolean, res
   ["session-error-exit", 1, true, false],
   ["setup-throw-exit", 1, false, false],
   ["signal", 0, false, true, true],
+  ["signal-hangup", 0, false, true, true],
   // Signal listeners return with raw mode, so a signal during resume() destroys the renderer.
   ["signal-during-resume", 0, false, true],
 ]
@@ -83,6 +86,9 @@ describe("destroy on process exit", () => {
       expect(stdout.includes("cleanup terminating")).toBe(cleanupExits)
       const status = stdout.indexOf("\x1b]7501;state=clear\x1b\\")
       expect(status >= 0 && status < stdout.indexOf("\x1b[?1049l")).toBe(reports)
+      if (restores) expect(stdout).toMatch(/\x1b\]7577;pid=\d+:time=\d+:argv=Zml4dHVyZQ==:mac=[0-9a-f]{64}\x1b\\/)
+      const clear = stdout.indexOf(":clear=1:")
+      expect(clear >= 0 && clear < stdout.indexOf("\x1b[?1049l")).toBe(mode === "destroy-first")
     })
   }
 })

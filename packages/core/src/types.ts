@@ -170,6 +170,15 @@ export type ProgramStatus =
   | (ProgramStatusRecord & { state: "blocked"; kind?: ProgramStatusKind; progress?: number })
   | { state: "clear"; id?: string }
 
+/**
+ * One OSC 7577 Program Resume Protocol report: the command that brings the program back after the terminal restarts.
+ * The first element of `argv` is a bare command name or an absolute path. `cwd`, when given, is an absolute path.
+ */
+export interface ProgramResume {
+  argv: readonly string[]
+  cwd?: string
+}
+
 export interface RendererEvents {
   resize: (width: number, height: number) => void
   key: (data: Buffer) => void

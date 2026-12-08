@@ -97,8 +97,8 @@ describe("VideoRenderable", () => {
     video.seek(1)
     expect(seeks).toEqual([1])
     expect(video.currentTime).toBe(1)
-    video.seek(video.duration - 0.01)
     video.play()
+    video.seek(video.duration)
     await renderUntil(() => ended > 0)
     expect(ended).toBe(1)
     expect(video.ended).toBe(true)
@@ -222,10 +222,11 @@ describe("VideoRenderable", () => {
   })
 
   test("playback reports its end and failures, drawn or not", async () => {
-    for (const kind of ["scrolled out", "hidden", "failed"]) {
+    for (const kind of ["scrolled out", "hidden", "failed", "failed at the end"]) {
+      const failed = kind.startsWith("failed")
       const events: string[] = []
       const video = new VideoRenderable(renderer, {
-        source: kind === "failed" ? SWITCH : SILENT,
+        source: failed ? SWITCH : SILENT,
         width: 20,
         height: 6,
         visible: kind !== "hidden",
@@ -234,15 +235,16 @@ describe("VideoRenderable", () => {
       })
       const scroll = new ScrollBoxRenderable(renderer, { width: 20, height: 6 })
       // From 16 children on, a ScrollBox culls the ones outside its viewport.
-      if (kind === "failed") scroll.add(video)
+      if (failed) scroll.add(video)
       for (let row = 0; row < 19; row++) scroll.add(new BoxRenderable(renderer, { height: 1 }))
-      if (kind !== "failed") scroll.add(video)
+      if (!failed) scroll.add(video)
       renderer.root.add(scroll)
-      video.seek(kind === "failed" ? 0.95 : video.duration - 0.03)
       video.play()
+      video.seek(kind === "failed" ? 0.95 : kind === "failed at the end" ? video.duration : video.duration - 0.03)
       await renderUntil(() => events.length > 0)
-      expect(events).toEqual([kind === "failed" ? "video frame 6000x5000 exceeds the image limits" : "end"])
+      expect(events).toEqual([failed ? "video frame 6000x5000 exceeds the image limits" : "end"])
       expect(video.playing).toBe(false)
+      expect(ticking()).toBe(false)
       scroll.destroyRecursively()
     }
   })

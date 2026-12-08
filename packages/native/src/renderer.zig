@@ -223,6 +223,8 @@ const CommittedImage = struct {
     // size and source size stay the same. A retry's copy that waits is marked too.
     oversize: bool = false,
     copy: KittyCopy = .none,
+    // A Kitty image the terminal may have freed since it was sent.
+    lost: bool = false,
 };
 
 // What a live Kitty transmit holds (`kittyCopySize`): the image, the source rectangle scaled
@@ -1001,6 +1003,8 @@ pub const CliRenderer = struct {
         // The overlay is part of the frame that the hold compares.
         const paint_footer = if (split) |options| options.paint_footer else true;
         if (paint_footer) self.renderDebugOverlay();
+        // Before the hold's hash, the dirty checks and the Sixel cache, so all of them see the size that is sent.
+        self.fitSixelPlacements(self.nextRenderBuffer);
         if (self.dropped_content) |content| {
             if (holds and frameContentHash(self.nextRenderBuffer) == content.hash) {
                 self.clearSkippedFrameState();
@@ -1294,6 +1298,7 @@ pub const CliRenderer = struct {
     ) !SnapshotImageState {
         const placements = snapshot.image_placements.items;
         if (placements.len == 0) return .{};
+        self.fitSixelPlacements(snapshot);
         const protocol = self.nextPlacementProtocol(placements[0]);
         for (placements, 0..) |placement, index| {
             if (self.nextPlacementProtocol(placement) != protocol) {
@@ -1753,7 +1758,7 @@ pub const CliRenderer = struct {
                 a.pixel_width != b.pixel_width or a.pixel_height != b.pixel_height) return true;
             if (a.source_x != b.source_x or a.source_y != b.source_y or a.source_width != b.source_width or a.source_height != b.source_height or a.opacity != b.opacity) return true;
             // A Kitty upload that was too large is tried again as a copy.
-            if (self.nextPlacementProtocol(a) != b.protocol or (b.oversize and b.protocol == .kitty)) return true;
+            if (self.nextPlacementProtocol(a) != b.protocol or b.lost or (b.oversize and b.protocol == .kitty)) return true;
             if (self.nextPlacementProtocol(a) == .kitty and index < self.imageDirty.items.len) {
                 const reservation = self.imageDirty.items[index].reservation;
                 if (reservation.intact != b.reservation_intact or reservation.hash != b.reservation_hash) return true;
@@ -1783,9 +1788,30 @@ pub const CliRenderer = struct {
         // Multiplexers need pane-aware placeholder/native graphics handling.
         if (self.terminal.isInTmux()) return .fallback;
         const caps = self.terminal.getCapabilities();
-        if (caps.kitty_graphics) return .kitty;
+        if (caps.kitty_graphics and !self.terminal.isXtermJs()) return .kitty;
         if (caps.sixel) return .sixel;
         return .fallback;
+    }
+
+    /// Fits each Sixel to the pixels its cells cover. Sixel pixels belong to cells, so a Sixel that spills past its own
+    /// cells leaves pixels behind when it moves or goes. Kitty scales to the cells itself.
+    fn fitSixelPlacements(self: *CliRenderer, target: *OptimizedBuffer) void {
+        const resolution = self.image_resolution;
+        for (target.image_placements.items) |*placement| {
+            if (self.resolveImageProtocol(placement.protocol) != .sixel) continue;
+            placement.pixel_width = fitPixels(placement.pixel_width, placement.width, resolution.pixel_width, resolution.terminal_width);
+            placement.pixel_height = fitPixels(placement.pixel_height, placement.height, resolution.pixel_height, resolution.terminal_height);
+        }
+    }
+
+    /// A total that divides evenly is taken as whole-pixel cells, where `pixels` is already exact; it also stays when the
+    /// terminal's size is unknown. Any other total may be rounded up by half a pixel, so fractional cells are sure to
+    /// cover only their share of `total_pixels - 1/2`. That loses less than `1 + cells / total_cells` pixels, and
+    /// nothing when the total is whole-pixel cells and leftover pixels, as xterm reports.
+    /// Cells fit an i32, as buffer sizes do, so the product fits.
+    pub fn fitPixels(pixels: u32, cells: u32, total_pixels: u32, total_cells: u32) u32 {
+        if (total_cells == 0 or total_pixels % total_cells == 0) return pixels;
+        return @intCast(@min(pixels, @max(1, @as(u64, cells) * (2 * @as(u64, total_pixels) - 1) / (2 * @as(u64, total_cells)))));
     }
 
     fn hasCommittedProtocol(self: *CliRenderer, protocol: ImageProtocol) bool {
@@ -2257,7 +2283,7 @@ pub const CliRenderer = struct {
         tmux: bool,
     ) !void {
         const previous = if (!self.imageScreenInvalidated) (if (self.currentImageForPlacement(placement.placement_id)) |current|
-            if (current.protocol == .kitty and current.image_handle == placement.image_handle and !current.oversize) current else null
+            if (current.protocol == .kitty and current.image_handle == placement.image_handle and !current.oversize and !current.lost) current else null
         else
             null) else null;
         const image_id = self.kittyImageId(placement.placement_id);
@@ -3184,6 +3210,13 @@ pub const CliRenderer = struct {
         if (self.host_driven_time or self.kittyTransport.pendingCount() == 0) return null;
         const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
         return @intCast(std.math.clamp(now, 0, std.math.maxInt(u64)));
+    }
+
+    /// The terminal may have freed its Kitty images. A frame whose output is pending was encoded before.
+    pub fn loseKittyImages(self: *CliRenderer) void {
+        for ([_][]CommittedImage{ self.currentImages.items, self.pendingImages.items }) |images| {
+            for (images) |*image| image.lost = image.protocol == .kitty;
+        }
     }
 
     fn invalidateKittyImages(self: *CliRenderer) void {

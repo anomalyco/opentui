@@ -47,7 +47,7 @@ use crate::host::{Host, HostOptions};
 use crate::input::{Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use crate::native::{
     Context, Control, CursorUpdate, Draft, FrameOptions, Hooks, HostRequest, KittyImageTransport,
-    KittyImageTransportStatus, MousePointer, ProgramStatus, Pump, Remote, RenderOutcome, RendererState,
+    KittyImageTransportStatus, MousePointer, ProgramResume, ProgramStatus, Pump, Remote, RenderOutcome, RendererState,
     SelectionColors, Session, WidthMethod,
 };
 use crate::post::{Area, PostState};
@@ -62,7 +62,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
     /// More environment the terminal of a headless app made on this thread reports
@@ -337,9 +337,15 @@ pub(crate) struct AppInner {
     proxy: Arc<proxy::Shared>,
     size: Cell<(u16, u16)>,
     title: RefCell<Option<String>>,
+    /// The terminal's OSC 7577 token, from [`App::set_program_resume_token`].
+    resume_token: RefCell<Option<String>>,
+    /// The last valid OSC 7577 report, `argv` and `cwd`, sent again each time the terminal becomes active.
+    resume_report: RefCell<Option<(Vec<String>, String)>>,
     terminal_active: Cell<bool>,
     theme_mode: Cell<Option<ThemeMode>>,
     palette: RefCell<Option<TerminalPalette>>,
+    /// The terminal reported a default color, so it can answer palette queries ([`crate::term::query_palette`]).
+    default_colors: Cell<bool>,
     palette_epoch: Cell<u32>,
     palette_refresh: RefCell<Option<palette::Refresh>>,
     stats: Cell<FrameStats>,
@@ -415,8 +421,8 @@ fn wants_colors(options: &AppOptions) -> bool {
     options.palette_size > 0 || options.light_theme.is_some()
 }
 
-/// Asks the terminal for the palette `options` wants, or else only for its colors. One round trip answers both
-/// questions; the palette query includes the theme colors.
+/// Asks the terminal for the palette `options` wants, or else only for its colors. The palette query includes the
+/// theme colors.
 fn ask_terminal(options: &AppOptions, port: &mut impl QueryPort) -> (Option<ThemeMode>, Option<TerminalPalette>) {
     if options.palette_size > 0 {
         let palette = crate::term::palette_on(port, options.palette_size, COLOR_QUERY_WAIT).ok();
@@ -450,8 +456,9 @@ impl App {
     ///
     /// To choose between [`AppOptions::theme`] and [`AppOptions::light_theme`], or to read the palette
     /// [`AppOptions::palette_size`] asks for, it first asks the terminal for its colors: it puts the terminal in raw
-    /// mode for up to a quarter second, and input typed meanwhile is lost. [`AppOptions::with_theme`] with no palette
-    /// skips that.
+    /// mode for up to a quarter second, or twice that for a palette from a terminal that reports a default color and
+    /// then answers slowly, and input typed meanwhile is lost. [`AppOptions::with_theme`] with no palette skips that.
+    /// A terminal that reports no default color gets no palette query ([`crate::term::query_palette`]).
     pub fn new(mut options: AppOptions) -> Result<Self> {
         let port = if wants_colors(&options) { crate::term::LocalPort::open().ok().flatten() } else { None };
         // Dropping the port restores the terminal.
@@ -475,6 +482,9 @@ impl App {
 
     fn detected(self, mode: Option<ThemeMode>, palette: Option<TerminalPalette>) -> Self {
         self.0.theme_mode.set(mode);
+        self.0
+            .default_colors
+            .set(palette.as_ref().is_some_and(|palette| palette.foreground.or(palette.background).is_some()));
         *self.0.palette.borrow_mut() = palette;
         self
     }
@@ -570,9 +580,12 @@ impl App {
             proxy: Arc::new(proxy::Shared::default()),
             size: Cell::new((renderer.width as u16, renderer.height as u16)),
             title: RefCell::new(title),
+            resume_token: RefCell::new(None),
+            resume_report: RefCell::new(None),
             terminal_active: Cell::new(false),
             theme_mode: Cell::new(None),
             palette: RefCell::new(None),
+            default_colors: Cell::new(false),
             palette_epoch: Cell::new(0),
             palette_refresh: RefCell::new(None),
             stats: Cell::new(FrameStats {
@@ -829,6 +842,69 @@ impl App {
             self.report::<()>(Err(error));
         }
         false
+    }
+
+    /// Takes the `OSC7577_TOKEN` the terminal set in the environment, which [`Self::set_program_resume`] needs. Read and
+    /// remove the variable before the process starts threads, so that no program it starts gets the token. A
+    /// [remote](Self::remote) app ignores it: the token belongs to this process's own terminal. An empty token is none.
+    pub fn set_program_resume_token(&self, token: String) {
+        if !self.0.remote && !token.is_empty() {
+            *self.0.resume_token.borrow_mut() = Some(token);
+        }
+    }
+
+    /// Reports the OSC 7577 command that brings the app back after the terminal restarts: `argv`, run in `cwd` when
+    /// given. The app keeps the report and sends it again, with a new time, each time it gets the terminal back: when
+    /// [`Self::run`] starts and after a suspend or [`Self::release_terminal`]. Returns `Ok(true)` when the report was
+    /// queued now, and `Ok(false)` without a token, a running terminal, or room in the output. A terminal ignores the
+    /// report unless it set the token. A report the protocol forbids, such as a relative command path, clears the
+    /// terminal's record and the kept report, then returns the error.
+    pub fn set_program_resume(&self, argv: &[&str], cwd: Option<&str>) -> Result<bool> {
+        if self.0.resume_token.borrow().is_none() {
+            return Ok(false);
+        }
+        let cwd = cwd.unwrap_or_default();
+        match self.send_program_resume(argv, cwd, false) {
+            Ok(sent) => {
+                *self.0.resume_report.borrow_mut() =
+                    Some((argv.iter().map(|&element| element.to_owned()).collect(), cwd.to_owned()));
+                Ok(sent)
+            }
+            Err(error) => {
+                self.clear_program_resume();
+                Err(error)
+            }
+        }
+    }
+
+    /// Clears the terminal's OSC 7577 record and forgets the kept report. OpenTUI never clears on its own, so the
+    /// record survives signals, [`AppOptions::exit_on_ctrl_c`], and errors: clear before quitting when the user ends
+    /// the app. Returns whether the clear was queued, as [`Self::set_program_resume`] does.
+    pub fn clear_program_resume(&self) -> bool {
+        self.0.resume_report.borrow_mut().take();
+        self.send_program_resume(&[], "", true).unwrap_or(false)
+    }
+
+    /// Sends a report with the current time; `Ok(false)` without a token, an active terminal, or room in the output.
+    fn send_program_resume(&self, argv: &[&str], cwd: &str, clear: bool) -> Result<bool> {
+        let token = self.0.resume_token.borrow();
+        let Some(token) = token.as_deref() else { return Ok(false) };
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let report = ProgramResume { token, pid: std::process::id(), time, argv, cwd, clear };
+        match self.0.session.control(Control::ProgramResume(report)) {
+            Err(error) if !matches!(error.status(), Some(Status::InvalidPhase | Status::OutputBackpressure)) => {
+                Err(error)
+            }
+            result => Ok(result.is_ok()),
+        }
+    }
+
+    /// Sends the kept OSC 7577 report again, with a new time, as the terminal becomes active.
+    fn resend_program_resume(&self) {
+        let Some((argv, cwd)) = self.0.resume_report.borrow().clone() else { return };
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        #[expect(clippy::let_underscore_must_use, reason = "a report refused now goes with the next activation")]
+        let _ = self.send_program_resume(&argv, &cwd, false);
     }
 
     /// Sends a desktop notification through the terminal. Returns `false` when the terminal lacks support. A running
@@ -1150,7 +1226,10 @@ impl App {
                 self.request_redraw();
                 self.0.handlers.resize.emit(&mut Cx::new(self), &(width, height));
             }
-            Event::Resumed => self.request_redraw(),
+            Event::Resumed => {
+                self.resend_program_resume();
+                self.request_redraw();
+            }
             Event::ThemeMode(mode) => {
                 if self.0.theme_mode.replace(Some(mode)) != Some(mode) {
                     self.0.handlers.theme_mode.emit(&mut Cx::new(self), &mode);
@@ -1697,6 +1776,7 @@ impl App {
         if let Some(title) = title {
             self.report(self.0.session.control(Control::Title(&title)));
         }
+        self.resend_program_resume();
         let palette = self.0.palette.borrow().clone();
         if let Some(palette) = palette {
             self.publish_palette(&palette);

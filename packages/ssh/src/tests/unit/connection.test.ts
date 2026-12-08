@@ -177,7 +177,7 @@ test("closeAll rejects late shells while waiting for a logically closed bridge's
   expect(calls.end).toBe(1)
 })
 
-test("a bridge setup failure releases reserved capacity", () => {
+test("a shell that fails to start, or whose channel accepts no data, is refused and frees its slot", () => {
   const errors: unknown[] = []
   const { client } = testClient()
   const handler = testHandler({ handle: accept, safe: createSafeInvoke((error) => errors.push(error)) })
@@ -185,8 +185,14 @@ test("a bridge setup failure releases reserved capacity", () => {
   handler.setAccepting(true)
   client.emit("ready")
 
-  for (let shell = 0; shell < 2; shell++) expect(requestShell(client, {})).toEqual({ accepted: 1, rejected: 0 })
-  expect(errors).toHaveLength(2)
+  const broken = { outgoing: { packetSize: 1 } }
+  const noData = new TestChannel()
+  noData.outgoing.packetSize = 0
+  for (const channel of [noData, broken, noData]) {
+    expect(requestShell(client, channel)).toEqual({ accepted: 1, rejected: 0 })
+  }
+  expect(errors).toHaveLength(3)
+  expect(noData.closeCalls).toBe(2)
 })
 
 test("per-connection and global limits reject before accepting a shell", async () => {

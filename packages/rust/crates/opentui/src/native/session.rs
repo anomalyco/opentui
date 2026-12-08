@@ -319,6 +319,8 @@ pub enum Control<'a> {
     PaletteQuery(&'a [u8]),
     /// One OSC 7501 Program Status Protocol report. Terminals without the protocol ignore it.
     ProgramStatus(ProgramStatus<'a>),
+    /// One OSC 7577 Program Resume Protocol report. A terminal ignores it unless it set the token.
+    ProgramResume(ProgramResume<'a>),
 }
 
 /// What a [`ProgramStatus`] report says the program is doing.
@@ -392,6 +394,62 @@ impl ProgramStatus<'_> {
         };
         let mut payload = sys::bytes_of(&header).to_vec();
         for text in [self.id, self.app, self.title, self.message] {
+            payload.extend_from_slice(text.as_bytes());
+        }
+        Ok(payload)
+    }
+}
+
+/// One OSC 7577 record for [`Control::ProgramResume`]: the command that brings the program back after the terminal
+/// restarts, or `clear`. Native code writes it with the SHA-256 mac of its body and `token`, never the token itself.
+///
+/// `token` is the terminal's `OSC7577_TOKEN`, not empty. `pid` and `time` (seconds since the Unix epoch) are not
+/// zero. A report has 1 to 64 `argv` elements, or none with `clear`; the first is a bare command name or an absolute
+/// path and does not start with `-`. `cwd` is an absolute path; empty omits it. Text must not contain control
+/// characters, and the whole sequence is at most 2048 bytes. Native code rejects anything else as an invalid argument.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ProgramResume<'a> {
+    pub token: &'a str,
+    pub pid: u32,
+    pub time: u64,
+    pub argv: &'a [&'a str],
+    pub cwd: &'a str,
+    pub clear: bool,
+}
+
+/// Leaves the token out, so that no log gets it.
+impl std::fmt::Debug for ProgramResume<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { token: _, pid, time, argv, cwd, clear } = self;
+        formatter
+            .debug_struct("ProgramResume")
+            .field("pid", pid)
+            .field("time", time)
+            .field("argv", argv)
+            .field("cwd", cwd)
+            .field("clear", clear)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProgramResume<'_> {
+    /// The control payload: the fixed header, the element lengths, then the token, cwd, and element bytes.
+    fn encode(&self) -> Result<Vec<u8>> {
+        const OPERATION: &str = "ot_session_control";
+        let header = sys::ot_session_program_resume {
+            time: self.time,
+            pid: self.pid,
+            flags: if self.clear { sys::OT_PROGRAM_RESUME_CLEAR } else { 0 },
+            token_len: count(OPERATION, self.token.len())?,
+            cwd_len: count(OPERATION, self.cwd.len())?,
+            argc: count(OPERATION, self.argv.len())?,
+            reserved: 0,
+        };
+        let mut payload = sys::bytes_of(&header).to_vec();
+        for element in self.argv {
+            payload.extend_from_slice(&count(OPERATION, element.len())?.to_le_bytes());
+        }
+        for text in [self.token, self.cwd].into_iter().chain(self.argv.iter().copied()) {
             payload.extend_from_slice(text.as_bytes());
         }
         Ok(payload)
@@ -828,6 +886,10 @@ impl Session {
             Control::ProgramStatus(report) => {
                 status = report.encode()?;
                 (sys::OT_CONTROL_PROGRAM_STATUS, 0, &status)
+            }
+            Control::ProgramResume(report) => {
+                status = report.encode()?;
+                (sys::OT_CONTROL_PROGRAM_RESUME, 0, &status)
             }
         };
         let options = sys::ot_session_control_options { kind, argument, ..Default::default() };

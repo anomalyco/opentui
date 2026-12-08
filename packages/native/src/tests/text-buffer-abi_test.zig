@@ -222,9 +222,8 @@ fn lookEdit(arena: std.mem.Allocator, context: ?*ot.ot_context, pair: *const Pai
 }
 
 /// The first property `edited` breaks against `fresh` and the model's text, named after the bug
-/// class it catches and prefixed with the buffer kind. A range is in display cells, so zero-width
-/// text after the last cell is in no range: the whole range is compared with a fresh buffer's.
-fn compare(comptime side: []const u8, arena: std.mem.Allocator, gate: bool, edited: Look, fresh: Look, bytes: []const u8) !?[]const u8 {
+/// class it catches and prefixed with the buffer kind.
+fn compare(comptime side: []const u8, edited: Look, fresh: Look, bytes: []const u8) ?[]const u8 {
     // Stale totals: byte count, display length, line count or tab width kept from older text.
     if (!std.meta.eql(edited.info, fresh.info)) return side ++ " info";
     // Stale wrap: rows, their breaks and widths, or the line count kept from older text or options.
@@ -234,36 +233,20 @@ fn compare(comptime side: []const u8, arena: std.mem.Allocator, gate: bool, edit
     // A selection snapped against stale grapheme bounds.
     if (!std.meta.eql(edited.selection, fresh.selection)) return side ++ " selection";
     // The wrong copied range.
-    if (!std.mem.eql(u8, edited.copy, fresh.copy) and !try known(arena, gate, edited.copy, fresh.copy)) return side ++ " copy";
+    if (!std.mem.eql(u8, edited.copy, fresh.copy)) return side ++ " copy";
     // The view copies other bytes than its buffer gives for the same range.
     if (!std.mem.eql(u8, edited.copy, edited.range)) return side ++ " copy range";
     // A copy that is not a piece of the text.
     if (std.mem.indexOf(u8, bytes, edited.copy) == null) return side ++ " copy outside text";
-    // A range over the whole document that misses text a fresh buffer gives.
-    if (!std.mem.eql(u8, edited.whole, fresh.whole) and !try known(arena, gate, edited.whole, fresh.whole)) return side ++ " whole range";
+    // A range over the whole document that misses text. A range is in display cells, so text that is
+    // only zero-width is in none.
+    if (!std.mem.eql(u8, edited.whole, fresh.whole) or (fresh.whole.len > 0 and !std.mem.eql(u8, fresh.whole, bytes))) return side ++ " whole range";
     return null;
-}
-
-/// A known defect the walks gate: after an edit leaves zero-width text at a chunk edge (an insert
-/// before a leading joiner or mark, an appended zero-width space), copies and ranges leave it out,
-/// where a buffer loaded fresh with the same text keeps it. Whether `edited` and `fresh` differ
-/// only by the alphabet's zero-width characters; the fixed rows below fail without the gate.
-fn known(arena: std.mem.Allocator, gate: bool, edited: []const u8, fresh: []const u8) !bool {
-    if (!gate) return false;
-    var both = [2][]const u8{ edited, fresh };
-    for (&both) |*bytes| {
-        for ([_][]const u8{ "\u{200b}", "\u{200d}", "\u{301}" }) |zero_width| bytes.* = try std.mem.replaceOwned(u8, arena, bytes.*, zero_width, "");
-    }
-    if (!std.mem.eql(u8, both[0], both[1])) return false;
-    model.count("gated zero-width copy");
-    return true;
 }
 
 const Harness = struct {
     /// The width method both buffers are made with.
     method: u32,
-    /// Whether the known zero-width copy difference passes.
-    gate: bool = true,
 
     pub const Command = Op;
 
@@ -346,8 +329,8 @@ const Harness = struct {
             const fresh = try Pair.init(context, options, bytes.items);
             defer fresh.deinit(context);
             try fresh.select(context, selected);
-            const edit = try compare("edit", arena, self.gate, try lookEdit(arena, context, &pair, options.width), try lookEdit(arena, context, &fresh, options.width), bytes.items);
-            const text = try compare("text", arena, self.gate, try lookText(arena, context, &pair, options.width), try lookText(arena, context, &fresh, options.width), bytes.items);
+            const edit = compare("edit", try lookEdit(arena, context, &pair, options.width), try lookEdit(arena, context, &fresh, options.width), bytes.items);
+            const text = compare("text", try lookText(arena, context, &pair, options.width), try lookText(arena, context, &fresh, options.width), bytes.items);
             if (text) |property| if (model.fail(property, step)) |failure| return failure;
             if (edit) |property| if (model.fail(property, step)) |failure| return failure;
         }
@@ -512,23 +495,21 @@ test "Text buffer ABI: edited buffers and views look like fresh ones built from 
     }
 }
 
-test "Text buffer ABI: copies after an edit lose zero-width text that a fresh buffer keeps (known, gated)" {
-    // Each row fails its property today. When the defect is fixed, a row passes and this test
-    // fails with a message: delete it and `known`.
+test "Text buffer ABI: a copy keeps zero-width text on its edge where a line starts or ends there" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    var harness: Harness = .{ .method = ot.OT_WIDTH_METHOD_UNICODE, .gate = false };
-    const rows = [_]struct { property: []const u8, trace: []const Op }{
-        // "a" typed in front of a leading joiner: "\u{200d}a\u{1f469}" copies as "a\u{1f469}".
-        .{ .property = "edit whole range", .trace = &.{ .{ .append = 7 }, .{ .insert = .{ .at = 0, .piece = 0 } } } },
-        // A zero-width space appended to "a": "a\u{200b}" copies as "a".
-        .{ .property = "text whole range", .trace = &.{ .{ .insert = .{ .at = 0, .piece = 0 } }, .{ .append = 15 } } },
+    var harness: Harness = .{ .method = ot.OT_WIDTH_METHOD_UNICODE };
+    const traces = [_][]const Op{
+        // "a" typed before a leading joiner: "\u{200d}a\u{1f469}".
+        &.{ .{ .append = 7 }, .{ .insert = .{ .at = 0, .piece = 0 } } },
+        // "a" typed after a mark that starts the second line: "\n\u{301}a", line 2 selected.
+        &.{ .{ .append = 3 }, .{ .append = 11 }, .{ .insert = .{ .at = 3, .piece = 0 } }, .{ .select = .{ .start = 1, .end = 9 } } },
+        // A joiner after a tab, in a chunk of its own: "\t\u{200d}\u{1f469}" from cell 4 copies "\u{1f469}".
+        &.{ .{ .insert = .{ .at = 0, .piece = 12 } }, .{ .append = 7 }, .{ .select = .{ .start = 4, .end = 9 } } },
+        // A zero-width space typed after "b" in "ab\n": cell 0 copies "a".
+        &.{ .{ .insert = .{ .at = 0, .piece = 1 } }, .{ .append = 3 }, .{ .insert = .{ .at = 2, .piece = 15 } }, .{ .select = .{ .start = 0, .end = 1 } } },
+        // A zero-width space typed after "a" ends the text, then "a" follows it: cell 0 copies "a".
+        &.{ .{ .insert = .{ .at = 0, .piece = 0 } }, .{ .append = 15 }, .{ .select = .{ .start = 0, .end = 1 } }, .{ .append = 0 } },
     };
-    for (rows) |row| {
-        const failure = try harness.run(arena_state.allocator(), row.trace) orelse {
-            std.debug.print("the defect is fixed: remove the gate and these rows\n", .{});
-            return error.KnownDefectFixed;
-        };
-        try std.testing.expectEqualStrings(row.property, failure.property);
-    }
+    for (traces) |trace| try std.testing.expectEqual(null, try harness.run(arena_state.allocator(), trace));
 }

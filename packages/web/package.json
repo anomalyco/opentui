@@ -1,6 +1,6 @@
 {
   "name": "@opentui/web",
-  "version": "0.9.12",
+  "version": "0.9.17",
   "private": true,
   "type": "module",
   "scripts": {
@@ -36,6 +36,7 @@
     "test:packages": "bun test src/lib/package-facts.test.ts src/lib/package-schema.test.ts src/lib/remote-package-facts.test.ts"
   },
   "dependencies": {
+    "@astrojs/markdown-satteri": "^0.3.1",
     "@astrojs/mdx": "^7.0.5",
     "@opentui/core": "workspace:*",
     "@opentui/keymap": "workspace:*",

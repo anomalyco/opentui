@@ -826,42 +826,31 @@ fn scroll_into_view_reveals_children() {
 }
 
 #[test]
-fn scroll_moves_before_a_frame_add_up_and_clamp_once() {
-    // 10 lines in 4 rows scroll from 0 to 6. `F` renders a frame; a number scrolls by it; a key presses it.
-    let cases: &[(&str, &[&str], f64)] = &[
-        ("moves add up within the range", &["2", "3"], 5.0),
-        ("moves past the start add up", &["-5", "3"], 0.0),
-        ("a move back past the start", &["-5", "6"], 1.0),
-        ("a frame ends the sum at the start", &["-5", "F", "3"], 3.0),
-        ("moves past the end stop at it", &["5", "5", "-3"], 3.0),
-        ("a frame at the end", &["5", "5", "F", "-3"], 3.0),
-        ("a frame between moves within the range", &["2", "F", "3"], 5.0),
-        ("keys add up as moves do", &["home", "down"], 0.0),
-        ("a frame ends the sum of keys", &["home", "F", "down"], 1.0),
-        ("end then a key back", &["end", "up"], 5.0),
-        ("a wheel step ends the sum", &["-5", "wheel", "1"], 2.0),
-        ("a zero move keeps the sum", &["-5", "0", "3"], 0.0),
-    ];
-    for &(name, steps, expected) in cases {
+fn scroll_moves_before_a_frame_land_where_moves_a_frame_apart_do() {
+    // 10 lines in 4 rows scroll from 0 to 6. A number scrolls by it; a key presses it.
+    let steps = ["-5", "-1", "0", "3", "5", "home", "end", "up", "down", "wheel"];
+    let position = |moves: [&str; 3], frames: bool| {
         let app = TestApp::new(20, 4);
         let scroll = scroll_box_with_lines(&app, 10).scrollbars(false);
         scroll.focus();
         app.render();
-        for step in steps {
-            match *step {
-                "F" => {
-                    app.render();
-                }
+        for step in moves {
+            match step {
                 "wheel" => app.scroll(2, 1, true),
                 "home" | "end" | "up" | "down" => app.press(step),
-                delta => {
-                    scroll.scroll_by(0.0, delta.parse().unwrap());
-                }
+                delta => drop(scroll.scroll_by(0.0, delta.parse().unwrap())),
+            }
+            if frames {
+                app.render();
             }
         }
-        assert_eq!(scroll.scroll_position().1, expected, "{name}");
+        let before = scroll.scroll_position().1;
         app.render();
-        assert_eq!(scroll.scroll_position().1, expected, "{name}, after a frame");
+        (before, scroll.scroll_position().1)
+    };
+    for index in 0..steps.len().pow(3) {
+        let moves = [index / 100, index / 10 % 10, index % 10].map(|step| steps[step]);
+        assert_eq!(position(moves, false), position(moves, true), "{moves:?}");
     }
 }
 
@@ -2854,6 +2843,7 @@ fn moves_into_an_atomic_extmark_go_to_its_nearer_edge() {
     // not a stop; Up from the end of a wrapped mark does not stay there. The cursor is set before the marks.
     for (text, columns, marks, from, keys, to, after) in [
         ("xx @a@b@c yy", 20, &[(3, 5), (5, 7), (7, 9)][..], 2, &["right", "delete", "backspace"][..], 3, "xx @c yy"),
+        ("abab", 20, &[(1, 2), (2, 4)], 1, &["right"], 2, "abab"),
         ("abcdefghijklmno", 20, &[(1, 8), (3, 6)], 3, &["delete"], 3, "abcghijklmno"),
         ("abcdefghijklmno", 20, &[(1, 8), (3, 6)], 6, &["backspace"], 3, "abcghijklmno"),
         ("a日b", 20, &[], 2, &[], 1, "a日b"),

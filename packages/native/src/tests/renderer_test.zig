@@ -189,10 +189,11 @@ test "renderer emits Sixel only with known pixel dimensions" {
     const image_handle: u32 = 1;
     test_renderer.renderer.terminal.caps.sixel = true;
     test_renderer.renderer.terminal.multiplexer = .none;
+    test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 2, .pixel_width = 6, .pixel_height = 3 };
 
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
-    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q") != null);
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q\"1;1;1;1#") != null);
     try std.testing.expectEqual(@as(u64, 1), test_renderer.renderer.sixelCacheMisses);
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
@@ -208,6 +209,24 @@ test "renderer emits Sixel only with known pixel dimensions" {
     test_renderer.renderer.getNextBuffer().popOpacity();
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expectEqual(@as(u64, 2), test_renderer.renderer.sixelCacheMisses);
+}
+
+// A Sixel never covers more than its cells, and loses under two pixels.
+test "fitPixels keeps a Sixel within its cells" {
+    for (8..25) |scale_eighths| for (20..61) |cell_device_pixels| {
+        const cell = cell_device_pixels * 8; // In pixels / scale_eighths, so it stays an integer.
+        for ([_]usize{ 24, 50, 80 }) |terminal| for (1..terminal + 1) |cells| {
+            const total = (terminal * cell + scale_eighths / 2) / scale_eighths;
+            const drawn = (cells * total + terminal / 2) / terminal;
+            const sent = CliRenderer.fitPixels(@intCast(drawn), @intCast(cells), @intCast(total), @intCast(terminal));
+            if (total % terminal == 0) {
+                try std.testing.expectEqual(drawn, sent);
+            } else {
+                try std.testing.expect(sent * scale_eighths <= cells * cell);
+                try std.testing.expect((sent + 2) * scale_eighths > cells * cell);
+            }
+        };
+    };
 }
 
 test "renderer separates translucent Sixel cache entries by cell geometry" {
@@ -544,6 +563,18 @@ test "renderer honors global image protocol override for auto placements" {
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1b_Ga=t") != null);
+
+    // In auto, xterm.js chooses what it would choose without Kitty graphics.
+    const terminal = &test_renderer.renderer.terminal;
+    terminal.image_protocol = .auto;
+    terminal.processCapabilityResponse("\x1bP>|xterm.js(6.1.0)\x1b\\");
+    for ([_]bool{ false, true }) |sixel| {
+        terminal.caps.sixel = sixel;
+        terminal.caps.kitty_graphics = false;
+        const without_kitty = test_renderer.renderer.resolveImageProtocol(.auto);
+        terminal.caps.kitty_graphics = true;
+        try std.testing.expectEqual(without_kitty, test_renderer.renderer.resolveImageProtocol(.auto));
+    }
 }
 
 test "renderer keeps unresolved Sixel fallback frames as no-ops" {
@@ -680,27 +711,31 @@ test "renderer preserves terminal semantics when replaying cells over Sixel" {
     try std.testing.expect(std.mem.find(u8, replay, "\x1b[0m\x1b[1;3H") != null);
 }
 
-test "renderer explicit width gives OSC 66 at most 7 cells and pads a wider glyph with spaces" {
+test "renderer explicit width gives OSC 66 at most 7 cells, pads a wider glyph with spaces, and skips Kitty placeholders" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
     const family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
     const men = "\u{1f468}" ++ utils.repeat(u8, "\u{200d}\u{1f468}", 7);
+    const placeholder = "\u{10eeee}\u{305}\u{30d}";
     // Kitty clamps w to 7 and foot ignores a larger w, so the spaces keep | at the glyph's last cell + 1.
-    const rows = [_]struct { []const u8, []const u8 }{
-        .{ family, "\x1b]66;w=6;" ++ family ++ "\x1b\\|" },
-        .{ family ++ "\u{200d}\u{1f466}", "\x1b]66;w=7;" ++ family ++ "\u{200d}\u{1f466}\x1b\\ |" },
-        .{ men, "\x1b]66;w=7;" ++ men ++ "\x1b\\" ++ utils.repeat(u8, " ", 9) ++ "|" },
+    // Kitty and Ghostty draw no image for a Kitty Unicode placeholder inside OSC 66; one measured wider keeps it.
+    const rows = [_]struct { @FieldType(terminal_mod.Capabilities, "unicode"), []const u8, []const u8 }{
+        .{ .wcwidth, placeholder ++ "界", placeholder ++ "\x1b]66;w=2;界\x1b\\|" },
+        .{ .unicode, "\u{10eeee}\u{fe0f}", "\x1b]66;w=2;\u{10eeee}\u{fe0f}\x1b\\|" },
+        .{ .wcwidth, family, "\x1b]66;w=6;" ++ family ++ "\x1b\\|" },
+        .{ .wcwidth, family ++ "\u{200d}\u{1f466}", "\x1b]66;w=7;" ++ family ++ "\u{200d}\u{1f466}\x1b\\ |" },
+        .{ .wcwidth, men, "\x1b]66;w=7;" ++ men ++ "\x1b\\" ++ utils.repeat(u8, " ", 9) ++ "|" },
     };
     for (rows) |row| {
         var test_renderer = try TestRenderer.create(std.testing.allocator, 20, 1, &pools.graphemes, &pools.links);
         defer test_renderer.deinit();
-        test_renderer.renderer.terminal.caps.unicode = .wcwidth;
+        test_renderer.renderer.terminal.caps.unicode = row[0];
         test_renderer.renderer.terminal.caps.explicit_width = true;
         test_renderer.renderer.syncWidthMethod();
         var line: [64]u8 = undefined;
-        try test_renderer.renderer.getNextBuffer().drawText(try std.fmt.bufPrint(&line, "{s}|", .{row[0]}), 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
+        try test_renderer.renderer.getNextBuffer().drawText(try std.fmt.bufPrint(&line, "{s}|", .{row[1]}), 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
         try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
-        try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), row[1]) != null);
+        try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), row[2]) != null);
     }
 }
 
@@ -3107,12 +3142,13 @@ test "renderer - split scrollback emits native Sixel images when placement geome
     defer snapshot.deinit();
     try std.testing.expect(try snapshot.drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     _ = test_renderer.renderer.resetSplitScrollback(2, 2);
+    test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 3, .pixel_width = 6, .pixel_height = 5 };
 
     const result = test_renderer.commitSplit(snapshot, 1, false, true, 2, false);
     try std.testing.expectEqual(renderer.RenderStatus.rendered, result);
 
     const output = test_renderer.memory.lastWrite();
-    try std.testing.expect(std.mem.find(u8, output, "\x1bP0;1;0q") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1bP0;1;0q\"1;1;1;1#") != null);
     try std.testing.expect(std.mem.find(u8, output, ansi.ANSI.saveCursorState) != null);
     try std.testing.expect(std.mem.find(u8, output, ansi.ANSI.restoreCursorState) != null);
     try std.testing.expect(std.mem.find(u8, output, "█") == null);

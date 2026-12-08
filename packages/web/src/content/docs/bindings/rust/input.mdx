@@ -109,3 +109,30 @@ To paste into an input with a key, bind that key to `EditorAction::Paste`.
 ## Program status
 
 `App::set_program_status` reports the app's status to the terminal with OSC 7501.
+
+## Program resume
+
+A terminal that supports OSC 7577 sets `OSC7577_TOKEN` in the app's environment.
+`App::set_program_resume` reports the command that brings the app back after the terminal restarts, such as `["myapp", "--session", id]`.
+OpenTUI writes the report with a mac made from the token and never writes the token itself.
+A terminal ignores the report unless it set the token.
+
+Read and remove the variable in `main`, before the process starts threads, so that no program the app starts gets the token, then hand it to the app:
+
+```rust
+let token = std::env::var("OSC7577_TOKEN").ok();
+// SAFETY: no other thread exists yet.
+unsafe { std::env::remove_var("OSC7577_TOKEN") };
+let app = App::new(AppOptions::default())?;
+if let Some(token) = token {
+    app.set_program_resume_token(token);
+}
+app.set_program_resume(&["myapp", "--session", "abc"], Some("/home/me/project"))?;
+```
+
+- `set_program_resume` returns `Ok(true)` when the report was queued, and `Ok(false)` without a token or a running terminal. A report made before `App::run` goes out when the app starts.
+- The app keeps the report and sends it again, with a new time, after a suspend or `App::release_terminal`.
+- A command the protocol forbids, such as a relative path, clears the terminal's record and returns an error. The event loop keeps running.
+- `App::clear_program_resume` clears the record. Clear it when the user ends the app. OpenTUI never clears it on its own: signals (SIGHUP, SIGTERM, SIGINT), `exit_on_ctrl_c`, errors and panics keep the record, so the terminal can bring the app back.
+- A remote app (`App::remote`) ignores the token, and a headless app never reports.
+- Reports are never wrapped for tmux or another multiplexer.

@@ -160,6 +160,7 @@ fn seeks_clamp_and_playback_reports_its_end_and_failures_drawn_or_not() {
     assert_eq!(*events.borrow(), expected, "past the end clamps");
     for (name, visible, from, last) in [
         (SILENT, false, info.duration - Duration::from_millis(30), VideoEvent::Ended),
+        (SILENT, false, info.duration, VideoEvent::Ended),
         (
             SWITCH,
             true,
@@ -168,8 +169,8 @@ fn seeks_clamp_and_playback_reports_its_end_and_failures_drawn_or_not() {
         ),
     ] {
         open(&video.visible(visible), name).unwrap();
-        video.seek(from);
         video.play();
+        video.seek(from);
         events.borrow_mut().clear();
         play_until(&app, || events.borrow().iter().any(|event| !matches!(event, VideoEvent::Time(_))));
         assert_eq!(events.borrow().last(), Some(&last), "{name}");
