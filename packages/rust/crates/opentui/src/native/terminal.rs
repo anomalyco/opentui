@@ -4,6 +4,7 @@ use crate::error::{Error, Result, Status, check};
 use crate::input::{KeyEventKind, Modifiers};
 use crate::style::Color;
 use crate::sys;
+use crate::term::TerminalPalette;
 use std::rc::Rc;
 
 /// The most bytes one native write, key text, or paste accepts. [`EmbeddedTerminal::write`] splits longer input.
@@ -253,6 +254,28 @@ impl EmbeddedTerminal {
     /// background color.
     pub fn set_transparent_background(&self, transparent: bool) -> Result<()> {
         self.command(sys::OT_EMBEDDED_TERMINAL_SET_TRANSPARENT_BACKGROUND, i32::from(transparent))
+    }
+
+    /// Sets the palette and the default foreground and background the emulator starts from and returns to when the
+    /// program resets them, such as the host's from [`App::palette`](crate::App::palette). `None` and entries past
+    /// the end keep the emulator's built-in colors; at most 256 entries. Colors the program set stay until it resets
+    /// them.
+    pub fn set_default_colors(&self, colors: &TerminalPalette) -> Result<()> {
+        let pack = |color: Option<Color>| {
+            color.map_or(sys::OT_EMBEDDED_TERMINAL_DEFAULT_COLOR, |c| u32::from_be_bytes([0, c.r, c.g, c.b]))
+        };
+        let palette: Vec<u32> = colors.colors.iter().map(|&color| pack(color)).collect();
+        let (context, handle) = self.raw();
+        check("ot_embedded_terminal_set_default_colors", unsafe {
+            sys::ot_embedded_terminal_set_default_colors(
+                context,
+                handle,
+                palette.as_ptr(),
+                u32::try_from(palette.len()).unwrap_or(u32::MAX),
+                pack(colors.foreground),
+                pack(colors.background),
+            )
+        })
     }
 
     /// Selects the text between two cells of the visible screen, both included, in reading order. Selected cells
