@@ -65,7 +65,7 @@ Set `stdin` and `stdout` for an SSH channel, pseudo-terminal, or another transpo
 
 Call `renderer.requestResize(width, height)` when a custom terminal changes size. It debounces requests (100 ms by default, set with the `debounceDelay` option) and applies only the latest size. If frame output is pending, it waits for that output to finish. In split-footer mode, it skips the debounce.
 Call `renderer.resize(width, height)` to resize at once. It still waits while a frame paints, while frame output is pending, or while split-footer scrollback is pending.
-The `resize` event reports accepted size changes. OpenTUI listens for `SIGWINCH` only when it uses `process.stdout`.
+The `resize` event reports accepted size changes. OpenTUI listens for `SIGWINCH` only when it uses `process.stdout`. If a wrapper pipes `process.stdout` while stdin stays on the terminal, OpenTUI reads the terminal's size from stdin.
 
 Custom `stdout` uses Session-owned ordered output and defaults to `remote: true`. These remote custom streams do not forward local terminal environment values by default.
 

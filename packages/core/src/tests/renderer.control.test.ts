@@ -1,4 +1,5 @@
-import { test, expect, beforeEach, afterEach } from "bun:test"
+import { test, expect, beforeEach, afterEach, spyOn } from "bun:test"
+import tty from "node:tty"
 import { createTestRenderer, type TestRenderer, type MockInput, type MockMouse } from "../testing/test-renderer.js"
 import { ManualClock } from "../testing/manual-clock.js"
 import { CliRenderEvents, RendererControlState } from "../renderer.js"
@@ -140,19 +141,25 @@ const stoppedResizes: Array<[columns: number, rows: number, requested: [number, 
     // A size the Session rejects is reported and dropped, as a live resize is.
     [80, 24, [0, 0], 80, 24],
   ]
-for (const [columns, rows, requested, width, height] of stoppedResizes) {
-  test(`resume() with the terminal at ${columns}x${rows} after ${requested ?? "no"} request renders at ${width}x${height}`, async () => {
+// Piped: a wrapper pipes process stdout, which then has no size, and the terminal stays on stdin; sizes are the same.
+for (const [piped, [columns, rows, requested, width, height]] of [false, true].flatMap((piped) =>
+  stoppedResizes.map((row) => [piped, row] as const),
+)) {
+  test(`${piped ? "piped " : ""}resume() with the terminal at ${columns}x${rows} after ${requested ?? "no"} request renders at ${width}x${height}`, async () => {
     renderer.destroy()
     await renderer.closed
     const stdout = process.stdout
     const keys = ["columns", "rows", "_refreshSize"]
     const saved = keys.map((key) => Object.getOwnPropertyDescriptor(stdout, key))
+    const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY")
     const terminal = { columns: 80, rows: 24 }
     Object.defineProperties(stdout, {
-      columns: { configurable: true, writable: true, value: 80 },
-      rows: { configurable: true, writable: true, value: 24 },
-      _refreshSize: { configurable: true, value: () => Object.assign(stdout, terminal) },
+      columns: { configurable: true, writable: true, value: piped ? undefined : 80 },
+      rows: { configurable: true, writable: true, value: piped ? undefined : 24 },
+      _refreshSize: { configurable: true, value: () => piped || Object.assign(stdout, terminal) },
     })
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: piped || process.stdin.isTTY })
+    const fd0 = spyOn(tty, "WriteStream").mockImplementation((() => ({ ...terminal, destroy() {} })) as never)
     try {
       let captureSpans: () => { cols: number; rows: number }
       const clock = new ManualClock()
@@ -177,7 +184,15 @@ for (const [columns, rows, requested, width, height] of stoppedResizes) {
       clock.advance(200)
       await renderer.idle()
       expect(renderer.getStats().nativeFrameCount).toBe(frames)
+      // A resize signal takes the terminal's size too.
+      Object.assign(piped ? terminal : stdout, { columns: 90, rows: 30 })
+      process.emit("SIGWINCH")
+      clock.advance(200)
+      await renderer.idle()
+      expect([renderer.width, renderer.height]).toEqual([90, 30])
     } finally {
+      fd0.mockRestore()
+      Object.defineProperty(process.stdin, "isTTY", stdinTTY ?? { configurable: true, value: undefined })
       renderer.destroy()
       await renderer.closed
       keys.forEach((key, i) => (saved[i] ? Object.defineProperty(stdout, key, saved[i]!) : delete (stdout as any)[key]))
