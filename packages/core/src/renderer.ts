@@ -1398,7 +1398,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   private readonly _usesProcessStdout: boolean
   // OSC 7577: the terminal's token, or empty, and the report kept for each time the terminal becomes active. A
   // closure keeps the token out of inspect output and logs.
-  private readonly programResumeToken: () => string
+  private programResumeToken: () => string
   private programResume: ProgramResume | null = null
 
   private outputIdleRenderScheduled = false
@@ -2270,9 +2270,20 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   }
 
   /**
+   * Take the `OSC7577_TOKEN` the terminal set in the environment, which setProgramResume needs, in place of the one the
+   * renderer read when it was created. An app that removes the variable before it creates the renderer, so that no
+   * program it starts gets the token, passes it here. A renderer that does not write to `process.stdout` ignores it:
+   * the token belongs to the terminal this process runs in. An empty token is none. Pass the token before reporting:
+   * a report made without one is not kept.
+   */
+  public setProgramResumeToken(token: string): void {
+    if (this._usesProcessStdout && token !== "") this.programResumeToken = () => token
+  }
+
+  /**
    * Report with OSC 7577 the command that brings the program back after the terminal restarts. The renderer keeps the
    * report and sends it again, with a new time, when the terminal becomes active: at setup and after resume.
-   * Returns false when the report is not queued: `OSC7577_TOKEN` is unset or stdout is not `process.stdout`, the
+   * Returns false when the report is not queued: there is no token or stdout is not `process.stdout`, the
    * renderer is destroyed, the terminal is not active, or output is full. A report the protocol forbids clears the
    * record and the kept report, then throws.
    */

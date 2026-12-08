@@ -24,7 +24,21 @@ renderer with another stdout, such as a remote terminal, never reports.
 OpenTUI writes each report with a mac made from the token and never writes the token itself. A terminal ignores a
 report unless it set the token.
 
-Remove the variable after the renderer is created, so that no program you start gets the token:
+Remove the variable so that no program you start gets the token. An app that removes it before it creates the
+renderer passes the token with `setProgramResumeToken()`:
+
+```typescript
+const token = process.env.OSC7577_TOKEN ?? ""
+delete process.env.OSC7577_TOKEN
+
+const renderer = await createCliRenderer()
+renderer.setProgramResumeToken(token)
+```
+
+Pass the token before you report: a report made without one is not kept. A renderer with another stdout ignores the
+token, and an empty token is none.
+
+An app that creates the renderer first can remove the variable after:
 
 ```typescript
 const renderer = await createCliRenderer()

@@ -33,7 +33,7 @@ async function setup(
 
 const token = "dummy-token-replace-me"
 
-// Test streams are not process.stdout, so tests set the token the constructor reads from OSC7577_TOKEN.
+// Test streams are not process.stdout, so tests set the token that the constructor and setProgramResumeToken ignore.
 function setToken(renderer: TestRenderer): void {
   ;(renderer as unknown as { programResumeToken: () => string }).programResumeToken = () => token
 }
@@ -94,10 +94,20 @@ describe("renderer program resume", () => {
       if (saved === undefined) delete process.env.OSC7577_TOKEN
       else process.env.OSC7577_TOKEN = saved
     })
+    renderer.setProgramResumeToken(token)
     expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(false)
     expect(renderer.clearProgramResume()).toBe(false)
     await renderer.nativeScene.driver.idle()
     expect(stdout.text()).not.toContain("\x1b]7577;")
+    // Over process.stdout, setProgramResumeToken takes the token, and an empty one keeps it.
+    const owner = renderer as unknown as { _usesProcessStdout: boolean }
+    owner._usesProcessStdout = true
+    renderer.setProgramResumeToken(token)
+    renderer.setProgramResumeToken("")
+    owner._usesProcessStdout = false
+    expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(true)
+    await renderer.nativeScene.driver.idle()
+    expect(resumeReports(stdout)).toEqual(["argv=bnZpbQ=="])
   })
 })
 
