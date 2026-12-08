@@ -112,7 +112,7 @@ The `blocks` protocol renders generated RGBA pixels as terminal cells:
 ████████████████████████
 ```
 
-With global and per-image protocols set to `auto`, tmux uses blocks. Explicit Kitty, or Sixel with pixel resolution, uses tmux passthrough.
+With global and per-image protocols set to `auto`, tmux uses blocks. Explicit Kitty uses tmux passthrough with Kitty Unicode placeholders (`U=1`) when truecolor is enabled, and explicit Sixel with pixel resolution uses tmux passthrough. Because each placeholder cell references one image, transparent pixels in an overlapping tmux Kitty image show the cell background rather than a lower image.
 
 Overlapping images must use the same effective protocol. OpenTUI does not support layering or alpha composition across different effective protocols. Leave overlapping images on `auto` or give them the same explicit `protocol`. Non-overlapping images can use different protocols.
 
