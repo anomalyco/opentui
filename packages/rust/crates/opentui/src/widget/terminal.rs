@@ -265,6 +265,7 @@ impl TerminalInner {
         };
         let code = physical_key(key);
         let text = textual_key(key);
+        let unshifted = unshifted(key);
         let mut modifiers = key.modifiers;
         if key.code == KeyCode::BackTab {
             modifiers |= Modifiers::SHIFT;
@@ -273,8 +274,10 @@ impl TerminalInner {
             kind: key.kind,
             code: &code,
             modifiers,
+            // Shift that changed the text is the layout's, as in Core's encodeKey.
+            consumed: if unshifted.map(String::from) == text { Modifiers::NONE } else { modifiers & Modifiers::SHIFT },
             text: text.as_deref().unwrap_or(""),
-            unshifted: unshifted(key),
+            unshifted,
             ..Default::default()
         };
         self.report(terminal.encode_key(&key)).unwrap_or_default()
