@@ -179,7 +179,7 @@ Focused components apply their own key bindings before editing or changing local
 
 ## Terminal focus reports
 
-The renderer emits `focus` and `blur` when the terminal sends window-focus reports. Capability detection controls whether those reports are available.
+The renderer emits `focus` and `blur` when the terminal sends window-focus reports. It turns the reports on in every terminal; one without them sends none.
 
 These events can pause application work when the terminal window loses focus. They do not change `currentFocusedRenderable`.
 

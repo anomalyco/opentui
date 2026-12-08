@@ -101,6 +101,8 @@ const Observation = struct {
     replies: []const u8,
     keys: []const u8,
     other: u32,
+    /// The last focus mode (1004) the session wrote.
+    focus_mode: bool,
 };
 
 /// One session that a host set up with the row's environment as the bindings do (alternate screen unless the
@@ -116,6 +118,7 @@ const Host = struct {
     replies: std.ArrayList(u8) = .empty,
     keys: std.ArrayList(u8) = .empty,
     other: u32 = 0,
+    focus_mode: bool = false,
     records: [16]ot.ot_input_event = undefined,
     payload: [ot.OT_INPUT_PAYLOAD_BYTES_MIN]u8 = undefined,
 
@@ -182,6 +185,9 @@ const Host = struct {
                 ot.OT_PUMP_OUTPUT_PENDING => {
                     var ticket: ot.ot_output_ticket = undefined;
                     try expectOk(ot.ot_session_read_output(self.context, &self.session, &bytes, bytes.len, &ticket));
+                    const set = std.mem.findLast(u8, bytes[0..ticket.byte_count], "\x1b[?1004h");
+                    const reset = std.mem.findLast(u8, bytes[0..ticket.byte_count], "\x1b[?1004l");
+                    if (set != null or reset != null) self.focus_mode = reset == null or (set != null and set.? > reset.?);
                     try expectOk(ot.ot_session_complete_output(self.context, &self.session, &ticket, 1));
                 },
                 else => return error.UnknownPump,
@@ -257,7 +263,7 @@ const Host = struct {
         caps.struct_size = @sizeOf(ot.ot_session_capabilities);
         caps.abi_version = ot.OT_CONTEXT_ABI_VERSION;
         try expectOk(ot.ot_session_get_capabilities(self.context, &self.session, &caps));
-        return .{ .caps = caps, .replies = self.replies.items, .keys = self.keys.items, .other = self.other };
+        return .{ .caps = caps, .replies = self.replies.items, .keys = self.keys.items, .other = self.other, .focus_mode = self.focus_mode };
     }
 };
 
@@ -399,6 +405,11 @@ fn checkRow(context: *ot.ot_context, arena: std.mem.Allocator, row: Row) !void {
     const bytes = try std.mem.concat(arena, u8, row.reads);
     if (!row.host_keys and !std.mem.eql(u8, observed.replies, bytes) or observed.keys.len != 0 or observed.other != 0) {
         std.debug.print("terminal replies row \"{s}\": replies {f}, keys {f}, {d} other events\n", .{ row.name, std.ascii.hexEscape(observed.replies, .lower), std.ascii.hexEscape(observed.keys, .lower), observed.other });
+        return error.TestUnexpectedResult;
+    }
+    // Every session turns focus reports on and reports them, whatever the terminal answers.
+    if (!observed.focus_mode or observed.caps.flags & ot.OT_CAP_FOCUS_TRACKING == 0) {
+        std.debug.print("terminal replies row \"{s}\": focus reports are off on the wire or in the capabilities\n", .{row.name});
         return error.TestUnexpectedResult;
     }
     try expectTokens(row, observed.caps, (try runRow(context, arena, row, &.{}, &.{})).caps);

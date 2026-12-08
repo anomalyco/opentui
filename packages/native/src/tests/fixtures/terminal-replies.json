@@ -51,7 +51,6 @@
         "version=3.5a",
         "multiplexer=tmux",
         "+osc52",
-        "+focus_tracking",
         "+explicit_cursor_positioning",
         "-kitty_graphics",
         "-sixel",
@@ -421,9 +420,7 @@
     ["DECRPM 2031;1", ["\u001b[?2031;1$y"], ["+color_scheme_updates"]],
     ["DECRPM 2031;2", ["\u001b[?2031;2$y"], ["+color_scheme_updates"]],
     ["DECRPM 2031;0", ["\u001b[?2031;0$y"], ["-color_scheme_updates"]],
-    ["DECRPM 1004;1", ["\u001b[?1004;1$y"], ["+focus_tracking"]],
-    ["DECRPM 1004;2", ["\u001b[?1004;2$y"], ["+focus_tracking"]],
-    ["DECRPM 1004;0", ["\u001b[?1004;0$y"], ["-focus_tracking"]],
+    ["DECRPM 1004;0", ["\u001b[?1004;0$y"], ["unchanged"]],
     ["DECRPM 2026;1", ["\u001b[?2026;1$y"], ["+sync"]],
     ["DECRPM 2026;2", ["\u001b[?2026;2$y"], ["+sync"]],
     ["DECRPM 2026;0", ["\u001b[?2026;0$y"], ["-sync"]],
@@ -441,7 +438,6 @@
         "+osc52",
         "+sgr_pixels",
         "+color_scheme_updates",
-        "+focus_tracking",
         "+sync"
       ],
       { "keys": "host" }
@@ -457,7 +453,6 @@
         "+xtversion",
         "-sgr_pixels",
         "+color_scheme_updates",
-        "+focus_tracking",
         "+sync",
         "+kitty_keyboard"
       ]
@@ -923,6 +918,12 @@
       ["\u001bP>|Zellij(0.44.1)\u001b\\", "\u001b]99;i=opentui-notifications:p=?;p=title,body:o=always\u001b\\"],
       ["multiplexer=zellij", "+notifications"],
       { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "TERM": "screen-256color", "TERM_PROGRAM": "ghostty" } }
+    ],
+    [
+      "DA1 with Sixel, then XTVERSION XTerm, in an inherited tmux environment",
+      ["\u001b[?62;4c", "\u001bP>|XTerm(390)\u001b\\"],
+      ["multiplexer=none", "+sixel"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
     ],
     [
       "notifications turned off ignore an OSC 99 reply",

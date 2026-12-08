@@ -728,6 +728,8 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
 
     // Always just try to enable bracketed paste, even if it was reported as not supported
     self.caps.bracketed_paste = true;
+    // The same for focus reports: Konsole, Zellij, mosh and tmux before 3.6 send them but answer no DECRQM 1004.
+    self.caps.focus_tracking = true;
 
     if (self.opts.remote_mode == .remote) {
         self.remote = true;
@@ -1520,16 +1522,11 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     self.caps.unicode = self.selectWidthMethod();
     if (self.isInTmux()) {
         self.caps.explicit_cursor_positioning = true;
-        // tmux has reported pane focus changes since 1.8 but answers DECRQM
-        // for mode 1004 only since 3.6.
-        self.caps.focus_tracking = true;
 
         // Graphics replies inside tmux either have no pane ownership (Kitty
         // passthrough) or describe tmux itself rather than the passthrough
         // endpoint (DA/Sixel). Neither can select an outer image protocol.
-        self.kitty_graphics_queried = false;
         self.caps.kitty_graphics = false;
-        self.sixel_queried = false;
         self.caps.sixel = false;
     }
 }
