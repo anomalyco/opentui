@@ -13,13 +13,10 @@ const graphemes = new Intl.Segmenter()
 
 /** Cuts `text` to at most `max` UTF-16 code units, leaving out a grapheme cluster that does not fit whole. */
 function fit(text: string, max: number): string {
-  if (text.length <= max) return text
-  let end = 0
-  for (const { segment } of graphemes.segment(text)) {
-    if (end + segment.length > max) break
-    end += segment.length
+  for (const { index, segment } of graphemes.segment(text)) {
+    if (index + segment.length > max) return text.slice(0, index)
   }
-  return text.slice(0, end)
+  return text
 }
 
 export interface InputRenderableOptions extends Omit<
