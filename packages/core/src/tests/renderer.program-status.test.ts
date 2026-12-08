@@ -1,8 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { dirname, extname, join, resolve, sep } from "node:path"
-import { fileURLToPath } from "node:url"
 import { inspect } from "node:util"
 import type { NativeSession } from "../NativeSession.js"
 import { createTestRenderer, type TestRenderer } from "../testing/test-renderer.js"
@@ -41,32 +38,12 @@ function setToken(renderer: TestRenderer): void {
   ;(renderer as unknown as { programResumeToken: () => string }).programResumeToken = () => token
 }
 
-const testFilePath = fileURLToPath(import.meta.url)
-const fixturePath = join(dirname(testFilePath), `program-resume-token.fixture${extname(testFilePath)}`)
-const packageRoot = testFilePath.includes(`${sep}.node-test${sep}`)
-  ? resolve(dirname(testFilePath), "..", "..", "..")
-  : resolve(dirname(testFilePath), "..", "..")
-
-function fixtureRuntimeArgs(): string[] {
-  if (process.versions.bun) return []
-  return [
-    // The fixture writes its results to stderr.
-    "--disable-warning=SecurityWarning",
-    "--disable-warning=ExperimentalWarning",
-    "--permission",
-    `--allow-fs-read=${resolve(packageRoot, "..", "..")}`,
-    "--allow-worker",
-    "--allow-ffi",
-    "--experimental-ffi",
-  ]
-}
-
-/** The OSC 7577 reports in the output, each checked against its mac, pid, and time, without pid and time. */
-function resumeReports(output: string, pid = process.pid): string[] {
-  const reports = output.matchAll(/\x1b\]7577;(pid=(\d+):time=(\d+):(.*?)):mac=([0-9a-f]{64})\x1b\\/g)
-  return [...reports].map(([, body, reportPid, time, fields, mac]) => {
+/** The OSC 7577 reports written so far, each checked against its mac, pid, and time, without pid and time. */
+function resumeReports(stdout: RecordingWriteStream): string[] {
+  const reports = stdout.text().matchAll(/\x1b\]7577;(pid=(\d+):time=(\d+):(.*?)):mac=([0-9a-f]{64})\x1b\\/g)
+  return [...reports].map(([, body, pid, time, fields, mac]) => {
     expect(mac).toBe(createHash("sha256").update(`${body}:${token}`).digest("hex"))
-    expect(Number(reportPid)).toBe(pid)
+    expect(Number(pid)).toBe(process.pid)
     expect(Math.abs(Number(time) - Date.now() / 1000)).toBeLessThan(60)
     return fields!
   })
@@ -89,7 +66,7 @@ describe("renderer program resume", () => {
     await renderer.resume()
     await renderer.nativeScene.driver.idle()
     const report = `argv=bnZpbQ==,LVM=,5LiW55WM:cwd=${cwdBase64}`
-    expect(resumeReports(stdout.text())).toEqual([report, report, "clear=1"])
+    expect(resumeReports(stdout)).toEqual([report, report, "clear=1"])
     expect(stdout.text()).not.toContain(token)
     expect(inspect(renderer)).not.toContain(token)
     // A destroy listener also runs on SIGHUP and SIGTERM, where the record must stay.
@@ -107,7 +84,7 @@ describe("renderer program resume", () => {
     await renderer.suspend()
     await renderer.resume()
     await renderer.nativeScene.driver.idle()
-    expect(resumeReports(stdout.text())).toEqual(["argv=bnZpbQ==", "clear=1", "clear=1"])
+    expect(resumeReports(stdout)).toEqual(["argv=bnZpbQ==", "clear=1", "clear=1"])
   })
 
   test("takes the token only for process.stdout", async () => {
@@ -122,19 +99,15 @@ describe("renderer program resume", () => {
     expect(renderer.clearProgramResume()).toBe(false)
     await renderer.nativeScene.driver.idle()
     expect(stdout.text()).not.toContain("\x1b]7577;")
-  })
-
-  test("takes the token from setProgramResumeToken", () => {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "OSC7577_TOKEN"))
-    const result = spawnSync(process.execPath, [...fixtureRuntimeArgs(), fixturePath, token], {
-      cwd: packageRoot,
-      env,
-      timeout: 5000,
-    })
-    expect(result.status).toBe(0)
-    // Without the variable, the renderer reports only after it gets the token.
-    expect(result.stderr.toString()).toBe("false,true")
-    expect(resumeReports(result.stdout.toString(), result.pid)).toEqual(["argv=Zml4dHVyZQ=="])
+    // Over process.stdout, setProgramResumeToken takes the token, and an empty one keeps it.
+    const owner = renderer as unknown as { _usesProcessStdout: boolean }
+    owner._usesProcessStdout = true
+    renderer.setProgramResumeToken(token)
+    renderer.setProgramResumeToken("")
+    owner._usesProcessStdout = false
+    expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(true)
+    await renderer.nativeScene.driver.idle()
+    expect(resumeReports(stdout)).toEqual(["argv=bnZpbQ=="])
   })
 })
 
