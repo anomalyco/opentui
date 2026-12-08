@@ -1017,43 +1017,19 @@ test "environment overrides - Rex hyperlinks match exact TERM and XTVersion name
     }
 }
 
+// FORCE_HYPERLINK wins over TERM and every XTVERSION reply, also in an auto-detected remote session.
 test "environment overrides - FORCE_HYPERLINK forces hyperlink support" {
-    const enabled_values = [_][]const u8{ "1", "" };
-    for (enabled_values) |value| {
-        var env = std.process.Environ.Map.init(testing.allocator);
-        defer env.deinit();
-        try env.put("TERM", "xterm-256color");
-        try env.put("ZELLIJ", "0");
-        try env.put("FORCE_HYPERLINK", value);
-
-        const term = Terminal.init(.{ .env_map = &env });
-        try testing.expect(term.caps.hyperlinks);
-    }
-
-    var env = std.process.Environ.Map.init(testing.allocator);
-    defer env.deinit();
-    try env.put("TERM", "xterm-kitty");
-    try env.put("FORCE_HYPERLINK", "0");
-
-    var term = Terminal.init(.{ .env_map = &env });
-    try testing.expect(!term.caps.hyperlinks);
-
-    term.processCapabilityResponse("\x1bP>|kitty(0.40.1)\x1b\\");
-    try testing.expect(!term.caps.hyperlinks);
-
-    var remote = Terminal.init(.{ .remote_mode = .auto });
-    defer remote.deinit();
-    try remote.setHostEnvVar(testing.allocator, "SSH_CONNECTION", "192.0.2.1 54231 192.0.2.2 22");
-    try remote.setHostEnvVar(testing.allocator, "TMUX", "/tmp/tmux-1000/default,1,0");
-    try testing.expect(remote.caps.remote and !remote.caps.hyperlinks);
-
-    try remote.setHostEnvVar(testing.allocator, "FORCE_HYPERLINK", "1");
-    remote.processCapabilityResponse("\x1bP>|tmux 3.5a\x1b\\");
-    try testing.expect(remote.caps.hyperlinks);
-
-    try remote.setHostEnvVar(testing.allocator, "FORCE_HYPERLINK", "0");
-    remote.processCapabilityResponse("\x1bP>|kitty(0.40.1)\x1b\\");
-    try testing.expect(!remote.caps.hyperlinks);
+    const replies = [_][]const u8{ "", "\x1bP>|tmux 3.5a\x1b\\", "\x1bP>|kitty(0.40.1)\x1b\\" };
+    for ([_]bool{ false, true }) |remote| for ([_][]const u8{ "1", "", "0" }) |value| for (replies) |reply| {
+        var term = Terminal.init(.{ .remote_mode = .auto });
+        defer term.deinit();
+        if (remote) try term.setHostEnvVar(testing.allocator, "SSH_CONNECTION", "1");
+        try term.setHostEnvVar(testing.allocator, "TERM", "xterm-kitty");
+        try term.setHostEnvVar(testing.allocator, "FORCE_HYPERLINK", value);
+        if (reply.len > 0) term.processCapabilityResponse(reply);
+        try testing.expectEqual(remote, term.caps.remote);
+        try testing.expectEqual(!std.mem.eql(u8, value, "0"), term.caps.hyperlinks);
+    };
 }
 
 test "parseXtversion - terminal name only" {
