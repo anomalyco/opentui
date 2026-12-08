@@ -575,6 +575,13 @@ test "renderer honors global image protocol override for auto placements" {
         terminal.caps.kitty_graphics = true;
         try std.testing.expectEqual(without_kitty, test_renderer.renderer.resolveImageProtocol(.auto));
     }
+
+    // In tmux a Kitty placement lands where the outer terminal's cursor was, so no request or setting gets Kitty.
+    terminal.multiplexer = .tmux;
+    for (std.enums.values(image.RenderProtocol)) |requested| for (std.enums.values(terminal_mod.ImageProtocol)) |configured| {
+        terminal.image_protocol = configured;
+        try std.testing.expect(test_renderer.renderer.resolveImageProtocol(requested) != .kitty);
+    };
 }
 
 test "renderer keeps unresolved Sixel fallback frames as no-ops" {
