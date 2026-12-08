@@ -1,6 +1,7 @@
+import { CliRenderEvents } from "@opentui/core"
 import { createTestRenderer, type TestRendererOptions } from "@opentui/core/testing"
 import { act, type ReactNode } from "react"
-import { createRoot, type Root } from "./reconciler/renderer.js"
+import { createRoot } from "./reconciler/renderer.js"
 
 function setIsReactActEnvironment(isReactActEnvironment: boolean) {
   // @ts-expect-error - this is a test environment
@@ -8,29 +9,20 @@ function setIsReactActEnvironment(isReactActEnvironment: boolean) {
 }
 
 export async function testRender(node: ReactNode, testRendererOptions: TestRendererOptions) {
-  let root: Root | null = null
   setIsReactActEnvironment(true)
 
   const testSetup = await createTestRenderer({
     ...testRendererOptions,
     onDestroy() {
-      act(() => {
-        if (root) {
-          root.unmount()
-          root = null
-        }
-      })
       testRendererOptions.onDestroy?.()
       setIsReactActEnvironment(false)
     },
   })
 
-  root = createRoot(testSetup.renderer)
-  act(() => {
-    if (root) {
-      root.render(node)
-    }
-  })
+  const root = createRoot(testSetup.renderer)
+  // Added before render() adds the root's own unmount, so the root unmounts inside act() and that one finds nothing.
+  testSetup.renderer.once(CliRenderEvents.DESTROY, () => act(() => root.unmount()))
+  act(() => root.render(node))
 
   return testSetup
 }
