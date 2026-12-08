@@ -1403,7 +1403,7 @@ pub const Scene = struct {
             const content_node = try config.createNode();
             errdefer yoga.yogaNodeFree(content_node);
             for ([_]struct { yoga.YGNodeRef, u32, u32 }{
-                .{ viewport_node, api.OT_STYLE_ENUM_OVERFLOW, api.OT_OVERFLOW_HIDDEN },
+                .{ viewport_node, api.OT_STYLE_ENUM_OVERFLOW, api.OT_OVERFLOW_SCROLL },
                 .{ content_node, api.OT_STYLE_ENUM_ALIGN_SELF, api.OT_ALIGN_FLEX_START },
             }) |entry| try yoga.check(yoga.yogaNodeStyleSetEnumChecked(entry[0], entry[1], entry[2]));
             try yoga.check(yoga.yogaNodeStyleSetFloatChecked(viewport_node, api.OT_STYLE_FLOAT_FLEX_GROW, 1));

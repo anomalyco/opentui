@@ -684,6 +684,18 @@ fn scroll_boxes_clip_scroll_and_show_scrollbars() {
     assert_eq!(scroll.scroll_position(), (0.0, 0.0));
     app.scroll(2, 1, false);
     assert_eq!(scroll.scroll_position(), (0.0, 0.0));
+    // A first child's top margin scrolls with it at every height, and scrolled to the end nothing leaks out of the box.
+    for (height, margin) in (1..5).flat_map(|height| (0..5).map(move |margin| (height, margin))) {
+        let app = TestApp::new(12, 6);
+        let scroll = ScrollBox::new(&app).height(height).shrink(0.0).margin_edge(Edge::Top, 1);
+        scroll.add(&View::new(&app).margin_edge(Edge::Top, margin).shrink(0.0).child(&Text::new(&app, "a\nb\nc")));
+        app.root().add(&scroll);
+        app.render();
+        scroll.scroll_to_bottom();
+        let lines = rows(&app);
+        let seen = (scroll.content_view().rect().height, lines[0].clone() + &lines[height as usize + 1]);
+        assert_eq!(seen, (height.max(margin + 3) as f32, String::new()), "height {height}, margin {margin}");
+    }
 }
 
 #[test]
