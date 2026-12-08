@@ -449,13 +449,17 @@ describe("ImageRenderable image loading", () => {
       "kitty",
     )
     expect(resolveImageRenderProtocol("auto", createTerminalCapabilities({ sixel: true }), true)).toBe("sixel")
-    expect(
-      resolveImageRenderProtocol(
-        "auto",
-        createTerminalCapabilities({ kitty_graphics: true, multiplexer: "tmux" }),
-        true,
-      ),
-    ).toBe("blocks")
+
+    // In tmux, Kitty becomes blocks and every other choice is the one outside tmux.
+    const protocols = ["auto", "kitty", "sixel", "blocks"] as const
+    for (const requested of protocols) {
+      for (const image_protocol of protocols) {
+        const outside = createTerminalCapabilities({ image_protocol, kitty_graphics: true })
+        const choice = resolveImageRenderProtocol(requested, outside, true)
+        const inTmux = resolveImageRenderProtocol(requested, { ...outside, multiplexer: "tmux" }, true)
+        expect(inTmux).toBe(choice === "kitty" ? "blocks" : choice)
+      }
+    }
 
     // In auto, xterm.js chooses what it would choose without Kitty graphics.
     const terminal = { name: "xterm.js", from_xtversion: true }

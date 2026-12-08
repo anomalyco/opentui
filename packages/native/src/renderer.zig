@@ -1779,14 +1779,15 @@ pub const CliRenderer = struct {
         if (configured == .sixel and self.terminal.refusesForcedSixel()) {
             return .fallback;
         }
+        // tmux takes the cursor move before a Kitty placement, which then lands where the outer terminal's cursor was.
+        // Kitty in tmux needs pane-aware placement (Unicode placeholders); until then tmux gets blocks.
+        if (configured != .sixel and self.terminal.isInTmux()) return .fallback;
         switch (configured) {
             .kitty => return .kitty,
             .sixel => return .sixel,
             .blocks => return .fallback,
             .auto => {},
         }
-        // Multiplexers need pane-aware placeholder/native graphics handling.
-        if (self.terminal.isInTmux()) return .fallback;
         const caps = self.terminal.getCapabilities();
         if (caps.kitty_graphics and !self.terminal.isXtermJs()) return .kitty;
         if (caps.sixel) return .sixel;

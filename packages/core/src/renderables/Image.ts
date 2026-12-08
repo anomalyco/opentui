@@ -21,10 +21,12 @@ export function resolveImageRenderProtocol(
   capabilities: TerminalCapabilities | null,
   hasResolution: boolean,
 ): Exclude<ImageRenderProtocol, "auto"> {
-  if (requested !== "auto") return requested === "sixel" && !hasResolution ? "blocks" : requested
-  const configured = capabilities?.image_protocol ?? "auto"
-  if (configured !== "auto") return configured === "sixel" && !hasResolution ? "blocks" : configured
-  if (!capabilities || capabilities.multiplexer === "tmux") return "blocks"
+  const configured = requested !== "auto" ? requested : (capabilities?.image_protocol ?? "auto")
+  if (configured === "sixel") return hasResolution ? "sixel" : "blocks"
+  // As in native: tmux takes a Kitty placement's cursor move, so the image would land at the wrong cells.
+  if (capabilities?.multiplexer === "tmux") return "blocks"
+  if (configured !== "auto") return configured
+  if (!capabilities) return "blocks"
   // As in native Terminal.isXtermJs: xterm.js does not show Kitty images the way they are placed.
   const xtermJs = capabilities.terminal?.from_xtversion && capabilities.terminal.name?.toLowerCase() === "xterm.js"
   if (capabilities.kitty_graphics && !xtermJs) return "kitty"

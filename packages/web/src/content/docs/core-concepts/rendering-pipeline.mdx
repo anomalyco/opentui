@@ -128,7 +128,7 @@ Automatic Sixel also needs terminal pixel geometry. OpenTUI uses blocks until va
 
 Capability replies arrive after renderer creation. An early frame can use blocks, then a later capability response can request a repaint with another protocol.
 
-Automatic mode uses blocks under tmux because native graphics need pane-aware handling. Explicit protocol requests have different failure behavior.
+Automatic and Kitty requests use blocks under tmux because Kitty placements need pane-aware handling. Explicit Sixel requests have different failure behavior.
 
 See [Image](/docs/components/image) for fitting, protocol requests, tmux constraints, and Sixel limits. See [Terminal capabilities](/docs/reference/terminal-capabilities) for detection timing.
 
