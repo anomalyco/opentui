@@ -97,7 +97,8 @@ describe("destroy on process exit", () => {
 
   // An outside SIGTSTP restores the terminal before the process group stops and sets it up again after, also when the
   // system drops the stop; SIGCONT alone does nothing.
-  it.skipIf(process.platform === "win32")("restores the terminal around every outside stop", () => {
+  const stopTest = process.platform === "win32" ? it.skip : it
+  stopTest("restores the terminal around every outside stop", () => {
     const { result, stdout } = runFixture(0, "stop")
     const stop = ["\x1b[?1049l", "raw mode disabled", "group SIGTSTP", "\x1b[?1049h"]
     const steps = [0, "\x1b[?1049h", ...stop, ...stop, "\x1b[?1049l", "raw mode disabled"]
