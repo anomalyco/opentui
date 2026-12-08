@@ -494,7 +494,7 @@ test "renderer honors forced Sixel through tmux independently of tmux DA" {
 }
 
 test "renderer avoids automatic synchronized redraws over live tmux Sixel" {
-    // A frame keeps the terminal's sync wrapper unless, in tmux on auto, it or the frame before shows a Sixel.
+    // A frame keeps the terminal's sync wrapper unless, in tmux on auto, it shows a Sixel.
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
     const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
@@ -511,7 +511,7 @@ test "renderer avoids automatic synchronized redraws over live tmux Sixel" {
             if (shown >> @intCast(frame) & 1 == 1) try std.testing.expect(try next.drawImage(value, 1, 0, 0, 2, 1, 2, 2, 0, 0, 1, 1, .sixel));
             try next.drawText("0123"[frame..][0..1], 0, 1, .{ 255, 255, 255, 255 }, null, 0);
             try std.testing.expectEqual(renderer.RenderStatus.rendered, target.render(false));
-            const sixel = tmux and mode == .auto and (shown << 1) >> @intCast(frame) & 0b11 != 0;
+            const sixel = tmux and mode == .auto and shown >> @intCast(frame) & 1 == 1;
             const wrapped = target.renderer.terminal.synchronizedOutput() and !sixel;
             try std.testing.expectEqual(wrapped, std.mem.startsWith(u8, target.lastOutput(), ansi.ANSI.syncSet));
             try std.testing.expectEqual(wrapped, std.mem.endsWith(u8, target.lastOutput(), ansi.ANSI.syncReset));
