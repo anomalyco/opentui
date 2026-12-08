@@ -87,7 +87,8 @@ const navigation: [string, typeof Select | typeof Tabs, object, string, string][
   ["Select edges", Select, { fastScrollStep: 3 }, "up shift+down shift+up shift+down down down", "0c 3c 0c 3c 4c 4c"],
   ["Select wrap", Select, { wrapSelection: true }, "up down wrapSelection=false up", "4c 0c 0 0c"],
   ["Select index", Select, {}, "#3 #-1 #5 selectedIndex=1 fastScrollStep=2 shift+down", "3c 3 3 1 1 3c"],
-  ["Select empty", Select, { options: [] }, "return #0", "0 0"],
+  ["Select index below 0", Select, { selectedIndex: -1 }, "return", "0s"],
+  ["Select empty", Select, { options: [] }, "down return #0", "0c 0 0"],
   ["Select one item", Select, { options: items.slice(0, 1) }, "up down return", "0c 0c 0s"],
   [
     "Select bindings",
@@ -326,12 +327,7 @@ const recordCases: RecordCase[] = [
     Select,
     { options: items, height: 1, showScrollIndicator: true, backgroundColor: "#101820", focusable: false },
   ],
-  // "down" would move an empty Select's index to -1, which hides a missing options check.
-  [
-    "Select empty",
-    Select,
-    { options: [], backgroundColor: "#101820", keyBindings: [{ name: "down", action: "move-up" }], focusable: false },
-  ],
+  ["Select empty", Select, { options: [], backgroundColor: "#101820", focusable: false }],
   ["Select translucent", Select, { options: items, font: "tiny", ...translucent }, 2],
   ["TabSelect", Tabs, { options: [...items, ...items], selectedIndex: 5, focusable: false }],
   ["TabSelect focused", Tabs, { options: wideItems.slice(0, 3), backgroundColor: "#101820" }],
