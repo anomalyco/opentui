@@ -23,12 +23,15 @@ type ExitMode =
   | "signal"
   | "signal-hangup"
   | "signal-during-resume"
+  | "stop"
 
 const runFixture = (code: number, mode: ExitMode) => {
   const result = spawnSync(process.execPath, [...getFixtureRuntimeArgs(), fixturePath, code.toString(), mode], {
     cwd: packageRoot,
     env: { ...process.env, OSC7577_TOKEN: "dummy-token-replace-me" },
     timeout: 5000,
+    // A stopped child ignores SIGTERM.
+    killSignal: "SIGKILL",
   })
 
   return { result, stdout: result.stdout?.toString() ?? "" }
@@ -91,4 +94,13 @@ describe("destroy on process exit", () => {
       expect(clear >= 0 && clear < stdout.indexOf("\x1b[?1049l")).toBe(mode === "destroy-first")
     })
   }
+
+  // An outside SIGTSTP restores the terminal before the process group stops and sets it up again after, also when the
+  // system drops the stop; SIGCONT alone does nothing.
+  it.skipIf(process.platform === "win32")("restores the terminal around every outside stop", () => {
+    const { result, stdout } = runFixture(0, "stop")
+    const stop = ["\x1b[?1049l", "raw mode disabled", "group SIGTSTP", "\x1b[?1049h"]
+    const steps = [0, "\x1b[?1049h", ...stop, ...stop, "\x1b[?1049l", "raw mode disabled"]
+    expect([result.status, ...(stdout.match(/\x1b\[\?1049[hl]|raw mode disabled|group \w+/g) ?? [])]).toEqual(steps)
+  })
 })
