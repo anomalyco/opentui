@@ -704,7 +704,7 @@ impl ScrollBox {
             .basis(Length::Auto)
             .min_width(zero)
             .min_height(zero)
-            .overflow(Overflow::Hidden);
+            .overflow(Overflow::Scroll);
         let content =
             View::new(app).align_self(Align::Start).shrink(0.0).min_width(full).max_width(full).min_height(full);
         let vertical = Slider::new(app).vertical().focusable(false).grow(1.0);
