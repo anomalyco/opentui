@@ -3,6 +3,8 @@ const builtin = @import("builtin");
 const c = @import("miniaudio");
 const io = if (builtin.is_test) std.testing.io else @import("root").io;
 
+extern fn ot_audio_quiet_alsa(context: *c.ma_context) void;
+
 pub const Status = struct {
     pub const ok: i32 = 0;
     pub const err_invalid: i32 = -1;
@@ -1007,6 +1009,7 @@ fn ensureContextInitialized(engine: *Engine) i32 {
     }
 
     engine.context_initialized = true;
+    if (builtin.os.tag == .linux) ot_audio_quiet_alsa(&engine.context);
     return Status.ok;
 }
 

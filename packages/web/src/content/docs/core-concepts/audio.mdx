@@ -153,6 +153,8 @@ The return type of `getStats()` is available through method inference. Do not im
 
 `start()` opens the selected playback device and starts the mixer. It returns `false` when native startup fails.
 
+On Linux, once audio uses ALSA, libasound's own error messages no longer go to stderr, where they would draw over the screen. The `error` event reports the failure. libasound's handler is process-wide, so other ALSA users in the process lose these messages too.
+
 The device stays open until `stop()` or `dispose()`. Idle voices do not close it.
 
 `startMixer()` starts only the mixer. Use it for tests, benchmarks, or application-owned PCM output.
