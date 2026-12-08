@@ -512,6 +512,32 @@ test "renderer honors forced Sixel through tmux independently of tmux DA" {
     try std.testing.expect(std.mem.find(u8, output, "\x1b\x1bP0;1;0q") != null);
 }
 
+test "renderer avoids automatic synchronized redraws over live tmux Sixel" {
+    // A frame keeps the terminal's sync wrapper unless, in tmux on auto, it shows a Sixel.
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
+    defer value.deinit();
+    // Bit n of `shown`: frame n draws the Sixel. Each frame writes its own digit, so it paints.
+    for ([_]bool{ false, true }) |tmux| for (std.enums.values(terminal_mod.SynchronizedOutput)) |mode| for (0..16) |shown| {
+        errdefer std.debug.print("tmux={} mode={t} shown={b:0>4}\n", .{ tmux, mode, shown });
+        var target = try TestRenderer.create(std.testing.allocator, 4, 2, &pools.graphemes, &pools.links);
+        defer target.deinit();
+        target.renderer.terminal.multiplexer = if (tmux) .tmux else .none;
+        target.renderer.terminal.synchronized_output = mode;
+        for (0..4) |frame| {
+            const next = target.renderer.getNextBuffer();
+            if (shown >> @intCast(frame) & 1 == 1) try std.testing.expect(try next.drawImage(value, 1, 0, 0, 2, 1, 2, 2, 0, 0, 1, 1, .sixel));
+            try next.drawText("0123"[frame..][0..1], 0, 1, .{ 255, 255, 255, 255 }, null, 0);
+            try std.testing.expectEqual(renderer.RenderStatus.rendered, target.render(false));
+            const sixel = tmux and mode == .auto and shown >> @intCast(frame) & 1 == 1;
+            const wrapped = target.renderer.terminal.synchronizedOutput() and !sixel;
+            try std.testing.expectEqual(wrapped, std.mem.startsWith(u8, target.lastOutput(), ansi.ANSI.syncSet));
+            try std.testing.expectEqual(wrapped, std.mem.endsWith(u8, target.lastOutput(), ansi.ANSI.syncReset));
+        }
+    };
+}
+
 test "renderer enables focus tracking after late tmux detection without passthrough probes" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();

@@ -867,7 +867,10 @@ export interface NativeSessionTerminalOptions {
   hostMultiplexer?: boolean
 }
 
-/** "auto" leaves synchronized output out for a remote terminal without mode 2026 or under a multiplexer on the app's host. */
+/**
+ * "auto" leaves synchronized output out for a remote terminal without mode 2026 or under a multiplexer on the app's
+ * host, and in tmux for a frame that shows a Sixel image.
+ */
 export type SynchronizedOutput = "auto" | "always" | "never"
 
 export enum NativeSessionTerminalPhase {
