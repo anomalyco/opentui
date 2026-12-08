@@ -284,6 +284,19 @@ export interface Layer<TTarget extends object = object, TEvent extends KeymapEve
   [key: string]: unknown
 }
 
+type Without<T, K> = { [P in keyof T as P extends K ? never : P]: T[P] }
+
+// Layer's declared fields as the hooks take them. A handler may return any value: only `false` and a run result are read.
+export interface LayerInput<TTarget extends object = object, TEvent extends KeymapEvent = KeymapEvent> {
+  priority?: number
+  bindings?: readonly (Without<Binding<TTarget, TEvent>, "cmd"> & {
+    cmd?: string | ((ctx: CommandContext<TTarget, TEvent>) => unknown)
+  })[]
+  commands?: readonly (Without<Command<TTarget, TEvent, any>, "run"> & {
+    run(ctx: CommandContext<TTarget, TEvent, any>): unknown
+  })[]
+}
+
 export interface ParsedCommand {
   input: string
   name: string
