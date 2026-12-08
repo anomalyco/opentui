@@ -2,11 +2,12 @@ import { describe, expect, test } from "bun:test"
 import { isAbsolute } from "node:path"
 
 import { defaultParserAssetPaths } from "./lib/tree-sitter/default-parsers.js"
+import { getNativeAssetDescriptor } from "./node-asset-target.js"
 import { getNodeAssets } from "./node-assets.js"
 
 describe("getNodeAssets", () => {
   test("rejects unsupported targets and invalid libc combinations", () => {
-    expect(() => getNodeAssets({ platform: "freebsd" as "linux", arch: "x64" })).toThrow("Unsupported")
+    expect(() => getNodeAssets({ platform: "aix" as "linux", arch: "x64" })).toThrow("Unsupported")
     expect(() => getNodeAssets({ platform: "toString" as "linux", arch: "x64" })).toThrow("Unsupported")
     expect(() => getNodeAssets({ platform: "linux", arch: "ia32" as "x64" })).toThrow("Unsupported")
     expect(() => getNodeAssets({ platform: "darwin", arch: "arm64", libc: "musl" })).toThrow(
@@ -14,6 +15,12 @@ describe("getNodeAssets", () => {
     )
     expect(() => getNodeAssets({ platform: "linux", arch: "x64", libc: "uclibc" as "musl" })).toThrow(
       "Unsupported libc",
+    )
+  })
+
+  test("finds a FreeBSD library where OTUI_ASSET_ROOT would hold its package", () => {
+    expect(getNativeAssetDescriptor({ platform: "freebsd", arch: "x64" }).key).toBe(
+      "@opentui/core-freebsd-x64/libopentui.so",
     )
   })
 
