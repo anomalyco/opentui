@@ -1,6 +1,6 @@
 export const DOC_SECTIONS = [
   { id: "start", title: "Start", order: 1 },
-  { id: "frameworks", title: "Frameworks", order: 2 },
+  { id: "bindings", title: "Bindings", order: 2 },
   { id: "core", title: "Core", order: 3 },
   { id: "components", title: "Components", order: 4 },
   { id: "application-apis", title: "Application APIs", order: 5 },
@@ -8,8 +8,9 @@ export const DOC_SECTIONS = [
   { id: "plugin-slots", title: "Plugin slots", order: 7 },
   { id: "keymap", title: "Keymap", order: 8 },
   { id: "integrations", title: "Integrations", order: 9 },
-  { id: "ship", title: "Ship", order: 10 },
-  { id: "reference", title: "Reference", order: 11 },
+  { id: "native", title: "Native", order: 10 },
+  { id: "ship", title: "Ship", order: 11 },
+  { id: "reference", title: "Reference", order: 12 },
 ] as const
 
 export type DocSectionId = (typeof DOC_SECTIONS)[number]["id"]
@@ -111,7 +112,7 @@ const CORE_ONLY: DocAvailability = {
 
 const CANONICAL_SECTION: Record<DocSectionId, string> = {
   start: "Start",
-  frameworks: "Frameworks",
+  bindings: "Bindings",
   core: "Build / Core model",
   components: "Build / Components",
   "application-apis": "Build / Application capabilities",
@@ -119,6 +120,7 @@ const CANONICAL_SECTION: Record<DocSectionId, string> = {
   "plugin-slots": "Extend / Plugin slots",
   keymap: "Extend / Keymap",
   integrations: "Integrate",
+  native: "Native rendering and embedding",
   ship: "Ship",
   reference: "Reference / Lookup",
 }
@@ -151,6 +153,23 @@ function page(
   }
 }
 
+/* The Rust guide sits under React and Solid in the Bindings section, behind
+ * its own group label. */
+function rust(
+  navOrder: number,
+  navTitle: string,
+  pageType: DocPageType,
+  options: DocManifestOptions = {},
+): DocManifestEntry {
+  return page("bindings", navOrder + 2, navTitle, pageType, {
+    group: "Rust",
+    packages: ["opentui"],
+    availability: NOT_APPLICABLE,
+    runtimes: ["Native"],
+    ...options,
+  })
+}
+
 export const DOC_MANIFEST = {
   "getting-started": page("start", 1, "Introduction", "orientation", {
     packages: ["@opentui/core", "@opentui/react", "@opentui/solid"],
@@ -178,17 +197,67 @@ export const DOC_MANIFEST = {
     related: ["getting-started/quickstart", "reference/package-entrypoints", "ship/deploy"],
   }),
 
-  "bindings/react": page("frameworks", 1, "React", "framework-guide", {
+  "bindings/react": page("bindings", 1, "React", "framework-guide", {
     packages: ["@opentui/react"],
     availability: { core: "Use the Core API", react: "Built in", solid: "Use the Solid bindings" },
     searchSymbols: ["createRoot", "useRenderer", "useKeyboard", "usePaste", "useTimeline"],
     related: ["bindings/solid", "components/text", "keymap/react", "plugins/react"],
   }),
-  "bindings/solid": page("frameworks", 2, "Solid", "framework-guide", {
+  "bindings/solid": page("bindings", 2, "Solid", "framework-guide", {
     packages: ["@opentui/solid"],
     availability: { core: "Use the Core API", react: "Use the React bindings", solid: "Built in" },
     searchSymbols: ["render", "useRenderer", "useKeyboard", "useTimeline"],
     related: ["bindings/react", "components/text", "keymap/solid", "plugins/solid"],
+  }),
+
+  "bindings/rust/overview": rust(1, "Overview", "framework-guide", {
+    slug: "bindings/rust",
+    searchSymbols: ["Rust", "Cargo", "opentui-sys", "opentui-ssh", "App", "AppOptions"],
+    related: ["bindings/rust/install", "bindings/rust/widgets", "native/overview"],
+  }),
+  "bindings/rust/install": rust(2, "Install and ship", "task-guide", {
+    searchSymbols: ["OPENTUI_LIB_DIR", "OPENTUI_LIB_HINT", "opentui-native", "static", "tokio", "tree-sitter"],
+    related: ["bindings/rust/overview", "native/c", "ship/deploy"],
+  }),
+  "bindings/rust/widgets": rust(3, "Widgets", "framework-guide", {
+    searchSymbols: ["Widget", "View", "Text", "Length", "Theme", "grow"],
+    related: ["bindings/rust/input", "bindings/rust/custom-widgets", "components/overview"],
+  }),
+  "bindings/rust/input": rust(4, "Input", "framework-guide", {
+    searchSymbols: ["on_key", "on_key_capture", "EditorAction", "Shortcut", "on_selection", "ExtmarkOptions"],
+    related: ["bindings/rust/keymap", "bindings/rust/widgets", "core-concepts/interaction"],
+  }),
+  "bindings/rust/keymap": rust(5, "Keymap", "framework-guide", {
+    searchSymbols: ["opentui::keymap", "Layer", "Binding", "Command", "Disposer"],
+    related: ["keymap/overview", "bindings/rust/input"],
+  }),
+  "bindings/rust/text": rust(6, "Code and Markdown", "framework-guide", {
+    searchSymbols: ["Code", "Diff", "Markdown", "SyntaxTheme", "syntax::register", "prewarm"],
+    related: ["components/code", "components/markdown", "bindings/rust/widgets"],
+  }),
+  "bindings/rust/media": rust(7, "Media and terminals", "framework-guide", {
+    searchSymbols: ["ImageView", "VideoView", "TerminalView", "audio::Audio", "FrameBuffer", "pty"],
+    related: ["components/image", "components/video", "components/embedded-terminal"],
+  }),
+  "bindings/rust/custom-widgets": rust(8, "Custom widgets", "framework-guide", {
+    searchSymbols: ["Component", "Custom", "Painter", "Filter", "post"],
+    related: ["bindings/rust/widgets", "extend/post-processing"],
+  }),
+  "bindings/rust/time": rust(9, "Time and split footer", "framework-guide", {
+    searchSymbols: ["set_timeout", "AppProxy", "spawn", "Timeline", "Tween", "on_animation_tick", "SplitFooter"],
+    related: ["application-apis/animation", "core-concepts/renderer", "bindings/rust/testing"],
+  }),
+  "bindings/rust/ssh": rust(10, "SSH", "framework-guide", {
+    searchSymbols: ["opentui_ssh", "ServerConfig", "Auth", "HostKey", "RemoteTerminal"],
+    related: ["reference/ssh", "bindings/rust/time"],
+  }),
+  "bindings/rust/testing": rust(11, "Test and debug", "framework-guide", {
+    searchSymbols: ["TestApp", "App::headless", "HeadlessOptions", "console", "capture_stderr"],
+    related: ["core-concepts/testing", "core-concepts/console"],
+  }),
+  "bindings/rust/layers": rust(12, "Native layers", "low-level-api", {
+    searchSymbols: ["native", "host", "Session", "Context"],
+    related: ["native/overview", "native/c", "bindings/rust/overview"],
   }),
 
   "core-concepts/renderer": page("core", 1, "Renderer", "concept", {
@@ -210,7 +279,14 @@ export const DOC_MANIFEST = {
     related: ["components/box", "components/scrollbox", "core-concepts/rendering-pipeline"],
   }),
   "core-concepts/interaction": page("core", 4, "Interaction", "concept", {
-    searchSymbols: ["MouseEvent", "FocusableRenderable", "Selection", "SelectionEvent"],
+    searchSymbols: [
+      "MouseEvent",
+      "MousePointerStyle",
+      "setMousePointer",
+      "FocusableRenderable",
+      "Selection",
+      "SelectionEvent",
+    ],
     related: ["core-concepts/keyboard", "components/input", "components/text", "core-concepts/testing"],
   }),
   "core-concepts/keyboard": page("core", 5, "Keyboard input", "concept", {
@@ -233,13 +309,19 @@ export const DOC_MANIFEST = {
     primaryNav: false,
     status: "Maintained internals",
     searchSymbols: ["OptimizedBuffer", "CliRenderer", "render"],
-    related: ["core-concepts/layout", "components/frame-buffer", "components/image"],
+    related: [
+      "native/overview",
+      "native/frames",
+      "core-concepts/layout",
+      "components/frame-buffer",
+      "components/image",
+    ],
   }),
   "extend/custom-renderables": page("core", 10, "Custom renderables", "task-guide", {
     canonicalSection: "Extend / Custom UI",
     primaryNav: false,
     status: "Advanced",
-    searchSymbols: ["BaseRenderable", "Renderable", "render", "measure"],
+    searchSymbols: ["BaseRenderable", "Renderable", "render", "measure", "nativeIntegration", "refreshHooks"],
     related: ["core-concepts/renderables", "core-concepts/lifecycle", "bindings/react", "bindings/solid"],
   }),
 
@@ -484,7 +566,20 @@ export const DOC_MANIFEST = {
     searchSymbols: ["ImageRenderable", "Image", "image"],
     related: ["reference/native-image", "components/frame-buffer"],
   }),
-  "components/qr-code": page("components", 19, "QR code", "component-reference", {
+  "components/video": page("components", 19, "Video", "component-reference", {
+    group: "Graphics and media",
+    availability: BUILT_IN_ALL,
+    status: "Built in",
+    component: {
+      purpose: "Plays an MP4 file natively with Kitty, Sixel, or Unicode blocks and audio.",
+      coreRenderable: "VideoRenderable",
+      react: "<video> (built in)",
+      solid: "<video> (built in)",
+    },
+    searchSymbols: ["VideoRenderable", "Video", "video"],
+    related: ["components/image", "core-concepts/audio"],
+  }),
+  "components/qr-code": page("components", 20, "QR code", "component-reference", {
     group: "Graphics and media",
     packages: ["@opentui/qrcode"],
     availability: {
@@ -502,7 +597,7 @@ export const DOC_MANIFEST = {
     searchSymbols: ["QRCodeRenderable", "QRCode", "qrCode"],
     related: ["reference/qr-encoder", "components/image"],
   }),
-  "components/embedded-terminal": page("components", 20, "Embedded terminal", "component-reference", {
+  "components/embedded-terminal": page("components", 21, "Embedded terminal", "component-reference", {
     group: "Graphics and media",
     availability: CORE_ONLY,
     status: "Built-in Core renderable",
@@ -534,21 +629,29 @@ export const DOC_MANIFEST = {
     searchSymbols: ["sendNotification"],
     related: ["core-concepts/renderer", "reference/env-vars"],
   }),
-  "core-concepts/audio": page("application-apis", 3, "Audio", "task-guide", {
+  "application-apis/program-status": page("application-apis", 3, "Program status", "task-guide", {
+    searchSymbols: ["setProgramStatus", "ProgramStatus"],
+    related: ["core-concepts/notifications", "reference/terminal-capabilities"],
+  }),
+  "core-concepts/audio": page("application-apis", 4, "Audio", "task-guide", {
     searchSymbols: ["Audio", "setupAudio", "AudioSound", "AudioVoice", "AudioGroup"],
     related: ["core-concepts/lifecycle", "reference/standalone-executables"],
   }),
-  "application-apis/audio-streaming": page("application-apis", 4, "Streaming audio", "task-guide", {
+  "application-apis/audio-streaming": page("application-apis", 5, "Streaming audio", "task-guide", {
     searchSymbols: ["AudioStream", "AudioStreamError", "createIcyStreamDemuxer"],
     related: ["core-concepts/audio", "application-apis/audio-capture", "core-concepts/lifecycle"],
   }),
-  "application-apis/audio-capture": page("application-apis", 5, "Audio capture", "task-guide", {
+  "application-apis/audio-capture": page("application-apis", 6, "Audio capture", "task-guide", {
     searchSymbols: ["AudioCaptureStream", "AudioCaptureStreamError", "AudioRecorder", "AudioRecorderError"],
     related: ["core-concepts/audio", "application-apis/audio-streaming", "core-concepts/lifecycle"],
   }),
-  "application-apis/animation": page("application-apis", 6, "Animation and Timeline", "task-guide", {
+  "application-apis/animation": page("application-apis", 7, "Animation and Timeline", "task-guide", {
     searchSymbols: ["Timeline", "createTimeline", "engine", "useTimeline"],
     related: ["bindings/react", "bindings/solid", "core-concepts/lifecycle"],
+  }),
+  "application-apis/program-resume": page("application-apis", 8, "Program resume", "task-guide", {
+    searchSymbols: ["setProgramResume", "clearProgramResume", "ProgramResume"],
+    related: ["application-apis/program-status", "core-concepts/renderer"],
   }),
 
   "core-concepts/testing": page("test-debug", 1, "Testing", "task-guide", {
@@ -582,7 +685,11 @@ export const DOC_MANIFEST = {
     searchSymbols: ["TimeToFirstDrawRenderable", "TimeToFirstDraw"],
     related: ["core-concepts/renderer", "core-concepts/testing"],
   }),
-  "test-and-debug/troubleshooting": page("test-debug", 4, "Troubleshooting", "task-guide", {
+  "test-and-debug/native-crashes": page("test-debug", 4, "Native crash debugging", "task-guide", {
+    searchSymbols: ["GDB", "LLDB", "PDB", "dSYM", "debug symbols", "core dump"],
+    related: ["test-and-debug/troubleshooting", "getting-started/runtime-support"],
+  }),
+  "test-and-debug/troubleshooting": page("test-debug", 5, "Troubleshooting", "task-guide", {
     packages: [
       "@opentui/core",
       "@opentui/react",
@@ -695,6 +802,74 @@ export const DOC_MANIFEST = {
     availability: FRAMEWORKS,
     searchSymbols: ["createQRCode", "renderQRCode", "renderQRCodeSvg"],
     related: ["components/qr-code"],
+  }),
+
+  "native/overview": page("native", 1, "Overview", "concept", {
+    status: "Experimental native ABI",
+    packages: ["@opentui/native"],
+    availability: NOT_APPLICABLE,
+    runtimes: ["Native"],
+    searchSymbols: ["retained scene", "native rendering"],
+    related: ["native/resources", "native/frames", "native/host-io-time", "native/core", "native/c", "native/zig"],
+  }),
+  "native/resources": page("native", 2, "Resources and ownership", "low-level-api", {
+    status: "Experimental native ABI",
+    packages: ["@opentui/native"],
+    availability: NOT_APPLICABLE,
+    runtimes: ["Native"],
+    searchSymbols: ["ot_handle", "ot_context_destroy", "ot_buffer_create", "ot_styled_text_chunk", "storage lease"],
+    related: ["native/overview", "native/frames", "native/host-io-time", "native/core", "native/c", "native/zig"],
+  }),
+  "native/frames": page("native", 3, "Frames and output", "low-level-api", {
+    status: "Experimental native ABI",
+    packages: ["@opentui/native"],
+    availability: NOT_APPLICABLE,
+    runtimes: ["Native"],
+    searchSymbols: [
+      "ot_scene_frame_step_with_geometry",
+      "ot_scene_frame_get_paint_slots",
+      "ot_scene_record_header",
+      "ot_scene_frame_commit",
+      "ot_scene_frame_request",
+      "ot_scene_flush",
+      "ot_session_pump",
+      "ot_session_complete_output",
+    ],
+    related: ["native/resources", "native/host-io-time", "native/core", "native/c", "native/zig"],
+  }),
+  "native/host-io-time": page("native", 4, "Host I/O and time", "low-level-api", {
+    status: "Experimental native ABI",
+    packages: ["@opentui/native"],
+    availability: NOT_APPLICABLE,
+    runtimes: ["Native"],
+    searchSymbols: ["ot_session_poll_kitty_image_transport", "ot_session_pump_exit", "Context I/O", "Session clock"],
+    related: ["native/resources", "native/frames", "native/core", "native/c", "native/zig"],
+  }),
+  "native/core": page("native", 5, "How Core uses native", "internals", {
+    status: "Maintained Core integration",
+    searchSymbols: ["NativeScene", "NativeSession", "ResourceContext", "NativeResourceOwner", "BufferAccess"],
+    related: [
+      "native/overview",
+      "core-concepts/rendering-pipeline",
+      "extend/custom-renderables",
+      "reference/buffer-api",
+    ],
+  }),
+  "native/c": page("native", 6, "C", "integration", {
+    status: "Experimental native ABI",
+    packages: ["@opentui/native"],
+    availability: NOT_APPLICABLE,
+    runtimes: ["Native"],
+    searchSymbols: ["ot_context_create", "ot_scene_create_node", "opentui.h", "C ABI"],
+    related: ["native/resources", "native/frames", "native/host-io-time", "native/zig", "bindings/rust/install"],
+  }),
+  "native/zig": page("native", 7, "Zig", "integration", {
+    status: "Experimental native module",
+    packages: ["@opentui/native"],
+    availability: NOT_APPLICABLE,
+    runtimes: ["Native"],
+    searchSymbols: ["Zig", "Context.init", "Context.raw", "sceneCreateNode", "scenePaint", "commitSceneFrame"],
+    related: ["native/resources", "native/frames", "native/host-io-time", "native/c"],
   }),
 
   "reference/standalone-executables": page("ship", 2, "Standalone executables", "task-guide", {
@@ -872,6 +1047,24 @@ export const DOC_LEARNING_SEQUENCES: DocLearningSequence[] = [
     ],
   },
   {
+    id: "rust",
+    title: "Rust learning path",
+    pages: [
+      "bindings/rust",
+      "bindings/rust/install",
+      "bindings/rust/widgets",
+      "bindings/rust/input",
+      "bindings/rust/keymap",
+      "bindings/rust/text",
+      "bindings/rust/media",
+      "bindings/rust/custom-widgets",
+      "bindings/rust/time",
+      "bindings/rust/ssh",
+      "bindings/rust/testing",
+      "bindings/rust/layers",
+    ],
+  },
+  {
     id: "keymap",
     title: "Keymap learning path",
     pages: [
@@ -896,8 +1089,19 @@ export const DOC_LEARNING_SEQUENCES: DocLearningSequence[] = [
       "core-concepts/testing",
       "core-concepts/console",
       "test-and-debug/rendering-diagnostics",
+      "test-and-debug/native-crashes",
       "test-and-debug/troubleshooting",
     ],
+  },
+  {
+    id: "native",
+    title: "Native C learning path",
+    pages: ["native/overview", "native/resources", "native/frames", "native/host-io-time", "native/core", "native/c"],
+  },
+  {
+    id: "native-zig",
+    title: "Native Zig learning path",
+    pages: ["native/overview", "native/resources", "native/frames", "native/host-io-time", "native/core", "native/zig"],
   },
   {
     id: "ship",

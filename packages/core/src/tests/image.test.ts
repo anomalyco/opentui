@@ -7,9 +7,10 @@ import { fileURLToPath } from "node:url"
 import { deflateSync, inflateSync } from "node:zlib"
 
 import { describe, expect, test } from "bun:test"
+import { ResourceContext } from "../buffer.js"
 import { ImageError, ImageLoadError, NativeImage, imageInfo, type ImageErrorCode } from "../image.js"
-import { toArrayBuffer } from "../platform/ffi.js"
 import { resolveRenderLib } from "../zig.js"
+import { withStubbedSymbols } from "./native-symbol-stubs.js"
 
 const PNG_1X1 = Uint8Array.from(
   Buffer.from(
@@ -541,6 +542,122 @@ describe("NativeImage", () => {
     }
   })
 
+  test("fromPixels imports strided subarrays in both formats and alpha modes", () => {
+    const rgba = [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 7, 11, 23, 254]
+    for (const format of ["rgba8", "bgra8"] as const) {
+      for (const alpha of ["straight", "opaque"] as const) {
+        const source = new Uint8Array(24).fill(99)
+        for (let index = 0; index < 4; index++) {
+          const src = index * 4
+          const dst = 1 + Math.floor(index / 2) * 11 + (index % 2) * 4
+          source.set(
+            [
+              rgba[src + (format === "bgra8" ? 2 : 0)],
+              rgba[src + 1],
+              rgba[src + (format === "bgra8" ? 0 : 2)],
+              rgba[src + 3],
+            ],
+            dst,
+          )
+        }
+        const before = source.slice()
+        const image = NativeImage.fromPixels(source.subarray(1, 20), 2, 2, {
+          format,
+          stride: 11,
+          alpha,
+          colorSpace: "srgb",
+        })
+        try {
+          expect(source).toEqual(before)
+          source.fill(0)
+          expect(image.raw()).toEqual({
+            data: Uint8Array.from(rgba.map((value, index) => (alpha === "opaque" && index % 4 === 3 ? 255 : value))),
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: "rgba8",
+            colorSpace: "srgb",
+            alpha: "straight",
+          })
+          expect(image.info()).toEqual({
+            width: 2,
+            height: 2,
+            sourceWidth: 2,
+            sourceHeight: 2,
+            format: "raw-rgba",
+            colorStatus: "explicit-srgb",
+            orientation: 1,
+            hasAlpha: alpha === "straight",
+          })
+        } finally {
+          image.dispose()
+        }
+      }
+    }
+  })
+
+  test("fromPixels defaults to straight RGBA and does not count padding as transparency", () => {
+    const source = Uint8Array.of(1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255, 0, 0, 0, 0)
+    const image = NativeImage.fromPixels(source, 1, 2, { stride: 8 })
+    try {
+      expect(image.info().hasAlpha).toBe(false)
+      expect([...image.raw().data]).toEqual([1, 2, 3, 255, 4, 5, 6, 255])
+    } finally {
+      image.dispose()
+    }
+  })
+
+  test("fromPixels owns pixels after the source buffer is detached", () => {
+    const source = Uint8Array.of(3, 2, 1, 128)
+    const image = NativeImage.fromPixels(source, 1, 1, { format: "bgra8" })
+    structuredClone(source.buffer, { transfer: [source.buffer] })
+    try {
+      expect(source.byteLength).toBe(0)
+      expect([...image.raw().data]).toEqual([1, 2, 3, 128])
+    } finally {
+      image.dispose()
+    }
+    expect(() => NativeImage.fromPixels(source, 1, 1)).toThrow()
+  })
+
+  test("fromPixels forces opaque alpha for later image operations", () => {
+    const image = NativeImage.fromPixels(Uint8Array.of(0, 0, 255, 0), 1, 1, { format: "bgra8", alpha: "opaque" })
+    const base = NativeImage.fromRgba(Uint8Array.of(0, 0, 255, 255), 1, 1)
+    const composite = base.composite(image)
+    try {
+      expect([...composite.raw().data]).toEqual([255, 0, 0, 255])
+    } finally {
+      composite.dispose()
+      base.dispose()
+      image.dispose()
+    }
+  })
+
+  test("fromPixels rejects invalid options, geometry, and short views", () => {
+    const pixels = new Uint8Array(24)
+    for (const value of [0, -1, 1.5, NaN, Infinity, 0x1_0000_0000]) {
+      expect(() => NativeImage.fromPixels(pixels, value, 1)).toThrow(RangeError)
+      expect(() => NativeImage.fromPixels(pixels, 1, value)).toThrow(RangeError)
+      expect(() => NativeImage.fromPixels(pixels, 1, 1, { stride: value })).toThrow(RangeError)
+    }
+    for (const value of ["rgb8", "rgba8unorm", "toString", 1]) {
+      expect(() => NativeImage.fromPixels(pixels, 1, 1, { format: value as never })).toThrow(TypeError)
+    }
+    expect(() => NativeImage.fromPixels(pixels, 1, 1, { alpha: "premultiplied" as never })).toThrow(TypeError)
+    expect(() => NativeImage.fromPixels(pixels, 1, 1, { colorSpace: "display-p3" as never })).toThrow(TypeError)
+    expect(() => NativeImage.fromPixels(new Uint32Array(4) as never, 1, 1)).toThrow(TypeError)
+    expectImageErrorCode(() => NativeImage.fromPixels(pixels, 2, 2, { stride: 7 }), "invalid-argument")
+    expectImageErrorCode(() => NativeImage.fromPixels(pixels.subarray(1, 20), 2, 2, { stride: 12 }), "invalid-argument")
+    expectImageErrorCode(() => NativeImage.fromPixels(new Uint8Array(), 1, 1), "invalid-argument")
+    expectImageErrorCode(
+      () => NativeImage.fromPixels(pixels, 1, 0xffff_ffff, { stride: 0xffff_ffff }),
+      "invalid-argument",
+    )
+    expect(() => NativeImage.fromPixels(pixels, 0xffff_ffff, 1)).toThrow(RangeError)
+    expectImageErrorCode(() => NativeImage.fromPixels(pixels, 0xffff_ffff, 1, { stride: 4 }), "invalid-argument")
+    expectImageErrorCode(() => NativeImage.fromPixels(new Uint8Array(16_385 * 4), 16_385, 1), "dimension-limit")
+  })
+
   test("ensureEncodedPng keeps a raw RGBA image usable and rejects disposed images", () => {
     const image = NativeImage.fromRgba(Uint8Array.of(1, 2, 3, 255, 4, 5, 6, 128), 2, 1)
     try {
@@ -551,6 +668,59 @@ describe("NativeImage", () => {
       image.dispose()
     }
     expect(() => image.ensureEncodedPng()).toThrow("disposed")
+  })
+
+  test("rejects access after explicit Context teardown and disposes cleanly", () => {
+    const owner = new ResourceContext({ objectCapacity: 2, renderCellsMax: 1 })
+    const image = NativeImage.fromPixels(Uint8Array.of(1, 2, 3, 255), 1, 1, { owner })
+    owner.destroy()
+    expect(() => image.raw()).toThrow("destroyed")
+    image.dispose()
+    image.dispose()
+  })
+
+  test("image calls pass transient buffer owners directly and output handles as Uint32Array", () => {
+    const lib = resolveRenderLib()
+    const context = lib.createContext({ objectCapacity: 4, renderCellsMax: 1 })
+    const handle = lib.imageCreateFromRgba(context, Uint8Array.of(1, 2, 3, 255), 1, 1, 4).handle!
+    const data = Uint8Array.of(1, 2, 3, 4)
+    const destination = new Uint8Array(4)
+    const background = Uint8Array.of(8, 9, 10, 255)
+    // [symbol, call, borrowed input as [argument index, source], output handle argument index]
+    const calls = [
+      ["ot_image_inspect", () => lib.imageInfo(context, data), [1, data], 3],
+      ["ot_image_decode", () => lib.imageDecode(context, data), [1, data], 3],
+      ["ot_image_create_pixels", () => lib.imageCreateFromRgba(context, data, 1, 1, 4), [1, data], 8],
+      ["ot_image_get_info", () => lib.imageGetInfo(handle), null, 2],
+      ["ot_image_retain", () => lib.imageRetain(handle), null, 2],
+      ["ot_image_clone", () => lib.imageClone(handle), null, 3],
+      ["ot_image_copy_pixels", () => lib.imageCopyPixels(handle, destination, 4, false), [2, destination], null],
+      ["ot_image_resize", () => lib.imageResize(handle, 1, 1, 0), null, 5],
+      ["ot_image_extract", () => lib.imageExtract(handle, 0, 0, 1, 1), null, 6],
+      ["ot_image_extend", () => lib.imageExtend(handle, 0, 0, 0, 0, background), [6, background], 7],
+      ["ot_image_transform", () => lib.imageTransform(handle, 0), null, 3],
+      ["ot_image_composite", () => lib.imageComposite(handle, handle, 0, 0, 0, 255), null, 7],
+    ] as const
+    try {
+      withStubbedSymbols(Object.fromEntries(calls.map(([name]) => [name, () => -1])), (stubbed) => {
+        for (const [name, call, input, output] of calls) {
+          call()
+          const args = stubbed[name]![0]!
+          if (input) {
+            const [index, source] = input
+            expect(args[index]).toBeInstanceOf(Uint8Array)
+            expect(args[index].buffer).toBe(source.buffer)
+            expect([args[index].byteOffset, args[index].byteLength]).toEqual([source.byteOffset, source.byteLength])
+          }
+          if (output !== null) expect(args[output]).toBeInstanceOf(Uint32Array)
+        }
+        // A short background fails before native access.
+        expect(lib.imageExtend(handle, 0, 0, 0, 0, Uint8Array.of(1, 2, 3))).toEqual({ status: 7, handle: null })
+        expect(stubbed.ot_image_extend).toHaveLength(1)
+      })
+    } finally {
+      lib.destroyContext(context)
+    }
   })
 
   test("retains independently disposable references without copying", () => {
@@ -569,6 +739,9 @@ describe("NativeImage", () => {
     const pixels = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8)
     const image = NativeImage.fromRgba(pixels, 2, 1)
     const handle = image.ptr
+    // Images that other test files leave alive share this owner, so count its references instead of expecting it closed.
+    const owner = (image as unknown as { owner: { references: number; resources: { disposed: boolean } } }).owner
+    const references = owner.references
     const raw = image.takeRaw()
     try {
       expect(raw).toMatchObject({
@@ -582,16 +755,14 @@ describe("NativeImage", () => {
       expect([...raw.data]).toEqual([...pixels])
       expect(() => image.info()).toThrow("disposed")
 
-      const pointer = resolveRenderLib().imageGetPixelsPtr(handle)
-      expect(pointer).not.toBeNull()
-      const alias = new Uint8Array(toArrayBuffer(pointer!, 0, pixels.byteLength))
+      expect(resolveRenderLib().imageGetInfo(handle).status).toBe(1)
       raw.data[0] = 42
-      expect(alias[0]).toBe(42)
+      expect(raw.data[0]).toBe(42)
     } finally {
       raw.dispose()
       raw.dispose()
     }
-    expect(resolveRenderLib().imageGetPixelsPtr(handle)).toBeNull()
+    expect([owner.references, owner.resources.disposed]).toEqual([references - 1, references === 1])
   })
 
   test("takeRaw reports deferred PNG decode errors", async () => {

@@ -1,10 +1,13 @@
-import { type RenderableOptions, Renderable } from "../Renderable.js"
+import { type RenderableOptions, Renderable, type NativeRenderableIntegration } from "../Renderable.js"
 import { type RenderContext } from "../types.js"
 import { type ColorInput, RGBA, parseColor } from "../lib/RGBA.js"
 import { OptimizedBuffer } from "../buffer.js"
+import type { NativeSceneSliderOptions } from "../zig.js"
 
 const defaultThumbBackgroundColor = RGBA.fromHex("#9a9ea3")
 const defaultTrackBackgroundColor = RGBA.fromHex("#252527")
+const defaultMin = 0
+const defaultMax = 100
 
 export interface SliderOptions extends RenderableOptions<SliderRenderable> {
   orientation: "vertical" | "horizontal"
@@ -18,7 +21,12 @@ export interface SliderOptions extends RenderableOptions<SliderRenderable> {
 }
 
 export class SliderRenderable extends Renderable {
-  public readonly orientation: "vertical" | "horizontal"
+  static override readonly nativeIntegration: NativeRenderableIntegration = {
+    kind: "slider",
+    body: { native: this.prototype.renderSelf },
+  }
+
+  private _orientation: "vertical" | "horizontal"
   private _value: number
   private _min: number
   private _max: number
@@ -29,16 +37,32 @@ export class SliderRenderable extends Renderable {
 
   constructor(ctx: RenderContext, options: SliderOptions) {
     super(ctx, { flexShrink: 0, ...options })
-    this.orientation = options.orientation
-    this._min = options.min ?? 0
-    this._max = options.max ?? 100
-    this._value = options.value ?? this._min
-    this._viewPortSize = options.viewPortSize ?? Math.max(1, (this._max - this._min) * 0.1)
-    this._onChange = options.onChange
-    this._backgroundColor = options.backgroundColor ? parseColor(options.backgroundColor) : defaultTrackBackgroundColor
-    this._foregroundColor = options.foregroundColor ? parseColor(options.foregroundColor) : defaultThumbBackgroundColor
+    try {
+      this._orientation = options.orientation
+      this._min = options.min ?? defaultMin
+      this._max = options.max ?? defaultMax
+      this._value = options.value ?? this._min
+      this._viewPortSize = options.viewPortSize ?? this.defaultViewPortSize()
+      this._onChange = options.onChange
+      this._backgroundColor = RGBA.clone(parseColor(options.backgroundColor || defaultTrackBackgroundColor))
+      this._foregroundColor = RGBA.clone(parseColor(options.foregroundColor || defaultThumbBackgroundColor))
+      this.setNativeSceneSlider()
+      this.setNativeScenePaint()
+      this.setupMouseHandling()
+    } catch (error) {
+      this.abortConstruction(error)
+    }
+  }
 
-    this.setupMouseHandling()
+  get orientation(): "vertical" | "horizontal" {
+    return this._orientation
+  }
+
+  set orientation(value: "vertical" | "horizontal") {
+    if (value === this._orientation) return
+    this.setNativeSceneSlider({ orientation: value })
+    this._orientation = value
+    this.requestRender()
   }
 
   get value(): number {
@@ -46,13 +70,20 @@ export class SliderRenderable extends Renderable {
   }
 
   set value(newValue: number) {
+    newValue ??= this._min
     const clamped = Math.max(this._min, Math.min(this._max, newValue))
     if (clamped !== this._value) {
-      this._value = clamped
-      this._onChange?.(clamped)
-      this.emit("change", { value: clamped })
-      this.requestRender()
+      this.setNativeSceneSlider({ value: clamped })
+      this.publishValue(clamped)
     }
+  }
+
+  private publishValue(value: number): void {
+    if (value === this._value) return
+    this._value = value
+    this.requestRender()
+    this._onChange?.(value)
+    this.emit("change", { value })
   }
 
   get min(): number {
@@ -60,10 +91,13 @@ export class SliderRenderable extends Renderable {
   }
 
   set min(newMin: number) {
+    newMin ??= defaultMin
     if (newMin !== this._min) {
+      const value = this._value < newMin ? newMin : this._value
+      this.setNativeSceneSlider({ min: newMin, value })
       this._min = newMin
       if (this._value < newMin) {
-        this.value = newMin
+        this.publishValue(value)
       }
       this.requestRender()
     }
@@ -74,18 +108,23 @@ export class SliderRenderable extends Renderable {
   }
 
   set max(newMax: number) {
+    newMax ??= defaultMax
     if (newMax !== this._max) {
+      const value = this._value > newMax ? Math.max(this._min, newMax) : this._value
+      this.setNativeSceneSlider({ max: newMax, value })
       this._max = newMax
       if (this._value > newMax) {
-        this.value = newMax
+        this.publishValue(value)
       }
       this.requestRender()
     }
   }
 
   set viewPortSize(size: number) {
+    size ??= this.defaultViewPortSize()
     const clampedSize = Math.max(0.01, Math.min(size, this._max - this._min))
     if (clampedSize !== this._viewPortSize) {
+      this.setNativeSceneSlider({ viewPortSize: clampedSize })
       this._viewPortSize = clampedSize
       this.requestRender()
     }
@@ -95,40 +134,69 @@ export class SliderRenderable extends Renderable {
     return this._viewPortSize
   }
 
+  private defaultViewPortSize(): number {
+    return Math.max(1, (this._max - this._min) * 0.1)
+  }
+
   get backgroundColor(): RGBA {
-    return this._backgroundColor
+    return RGBA.clone(this._backgroundColor)
   }
 
   set backgroundColor(value: ColorInput) {
-    this._backgroundColor = parseColor(value)
+    const color = RGBA.clone(parseColor(value ?? defaultTrackBackgroundColor))
+    this.setNativeSceneSlider({ backgroundColor: color })
+    this._backgroundColor = color
     this.requestRender()
   }
 
   get foregroundColor(): RGBA {
-    return this._foregroundColor
+    return RGBA.clone(this._foregroundColor)
   }
 
   set foregroundColor(value: ColorInput) {
-    this._foregroundColor = parseColor(value)
+    const color = RGBA.clone(parseColor(value ?? defaultThumbBackgroundColor))
+    this.setNativeSceneSlider({ foregroundColor: color })
+    this._foregroundColor = color
     this.requestRender()
   }
 
+  private setNativeSceneSlider(options: Partial<NativeSceneSliderOptions> = {}): void {
+    if (this.isFreed()) return
+    this._ctx.nativeScene.setSlider(this, {
+      orientation: this.orientation,
+      min: this._min,
+      max: this._max,
+      value: this._value,
+      viewPortSize: this._viewPortSize,
+      foregroundColor: this._foregroundColor,
+      backgroundColor: this._backgroundColor,
+      ...options,
+    })
+  }
+
+  // The pointer's distance from the thumb start that the current value implies, not from the painted start, which is
+  // rounded to a half cell: a drag then moves the value by the pointer's travel from the first move. The clamp keeps
+  // the track start reachable from a press on the thumb's first cell, whose edge can lie before the exact start.
   private calculateDragOffsetVirtual(event: any): number {
     const trackStart = this.orientation === "vertical" ? this.y : this.x
+    const trackSize = this.orientation === "vertical" ? this.height : this.width
     const mousePos = (this.orientation === "vertical" ? event.y : event.x) - trackStart
-    const virtualMousePos = Math.max(
-      0,
-      Math.min((this.orientation === "vertical" ? this.height : this.width) * 2, mousePos * 2),
-    )
-    const virtualThumbStart = this.getVirtualThumbStart()
-    const virtualThumbSize = this.getVirtualThumbSize()
+    const virtualMousePos = Math.max(0, Math.min(trackSize, mousePos)) * 2
+    const thumbSize = this._ctx.nativeScene.getSliderThumb(this).size
+    const maxThumbStart = Math.max(0, trackSize * 2 - thumbSize)
+    const range = this._max - this._min
+    const ratio = range === 0 ? 0 : (this._value - this._min) / range
 
-    return Math.max(0, Math.min(virtualThumbSize, virtualMousePos - virtualThumbStart))
+    return Math.max(0, Math.min(thumbSize, virtualMousePos - ratio * maxThumbStart))
   }
 
   private setupMouseHandling(): void {
     let isDragging = false
     let dragOffsetVirtual = 0
+    // The pointer position the value already reflects. An event there has nothing to apply, and recomputing the value
+    // could differ from it by a rounding error: a press and release at one position would change it.
+    let appliedMousePos = 0
+    const pointerAxis = (event: any): number => (this.orientation === "vertical" ? event.y : event.x)
 
     this.onMouseDown = (event) => {
       event.stopPropagation()
@@ -138,28 +206,30 @@ export class SliderRenderable extends Renderable {
       const inThumb =
         event.x >= thumb.x && event.x < thumb.x + thumb.width && event.y >= thumb.y && event.y < thumb.y + thumb.height
 
-      if (inThumb) {
-        isDragging = true
-
-        dragOffsetVirtual = this.calculateDragOffsetVirtual(event)
-      } else {
+      if (!inThumb) {
         this.updateValueFromMouseDirect(event)
-        isDragging = true
-
-        dragOffsetVirtual = this.calculateDragOffsetVirtual(event)
+        if (this.isDestroyed) return
       }
+      isDragging = true
+      dragOffsetVirtual = this.calculateDragOffsetVirtual(event)
+      appliedMousePos = pointerAxis(event)
+    }
+
+    const drag = (event: any): void => {
+      const mousePos = pointerAxis(event)
+      if (mousePos === appliedMousePos) return
+      appliedMousePos = mousePos
+      this.updateValueFromMouseWithOffset(event, dragOffsetVirtual)
     }
 
     this.onMouseDrag = (event) => {
       if (!isDragging) return
       event.stopPropagation()
-      this.updateValueFromMouseWithOffset(event, dragOffsetVirtual)
+      drag(event)
     }
 
     this.onMouseUp = (event) => {
-      if (isDragging) {
-        this.updateValueFromMouseWithOffset(event, dragOffsetVirtual)
-      }
+      if (isDragging) drag(event)
       isDragging = false
     }
   }
@@ -188,7 +258,7 @@ export class SliderRenderable extends Renderable {
     const clampedMousePos = Math.max(0, Math.min(trackSize, relativeMousePos))
     const virtualMousePos = clampedMousePos * 2
 
-    const virtualThumbSize = this.getVirtualThumbSize()
+    const virtualThumbSize = this._ctx.nativeScene.getSliderThumb(this).size
     const maxThumbStart = Math.max(0, virtualTrackSize - virtualThumbSize)
 
     let desiredThumbStart = virtualMousePos - offsetVirtual
@@ -202,8 +272,9 @@ export class SliderRenderable extends Renderable {
   }
 
   private getThumbRect(): { x: number; y: number; width: number; height: number } {
-    const virtualThumbSize = this.getVirtualThumbSize()
-    const virtualThumbStart = this.getVirtualThumbStart()
+    const thumb = this._ctx.nativeScene.getSliderThumb(this)
+    const virtualThumbSize = thumb.size
+    const virtualThumbStart = thumb.start
 
     const realThumbStart = Math.floor(virtualThumbStart / 2)
     const realThumbSize = Math.ceil((virtualThumbStart + virtualThumbSize) / 2) - realThumbStart
@@ -226,117 +297,6 @@ export class SliderRenderable extends Renderable {
   }
 
   protected renderSelf(buffer: OptimizedBuffer): void {
-    if (this.orientation === "horizontal") {
-      this.renderHorizontal(buffer)
-    } else {
-      this.renderVertical(buffer)
-    }
-  }
-
-  private renderHorizontal(buffer: OptimizedBuffer): void {
-    const virtualThumbSize = this.getVirtualThumbSize()
-    const virtualThumbStart = this.getVirtualThumbStart()
-    const virtualThumbEnd = virtualThumbStart + virtualThumbSize
-
-    buffer.fillRect(this.x, this.y, this.width, this.height, this._backgroundColor)
-
-    const realStartCell = Math.floor(virtualThumbStart / 2)
-    const realEndCell = Math.ceil(virtualThumbEnd / 2) - 1
-    const startX = Math.max(0, realStartCell)
-    const endX = Math.min(this.width - 1, realEndCell)
-
-    for (let realX = startX; realX <= endX; realX++) {
-      const virtualCellStart = realX * 2
-      const virtualCellEnd = virtualCellStart + 2
-
-      const thumbStartInCell = Math.max(virtualThumbStart, virtualCellStart)
-      const thumbEndInCell = Math.min(virtualThumbEnd, virtualCellEnd)
-      const coverage = thumbEndInCell - thumbStartInCell
-
-      let char = " "
-
-      if (coverage >= 2) {
-        char = "█"
-      } else {
-        const isLeftHalf = thumbStartInCell === virtualCellStart
-        if (isLeftHalf) {
-          char = "▌"
-        } else {
-          char = "▐"
-        }
-      }
-
-      for (let y = 0; y < this.height; y++) {
-        buffer.setCellWithAlphaBlending(this.x + realX, this.y + y, char, this._foregroundColor, this._backgroundColor)
-      }
-    }
-  }
-
-  private renderVertical(buffer: OptimizedBuffer): void {
-    const virtualThumbSize = this.getVirtualThumbSize()
-    const virtualThumbStart = this.getVirtualThumbStart()
-    const virtualThumbEnd = virtualThumbStart + virtualThumbSize
-
-    buffer.fillRect(this.x, this.y, this.width, this.height, this._backgroundColor)
-
-    const realStartCell = Math.floor(virtualThumbStart / 2)
-    const realEndCell = Math.ceil(virtualThumbEnd / 2) - 1
-    const startY = Math.max(0, realStartCell)
-    const endY = Math.min(this.height - 1, realEndCell)
-
-    for (let realY = startY; realY <= endY; realY++) {
-      const virtualCellStart = realY * 2
-      const virtualCellEnd = virtualCellStart + 2
-
-      const thumbStartInCell = Math.max(virtualThumbStart, virtualCellStart)
-      const thumbEndInCell = Math.min(virtualThumbEnd, virtualCellEnd)
-      const coverage = thumbEndInCell - thumbStartInCell
-
-      let char = " "
-
-      if (coverage >= 2) {
-        char = "█"
-      } else if (coverage > 0) {
-        const virtualPositionInCell = thumbStartInCell - virtualCellStart
-        if (virtualPositionInCell === 0) {
-          char = "▀"
-        } else {
-          char = "▄"
-        }
-      }
-
-      for (let x = 0; x < this.width; x++) {
-        buffer.setCellWithAlphaBlending(this.x + x, this.y + realY, char, this._foregroundColor, this._backgroundColor)
-      }
-    }
-  }
-
-  private getVirtualThumbSize(): number {
-    const virtualTrackSize = this.orientation === "vertical" ? this.height * 2 : this.width * 2
-    const range = this._max - this._min
-
-    if (range === 0) return virtualTrackSize
-
-    const viewportSize = Math.max(1, this._viewPortSize)
-    const contentSize = range + viewportSize
-
-    if (contentSize <= viewportSize) return virtualTrackSize
-
-    const thumbRatio = viewportSize / contentSize
-    const calculatedSize = Math.floor(virtualTrackSize * thumbRatio)
-
-    return Math.max(1, Math.min(calculatedSize, virtualTrackSize))
-  }
-
-  private getVirtualThumbStart(): number {
-    const virtualTrackSize = this.orientation === "vertical" ? this.height * 2 : this.width * 2
-    const range = this._max - this._min
-
-    if (range === 0) return 0
-
-    const valueRatio = (this._value - this._min) / range
-    const virtualThumbSize = this.getVirtualThumbSize()
-
-    return Math.round(valueRatio * (virtualTrackSize - virtualThumbSize))
+    this._drawNativeBody(buffer)
   }
 }

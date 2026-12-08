@@ -54,8 +54,28 @@ interface ReusableParserState {
   }
 }
 
+// web-tree-sitter ignores the #lua-match? predicates of nvim-treesitter queries, so they would match every node.
+// Rewrites one to #match? when its Lua pattern uses only what the bundled queries use: literals, an anchor at
+// either end, sets of literals and %d, "." (which also matches a newline in Lua), "*", and "+". Any other
+// pattern, or one RegExp rejects, keeps #lua-match? so the query still loads.
+function translateLuaMatch(query: string): string {
+  return query.replace(
+    /#(not-)?(any-)?lua-match\?(\s+@[\w.-]+\s+)"(\^?(?:(?:[\w/!:#.]|\[\^?(?:[\w*-]|%d)+\])[*+]?)*\$?)"/g,
+    (predicate, not = "", any = "", capture: string, pattern: string) => {
+      const source = pattern.replaceAll("%d", "0-9").replaceAll(".", "[^]")
+      try {
+        new RegExp(source)
+      } catch {
+        return predicate
+      }
+      return `#${any}${not}match?${capture}"${source}"`
+    },
+  )
+}
+
 class ParserWorker {
   private bufferParsers: Map<number, ParserState> = new Map()
+  private copies: Map<number, ParserState> = new Map()
   private filetypeParserOptions: Map<string, FiletypeParserOptions> = new Map()
   private filetypeAliases: Map<string, string> = new Map()
   private filetypeParsers: Map<string, FiletypeParser> = new Map()
@@ -81,7 +101,7 @@ class ParserWorker {
     if (!this.tsDataPath) {
       return ""
     }
-    return DownloadUtils.fetchHighlightQueries(sources, this.tsDataPath, filetype)
+    return translateLuaMatch(await DownloadUtils.fetchHighlightQueries(sources, this.tsDataPath, filetype))
   }
 
   async initialize({ dataPath, treeSitterWasmPath }: { dataPath: string; treeSitterWasmPath?: string }) {
@@ -312,7 +332,12 @@ class ParserWorker {
     }
 
     const parser = new Parser()
-    parser.setLanguage(filetypeParser.language)
+    try {
+      parser.setLanguage(filetypeParser.language)
+    } catch (error) {
+      parser.delete()
+      throw error
+    }
 
     const reusableState: ReusableParserState = {
       parser,
@@ -344,8 +369,13 @@ class ParserWorker {
     }
 
     const parser = new Parser()
-    parser.setLanguage(filetypeParser.language)
-    const tree = parser.parse(content)
+    let tree: Tree | null = null
+    try {
+      parser.setLanguage(filetypeParser.language)
+      tree = parser.parse(content)
+    } finally {
+      if (!tree) parser.delete()
+    }
     if (!tree) {
       postWorkerMessage({
         type: "PARSER_INIT_RESPONSE",
@@ -579,6 +609,7 @@ class ParserWorker {
     }
 
     const changedRanges = parserState.tree.getChangedRanges(newTree)
+    parserState.tree.delete()
     parserState.tree = newTree
 
     const startQuery = performance.now()
@@ -792,6 +823,7 @@ class ParserWorker {
       return { error: "Failed to parse buffer during reset" }
     }
 
+    parserState.tree.delete()
     parserState.tree = newTree
     const matches = parserState.queries.highlights.captures(parserState.tree.rootNode)
 
@@ -805,8 +837,8 @@ class ParserWorker {
     return this.getHighlights(parserState, matches, injectionRanges)
   }
 
-  disposeBuffer(bufferId: number): void {
-    const parserState = this.bufferParsers.get(bufferId)
+  disposeBuffer(bufferId: number, parsers = this.bufferParsers): void {
+    const parserState = parsers.get(bufferId)
     if (!parserState) {
       return
     }
@@ -814,7 +846,11 @@ class ParserWorker {
     parserState.tree.delete()
     parserState.parser.delete()
 
-    this.bufferParsers.delete(bufferId)
+    parsers.delete(bufferId)
+  }
+
+  disposeCopy(copyId: number): void {
+    this.disposeBuffer(copyId, this.copies)
   }
 
   async handleOneShotHighlight(content: string, filetype: string, messageId: string): Promise<void> {
@@ -847,35 +883,71 @@ class ParserWorker {
     }
 
     try {
-      const matches = reusableState.filetypeParser.queries.highlights.captures(tree.rootNode)
-
-      let injectionRanges = new Map<string, Array<{ start: number; end: number }>>()
-      if (reusableState.filetypeParser.queries.injections) {
-        const parserState: ParserState = {
-          parser: reusableState.parser,
-          tree,
-          queries: reusableState.filetypeParser.queries,
-          filetype,
-          content,
-          injectionMapping: reusableState.filetypeParser.injectionMapping,
-        }
-        const injectionResult = await this.processInjections(parserState)
-
-        matches.push(...injectionResult.captures)
-        injectionRanges = injectionResult.injectionRanges
-      }
-
-      const highlights = this.getSimpleHighlights(matches, injectionRanges)
-
-      postWorkerMessage({
-        type: "ONESHOT_HIGHLIGHT_RESPONSE",
-        messageId,
-        hasParser: true,
-        highlights,
+      const highlights = await this.simpleHighlights({
+        parser: reusableState.parser,
+        tree,
+        queries: reusableState.filetypeParser.queries,
+        filetype,
+        content,
+        injectionMapping: reusableState.filetypeParser.injectionMapping,
       })
+      postWorkerMessage({ type: "ONESHOT_HIGHLIGHT_RESPONSE", messageId, hasParser: true, highlights })
     } finally {
       tree.delete()
     }
+  }
+
+  // Appends to a copy and parses it with the kept tree; the whole tree is queried again, since an append can change
+  // captures before it (C4 rule (b)).
+  async handleAppendHighlight(copyId: number, offset: number, text: string, filetype: string, messageId: string) {
+    const reply = (answer: { hasParser?: boolean; highlights?: SimpleHighlight[]; warning?: string; error?: string }) =>
+      postWorkerMessage({ type: "ONESHOT_HIGHLIGHT_RESPONSE", messageId, hasParser: true, ...answer })
+    let state = this.copies.get(copyId)
+    if ((state?.content.length ?? 0) !== offset) return reply({ error: "Append does not continue the buffer" })
+    if (!state) {
+      const filetypeParser = await this.resolveFiletypeParser(filetype)
+      if (!filetypeParser) return reply({ hasParser: false, warning: `No parser available for filetype ${filetype}` })
+      const parser = new Parser()
+      let tree: Tree | null = null
+      try {
+        parser.setLanguage(filetypeParser.language)
+        tree = parser.parse(text)
+      } finally {
+        if (!tree) parser.delete()
+      }
+      if (!tree) return reply({ error: "Failed to parse buffer" })
+      const { queries, injectionMapping } = filetypeParser
+      state = { parser, tree, queries, filetype, content: text, injectionMapping }
+      this.copies.set(copyId, state)
+    } else if (text) {
+      const content = state.content + text
+      const position = endPosition(state.content)
+      state.tree.edit({
+        startIndex: offset,
+        oldEndIndex: offset,
+        newEndIndex: content.length,
+        startPosition: position,
+        oldEndPosition: position,
+        newEndPosition: endPosition(content),
+      })
+      const tree = state.parser.parse(content, state.tree)
+      if (!tree) return reply({ error: "Failed to parse buffer" })
+      state.tree.delete()
+      state.tree = tree
+      state.content = content
+    }
+    // Closing backticks at the end parse as a fence only with a line break after them, which the whole highlight adds.
+    if (filetype === "markdown" && state.content.endsWith("```")) {
+      return this.handleOneShotHighlight(state.content, filetype, messageId)
+    }
+    reply({ highlights: await this.simpleHighlights(state) })
+  }
+
+  private async simpleHighlights(parserState: ParserState): Promise<SimpleHighlight[]> {
+    const matches = parserState.queries.highlights.captures(parserState.tree.rootNode)
+    const { captures, injectionRanges } = await this.processInjections(parserState)
+    matches.push(...captures)
+    return this.getSimpleHighlights(matches, injectionRanges)
   }
 
   async updateDataPath(dataPath: string): Promise<void> {
@@ -907,12 +979,20 @@ class ParserWorker {
 
       this.filetypeParsers.clear()
       this.filetypeParserPromises.clear()
+      for (const { parser } of this.reusableParsers.values()) parser.delete()
       this.reusableParsers.clear()
       this.reusableParserPromises.clear()
     } catch (error) {
       throw new Error(`Failed to clear cache: ${error}`)
     }
   }
+}
+
+// The point after `text`, with columns in UTF-16 units as web-tree-sitter counts them.
+function endPosition(text: string): { row: number; column: number } {
+  let row = 0
+  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) row++
+  return { row, column: text.length - text.lastIndexOf("\n") - 1 }
 }
 
 function logMessage(type: TreeSitterWorkerLogType, ...args: unknown[]): void {
@@ -939,7 +1019,7 @@ if (isWorkerRuntime) {
   console.error = (...args) => logMessage("error", ...args)
   console.warn = (...args) => logMessage("warn", ...args)
 
-  setWorkerMessageHandler<TreeSitterWorkerRequest>(async (event: WorkerMessageEvent<TreeSitterWorkerRequest>) => {
+  const handleMessage = async (event: WorkerMessageEvent<TreeSitterWorkerRequest>) => {
     const message = event.data
     const messageType = String((event.data as { type?: unknown }).type ?? "unknown")
 
@@ -1051,6 +1131,20 @@ if (isWorkerRuntime) {
           await worker.handleOneShotHighlight(message.content, message.filetype, message.messageId)
           break
 
+        case "DISPOSE_COPY":
+          worker.disposeCopy(message.copyId)
+          break
+
+        case "APPEND_HIGHLIGHT":
+          await worker.handleAppendHighlight(
+            message.copyId,
+            message.offset,
+            message.text,
+            message.filetype,
+            message.messageId,
+          )
+          break
+
         case "UPDATE_DATA_PATH":
           try {
             await worker.updateDataPath(message.dataPath)
@@ -1097,5 +1191,17 @@ if (isWorkerRuntime) {
         postWorkerError(undefined, messageId, error)
       }
     }
+  }
+
+  // A buffer's or copy's messages run one at a time: a pass that awaits an injected grammar still reads its tree, so a
+  // later edit, reset or dispose must not delete it first. Other buffers and one-shot highlights do not wait.
+  const bufferQueues = new Map<number | string, Promise<void>>()
+  setWorkerMessageHandler<TreeSitterWorkerRequest>((event) => {
+    const { data } = event
+    const key = "bufferId" in data ? data.bufferId : "copyId" in data ? `copy ${data.copyId}` : undefined
+    if (key === undefined) return handleMessage(event)
+    const queued = (bufferQueues.get(key) ?? Promise.resolve()).then(() => handleMessage(event))
+    bufferQueues.set(key, queued)
+    void queued.then(() => bufferQueues.get(key) === queued && bufferQueues.delete(key))
   })
 }

@@ -49,13 +49,26 @@ renderer.root.add(scrollbar)
 scrollbar.focus()
 ```
 
+```text terminal=scrollbar-arrows
+position: 0 / 180  ▲
+                   ▀
+
+
+
+
+
+
+
+viewport: 20 / 200 ▼
+```
+
 ## Keyboard controls
 
 When focused, the scrollbar responds to:
 
 - `Up`/`Down` or `k`/`j` for vertical bars
 - `Left`/`Right` or `h`/`l` for horizontal bars
-- `PageUp`/`PageDown` for larger jumps
+- `PageUp`/`PageDown` to move by half the viewport
 - `Home`/`End` to jump to start/end
 
 ## Properties

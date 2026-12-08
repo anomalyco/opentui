@@ -32,6 +32,8 @@ import type {
   TextNodeRenderable,
   TextOptions,
   TextRenderable,
+  VideoRenderable,
+  VideoRenderableOptions,
   CursorChangeEvent,
   ContentChangeEvent,
   KeyEvent,
@@ -100,10 +102,21 @@ export type GetNonStyledProperties<TConstructor> =
                   | "conceal"
                   | "drawUnstyledText"
               : TConstructor extends RenderableConstructor<MarkdownRenderable>
-                ? NonStyledProps | "content" | "syntaxStyle" | "treeSitterClient" | "conceal" | "renderNode"
+                ? NonStyledProps | "content" | "syntaxStyle" | "treeSitterClient" | "conceal" | "renderBlock"
                 : TConstructor extends RenderableConstructor<ImageRenderable>
                   ? NonStyledProps | "source"
-                  : NonStyledProps
+                  : TConstructor extends RenderableConstructor<VideoRenderable>
+                    ?
+                        | NonStyledProps
+                        | "source"
+                        | "autoplay"
+                        | "loop"
+                        | "audio"
+                        | "muted"
+                        | "volume"
+                        | "avSyncOffsetMs"
+                        | "maxFps"
+                    : NonStyledProps
 
 // ============================================================================
 // Component Props System
@@ -160,6 +173,8 @@ export type TextareaProps = ComponentProps<TextareaOptions, TextareaRenderable> 
 export type CodeProps = ComponentProps<CodeOptions, CodeRenderable>
 
 export type ImageProps = ComponentProps<ImageRenderableOptions, ImageRenderable>
+
+export type VideoProps = ComponentProps<VideoRenderableOptions, VideoRenderable>
 
 export type MarkdownProps = ComponentProps<MarkdownOptions, MarkdownRenderable>
 

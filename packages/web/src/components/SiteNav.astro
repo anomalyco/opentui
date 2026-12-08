@@ -1,8 +1,14 @@
 ---
 import OpenTUILogo from "./OpenTUILogo.astro"
 
+interface Props {
+  /** Target of the Docs link: documentation pages keep readers in their channel. */
+  docs?: string
+}
+
+const { docs = "/docs" } = Astro.props
 const links = [
-  { href: "/docs", section: "/docs", label: "Docs" },
+  { href: docs, section: "/docs", label: "Docs" },
   { href: "/packages", section: "/packages", label: "Packages" },
   { href: "/scrollback", section: "/scrollback", label: "Scrollback" },
 ]
@@ -23,7 +29,11 @@ const currentValue = (href: string, section: string) => {
 // through the "subnav" slot. It renders inside the header so both rows share
 // one sticky translucent surface: content passing under the chrome ghosts
 // through one continuous band instead of two separately edged bars.
+//
+// The "end" slot holds page state for the frame's right edge, such as the
+// docs version. The links keep their place on every route.
 const hasMenu = Astro.slots.has("menu")
+const hasEnd = Astro.slots.has("end")
 ---
 
 <header>
@@ -59,6 +69,13 @@ const hasMenu = Astro.slots.has("menu")
         </div>
       </details>
     </nav>
+    {
+      hasEnd && (
+        <div class="end">
+          <slot name="end" />
+        </div>
+      )
+    }
   </div>
   <slot name="subnav" />
 </header>
@@ -85,7 +102,6 @@ const hasMenu = Astro.slots.has("menu")
   }
 
   .bar {
-    position: relative;
     width: min(100%, var(--frame-width));
     margin-inline: auto;
     display: flex;
@@ -134,9 +150,14 @@ const hasMenu = Astro.slots.has("menu")
   }
 
   nav > a,
-  .menu > summary {
+  .menu > summary,
+  .end {
     position: relative;
     inset-block-start: calc(1.875rem / -6);
+  }
+
+  .end {
+    margin-inline-start: auto;
   }
 
   .menu > summary,
@@ -168,14 +189,15 @@ const hasMenu = Astro.slots.has("menu")
     color: var(--link-color);
   }
 
-  /* The panel anchors below the bar with absolute positioning against the
-   * sticky header. The open panel fills the viewport: the toggle script
-   * docks the sticky header first and locks the page scroll. */
+  /* The panel anchors to the sticky header's bottom edge and takes the
+   * rest of the viewport: 100% is the header's own height, whatever its
+   * padding at this width. The toggle script docks the sticky header first
+   * and locks the page scroll. */
   .menu .pane {
     position: absolute;
     top: 100%;
     inset-inline: 0;
-    height: calc(100vh - var(--site-nav-height));
+    height: calc(100dvh - 100%);
     overflow-y: auto;
     overscroll-behavior: contain;
     background: var(--page-background);

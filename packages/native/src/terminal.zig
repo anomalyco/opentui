@@ -2,13 +2,19 @@ const std = @import("std");
 const builtin = @import("builtin");
 const atomic = std.atomic;
 const assert = std.debug.assert;
+const api = @import("context_abi_c");
 const ansi = @import("ansi.zig");
+const base64Encode = @import("utils.zig").base64Encode;
 const utf8 = @import("utf8.zig");
 
 const WidthMethod = utf8.WidthMethod;
 
 /// Terminal capability detection and management
 pub const Terminal = @This();
+
+const kitty_queries_max = 4;
+/// Kitty keyboard flags that stop raw ESC: disambiguate and report all keys.
+const kitty_escape_flags: u8 = api.OT_KITTY_KEYBOARD_DISAMBIGUATE | api.OT_KITTY_KEYBOARD_ALL_KEYS_AS_ESCAPES;
 
 pub const Capabilities = struct {
     kitty_keyboard: bool = false,
@@ -29,6 +35,7 @@ pub const Capabilities = struct {
     notifications: bool = false,
     explicit_cursor_positioning: bool = false,
     remote: bool = false,
+    program_status: bool = false,
 };
 
 pub const NotificationProtocol = enum {
@@ -50,6 +57,15 @@ pub const RemoteMode = enum(u8) {
     auto,
     local,
     remote,
+};
+
+/// Wraps frames in DEC mode 2026 (synchronized output). Once the startup replies have passed the
+/// 2026 query, `auto` leaves it out for a remote endpoint that did not report the mode or whose app
+/// runs inside tmux, screen or Zellij on its own host.
+pub const SynchronizedOutput = enum(u8) {
+    auto,
+    always,
+    never,
 };
 
 pub const ImageProtocol = enum(u8) {
@@ -87,23 +103,82 @@ pub const MouseLevel = enum {
     pixels, // pixel coordinates
 };
 
+/// Ordinals are opentui.h's OT_CURSOR_STYLE_* values.
 pub const CursorStyle = enum {
     block,
     line,
     underline,
     default,
+
+    comptime {
+        for (.{ .{ .block, api.OT_CURSOR_STYLE_BLOCK }, .{ .line, api.OT_CURSOR_STYLE_LINE }, .{ .underline, api.OT_CURSOR_STYLE_UNDERLINE }, .{ .default, api.OT_CURSOR_STYLE_DEFAULT } }) |pair|
+            if (@backingInt(@as(CursorStyle, pair[0])) != pair[1]) @compileError("CursorStyle differs from opentui.h");
+    }
 };
 
 pub const MousePointerStyle = enum(u8) {
-    default = 0,
-    pointer = 1,
-    text = 2,
-    crosshair = 3,
-    move = 4,
-    not_allowed = 5,
+    auto = 0, // Kitty OSC 22 does not support this name.
+    default = 1,
+    none = 2, // Kitty OSC 22 does not support this name.
+    context_menu = 3, // Kitty OSC 22 does not support this name.
+    help = 4,
+    pointer = 5,
+    progress = 6,
+    wait = 7,
+    cell = 8,
+    crosshair = 9,
+    text = 10,
+    vertical_text = 11,
+    alias = 12,
+    copy = 13,
+    move = 14,
+    no_drop = 15,
+    not_allowed = 16,
+    grab = 17,
+    grabbing = 18,
+    all_scroll = 19, // Kitty OSC 22 does not support this name.
+    col_resize = 20, // Kitty OSC 22 does not support this name.
+    row_resize = 21, // Kitty OSC 22 does not support this name.
+    n_resize = 22,
+    e_resize = 23,
+    s_resize = 24,
+    w_resize = 25,
+    ne_resize = 26,
+    nw_resize = 27,
+    se_resize = 28,
+    sw_resize = 29,
+    ew_resize = 30,
+    ns_resize = 31,
+    nesw_resize = 32,
+    nwse_resize = 33,
+    zoom_in = 34,
+    zoom_out = 35,
 
     pub fn toName(self: MousePointerStyle) []const u8 {
-        return if (self == .not_allowed) "not-allowed" else @tagName(self);
+        return switch (self) {
+            .context_menu => "context-menu",
+            .vertical_text => "vertical-text",
+            .no_drop => "no-drop",
+            .not_allowed => "not-allowed",
+            .all_scroll => "all-scroll",
+            .col_resize => "col-resize",
+            .row_resize => "row-resize",
+            .n_resize => "n-resize",
+            .e_resize => "e-resize",
+            .s_resize => "s-resize",
+            .w_resize => "w-resize",
+            .ne_resize => "ne-resize",
+            .nw_resize => "nw-resize",
+            .se_resize => "se-resize",
+            .sw_resize => "sw-resize",
+            .ew_resize => "ew-resize",
+            .ns_resize => "ns-resize",
+            .nesw_resize => "nesw-resize",
+            .nwse_resize => "nwse-resize",
+            .zoom_in => "zoom-in",
+            .zoom_out => "zoom-out",
+            else => @tagName(self),
+        };
     }
 };
 
@@ -124,25 +199,19 @@ pub const ClipboardTarget = enum(u8) {
 };
 
 pub const Options = struct {
-    // Kitty keyboard protocol flags (progressive enhancement):
+    // Kitty keyboard protocol flags (progressive enhancement), opentui.h's OT_KITTY_KEYBOARD_*:
     // See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/#progressive-enhancement
-    // Bit 0 (0b1):     Disambiguate escape codes (fixes ESC timing, alt+key ambiguity, ctrl+c as event)
-    // Bit 1 (0b10):    Report event types (press/repeat/release)
-    // Bit 2 (0b100):   Report alternate keys (e.g., numpad vs regular, shifted, base layout)
-    // Bit 3 (0b1000):  Report all keys as escape codes
-    // Bit 4 (0b10000): Report text associated with key events
-    // Default 0b00101 (5) = disambiguate + alternate keys
-    // Use 0b00111 (7) to also enable event types for key release detection
-    kitty_keyboard_flags: u8 = 0b00101,
+    // Add EVENT_TYPES for key release detection.
+    kitty_keyboard_flags: u8 = api.OT_KITTY_KEYBOARD_DISAMBIGUATE | api.OT_KITTY_KEYBOARD_ALTERNATE_KEYS,
     remote_mode: RemoteMode = .local,
     // Optional forwarded environment values. Caller owns the map.
     env_map: ?*const std.process.Environ.Map = null,
 };
 
 pub const TerminalInfo = struct {
-    name: [64]u8 = [_]u8{0} ** 64,
+    name: [64]u8 = @splat(0),
     name_len: usize = 0,
-    version: [32]u8 = [_]u8{0} ** 32,
+    version: [32]u8 = @splat(0),
     version_len: usize = 0,
     from_xtversion: bool = false,
 };
@@ -160,18 +229,37 @@ image_protocol: ImageProtocol = .auto,
 kitty_graphics_queried: bool = false,
 sixel_queried: bool = false,
 skip_explicit_width_query: bool = false,
-graphics_query_pending: bool = false,
-sixel_query_pending: bool = false,
-capability_queries_pending: bool = false,
 startup_cursor_query_pending: bool = false,
 startup_cursor_query_captured: bool = false,
 explicit_width_probe_reports_pending: u8 = 0,
-unicode_wide_locked: ?bool = null,
+explicit_width_probe_first_column: u16 = 0,
+/// Setup probes OSC 66 (an alternate screen of 3+ rows), so the probe's answer, not XTVERSION, decides explicit width.
+explicit_width_probed: bool = false,
+/// The host ends each query batch with DA1 and waits for its reply (sentinel mode).
+reply_sentinel: bool = false,
+synchronized_output: SynchronizedOutput = .auto,
+/// A reply ordered after the DECRQM 2026 query arrived, so `caps.sync` is final.
+sync_reply_settled: bool = false,
+/// The host says a multiplexer runs between the app and the link. Never derived from forwarded or
+/// client environment, which can describe the other side of the link.
+multiplexer_on_host: bool = false,
+/// The last DECRPM reply for mode 2027 (grapheme clusters), 0 (unrecognized) to 4 (permanently reset).
+mode_2027: ?u8 = null,
+host_env_hyperlinks: bool = false,
+hyperlinks_override: ?bool = null,
 
 state: struct {
     alt_screen: bool = false,
     kitty_keyboard: bool = false,
     kitty_keyboard_flags: u8 = 0,
+    /// Every Kitty keyboard push or pop starts a generation; only a reply to its own query confirms it.
+    kitty_generation: u32 = 0,
+    /// The terminal reported disambiguate or report-all for the current push.
+    kitty_confirmed: bool = false,
+    /// Generations of the unanswered `CSI ? u` queries, oldest first. Terminals answer in order, so a
+    /// reply answers the oldest; a lost reply only makes later ones answer older generations.
+    kitty_queries: [kitty_queries_max]u32 = @splat(0),
+    kitty_query_count: u8 = 0,
     bracketed_paste: bool = false,
     mouse: bool = false,
     mouse_movement: bool = true,
@@ -181,6 +269,7 @@ state: struct {
     theme_queries_sent: bool = false,
     focus_tracking: bool = false,
     modify_other_keys: bool = false,
+    unicode: bool = false,
     mouse_pointer: MousePointerStyle = .default,
     cursor: struct {
         row: u16 = 0,
@@ -229,7 +318,14 @@ pub fn setHostEnvVar(self: *Terminal, allocator: std.mem.Allocator, key: []const
     self.checkEnvironmentOverrides();
 }
 
-pub fn resetState(self: *Terminal, tty: anytype) !void {
+pub fn adoptHostEnvironment(self: *Terminal, environment: std.process.Environ.Map) void {
+    std.debug.assert(self.host_env_map == null and self.opts.env_map == null);
+    self.host_env_map = environment;
+    self.opts.env_map = &self.host_env_map.?;
+    self.checkEnvironmentOverrides();
+}
+
+pub fn resetInputModes(self: *Terminal, tty: anytype) !void {
     try tty.writeAll(ansi.ANSI.showCursor);
     try tty.writeAll(ansi.ANSI.reset);
     try tty.writeAll(ansi.ANSI.resetMousePointer);
@@ -254,28 +350,22 @@ pub fn resetState(self: *Terminal, tty: anytype) !void {
     if (self.state.focus_tracking) {
         try self.setFocusTracking(tty, false);
     }
+}
 
-    if (self.state.alt_screen) {
-        try self.exitAltScreen(tty);
-    } else {
-        switch (builtin.os.tag) {
-            .windows => {
-                try tty.writeByte('\r');
-                var i: u16 = 0;
-                while (i < self.state.cursor.row) : (i += 1) {
-                    try tty.writeAll(ansi.ANSI.reverseIndex);
-                }
-                try tty.writeAll(ansi.ANSI.eraseBelowCursor);
-            },
-            else => {},
-        }
-    }
-
+pub fn resetOutputModes(self: *Terminal, tty: anytype) !void {
     if (self.state.color_scheme_updates) {
         try self.setColorSchemeUpdates(tty, false);
     }
 
-    self.setTerminalTitle(tty, "");
+    // The DECRPM reply describes the terminal before setup. Put a mode it can change (not 3 or 4,
+    // permanent) back as it was: set for 1, reset otherwise.
+    const before = self.mode_2027 == 1;
+    if ((self.mode_2027 orelse 0) < 3 and self.state.unicode != before) {
+        try tty.writeAll(if (before) ansi.ANSI.unicodeSet else ansi.ANSI.unicodeReset);
+    }
+    self.state.unicode = false;
+
+    try ansi.ANSI.setTerminalTitleOutput(tty, "");
 
     // OSC 111 is intentionally disabled for now. In Ghostty, sending the
     // reset alone is enough to poison later OSC 11 background reporting for
@@ -296,10 +386,6 @@ pub fn exitAltScreen(self: *Terminal, tty: anytype) !void {
 
 pub fn queryTerminalSend(self: *Terminal, tty: anytype) !void {
     self.checkEnvironmentOverrides();
-    self.unicode_wide_locked = self.caps.unicode == .unicode_wide;
-    self.graphics_query_pending = !self.skip_graphics_query;
-    self.sixel_query_pending = !self.skip_graphics_query;
-    self.capability_queries_pending = false;
     self.startup_cursor_query_pending = true;
     self.startup_cursor_query_captured = false;
 
@@ -311,100 +397,54 @@ pub fn queryTerminalSend(self: *Terminal, tty: anytype) !void {
     try self.queryThemeColors(tty);
     self.state.theme_queries_sent = true;
 
-    // Send xtversion first (doesn't need DCS wrapping - used for tmux detection)
-    try tty.writeAll(ansi.ANSI.xtversion ++
-        ansi.ANSI.hideCursor ++
-        ansi.ANSI.saveCursorState);
+    // Send xtversion first (used for tmux detection)
+    try tty.writeAll(ansi.ANSI.xtversion);
 
-    // Capture the current cursor position before temporary home-position queries.
+    // Capture the startup cursor position, which seeds the split scrollback.
     try tty.writeAll(ansi.ANSI.cursorPositionRequest);
 
-    if (self.isInTmux()) {
-        if (self.is_foot) {
-            try tty.writeAll(ansi.ANSI.capabilityQueriesFootIsBrokenTmux);
-        } else {
-            try tty.writeAll(ansi.ANSI.capabilityQueriesTmux);
-        }
+    // Probes are never DCS wrapped, and screen prints a DCS body as text. tmux
+    // answers the probes it implements and drops the rest; passthrough replies
+    // are not routed back to the pane that asked.
+    if (!self.insideScreen()) try tty.writeAll(ansi.ANSI.xtgettcapMs);
+    if (self.is_foot) {
+        try tty.writeAll(ansi.ANSI.capabilityQueriesFootIsBroken);
     } else {
-        if (self.is_foot) {
-            try tty.writeAll(ansi.ANSI.capabilityQueriesFootIsBroken);
-        } else {
-            try tty.writeAll(ansi.ANSI.capabilityQueries);
-        }
-        self.capability_queries_pending = true;
+        try tty.writeAll(ansi.ANSI.capabilityQueries);
+        if (!self.caps.rgb and !self.consoleTruecolor() and !self.insideScreen()) try tty.writeAll(ansi.ANSI.xtgettcapTruecolor);
     }
+    // Each setup starts a new queue with its startup query.
+    self.state.kitty_query_count = 0;
+    self.recordKittyQuery();
 
-    if (!self.skip_graphics_query) {
-        if (self.isInTmux()) {
-            try tty.writeAll(ansi.ANSI.kittyGraphicsQueryTmux);
-            try tty.writeAll(ansi.ANSI.primaryDeviceAttrsTmux);
-        } else {
-            try tty.writeAll(ansi.ANSI.kittyGraphicsQuery);
-            try tty.writeAll(ansi.ANSI.primaryDeviceAttrs);
-        }
-    }
+    // Inside tmux, graphics replies cannot describe the passthrough endpoint.
+    if (!self.skip_graphics_query and !self.isInTmux() and !self.remoteTmuxHint()) try tty.writeAll(ansi.ANSI.kittyGraphicsQuery);
+    // Its reply settles the 2026 decision and Sixel; sentinel mode sends it at the end of setup instead.
+    if (!self.reply_sentinel) try tty.writeAll(ansi.ANSI.primaryDeviceAttrs);
+    // Last: ConEmu holds a write's final `ESC \` and then skips two bytes of the next write, the `ESC [` of `?1049h`.
+    try tty.writeAll(ansi.ANSI.hideCursor);
 
-    if (!self.skip_explicit_width_query) {
-        self.explicit_width_probe_reports_pending = 2;
-        try tty.writeAll(ansi.ANSI.home ++
-            ansi.ANSI.explicitWidthQuery ++
-            ansi.ANSI.cursorPositionRequest ++
-            ansi.ANSI.home ++
-            ansi.ANSI.scaledTextQuery ++
-            ansi.ANSI.cursorPositionRequest);
-    } else {
-        self.explicit_width_probe_reports_pending = 0;
-    }
-
-    try tty.writeAll(ansi.ANSI.restoreCursorState);
+    // Only queryExplicitWidth's own reports count; a key between packets is not one.
+    self.explicit_width_probe_reports_pending = 0;
 }
 
-pub fn sendPendingQueries(self: *Terminal, tty: anytype) !bool {
-    var sent = false;
-    const is_tmux = self.isInTmux();
+/// Draws OSC 66 probes: call only on the alternate screen just entered; it saves its own cursor, not another app's.
+/// They run on row 2 (the 2-row `s=2` cell needs row 3), so no reply equals a modified F3 key (`CSI 1;m R`).
+pub fn queryExplicitWidth(self: *Terminal, tty: anytype) !void {
+    if (self.skip_explicit_width_query) return;
+    self.explicit_width_probe_reports_pending = 2;
+    const row_two = "\x1b[2H";
+    try tty.writeAll(ansi.ANSI.saveCursorState ++ row_two ++ ansi.ANSI.explicitWidthQuery ++ ansi.ANSI.cursorPositionRequest ++
+        row_two ++ ansi.ANSI.scaledTextQuery ++ ansi.ANSI.cursorPositionRequest ++ ansi.ANSI.restoreCursorState);
+}
 
-    // Initial probes were already sent using environment-derived multiplexer
-    // state. Only XTVERSION can justify a differently wrapped retry.
-    if (!self.term_info.from_xtversion) return false;
-
-    // Re-send capability queries DCS wrapped if tmux detected via xtversion
-    // Only needed if we got xtversion response indicating tmux
-    if (self.capability_queries_pending) {
-        if (self.term_info.from_xtversion and is_tmux) {
-            try tty.writeAll(ansi.ANSI.capabilityQueriesTmux);
-            sent = true;
-        }
-        // Clear pending flag regardless - non-tmux terminals already received unwrapped queries
-        self.capability_queries_pending = false;
-    }
-
-    if (self.graphics_query_pending and !self.skip_graphics_query) {
-        if (is_tmux) {
-            try tty.writeAll(ansi.ANSI.kittyGraphicsQueryTmux);
-            sent = true;
-        }
-        self.graphics_query_pending = false;
-    }
-
-    if (self.sixel_query_pending and !self.skip_graphics_query) {
-        if (is_tmux) {
-            try tty.writeAll(ansi.ANSI.primaryDeviceAttrsTmux);
-            sent = true;
-        }
-        self.sixel_query_pending = false;
-    }
-
-    return sent;
+/// ConPTY draws 24-bit color, but a remote app's output never reaches this process's console.
+fn consoleTruecolor(self: *const Terminal) bool {
+    return builtin.os.tag == .windows and self.opts.remote_mode != .remote;
 }
 
 pub fn enableDetectedFeatures(self: *Terminal, tty: anytype, use_kitty_keyboard: bool) !void {
-    if (builtin.os.tag == .windows) {
-        // Windows-specific defaults for ConPTY
-        self.caps.rgb = true;
-        self.caps.ansi256 = true;
-        self.caps.bracketed_paste = true;
-    }
-
+    if (self.consoleTruecolor()) self.caps.rgb = true;
     self.checkEnvironmentOverrides();
 
     if (!self.state.modify_other_keys and !self.state.kitty_keyboard) {
@@ -418,8 +458,11 @@ pub fn enableDetectedFeatures(self: *Terminal, tty: anytype, use_kitty_keyboard:
         try self.setKittyKeyboard(tty, true, self.opts.kitty_keyboard_flags);
     }
 
-    if ((self.caps.unicode == .unicode or self.caps.unicode == .unicode_wide) and !self.caps.explicit_width) {
-        try tty.writeAll(ansi.ANSI.unicodeSet);
+    // A reply can arrive after setup enabled mode 2027 and switch the width method away from it.
+    const unicode = (self.caps.unicode == .unicode or self.caps.unicode == .unicode_wide) and !self.caps.explicit_width;
+    if (unicode != self.state.unicode) {
+        try tty.writeAll(if (unicode) ansi.ANSI.unicodeSet else ansi.ANSI.unicodeReset);
+        self.state.unicode = unicode;
     }
 
     if (self.caps.bracketed_paste) {
@@ -564,18 +607,18 @@ fn detectNotificationProtocol(value: []const u8) ?NotificationProtocol {
         std.ascii.findIgnoreCase(value, "urxvt") != null or
         std.ascii.findIgnoreCase(value, "rxvt") != null or
         std.ascii.findIgnoreCase(value, "windows terminal") != null or
-        std.ascii.findIgnoreCase(value, "windows_terminal") != null)
+        std.ascii.findIgnoreCase(value, "windows_terminal") != null or
+        std.ascii.findIgnoreCase(value, "terminology") != null)
     {
         return .osc777;
     }
 
-    // OSC 9 is the iTerm2 notification sequence. ConEmu also uses OSC 9 for
-    // multiple extensions, so use it only for terminal families with documented
-    // notification support rather than as a generic fallback.
+    // OSC 9 is the iTerm2 notification sequence. ConEmu reads every OSC 9 as
+    // one of its subcommands and shows no notification, so use it only for
+    // terminal families with documented notification support.
     if (std.ascii.findIgnoreCase(value, "iterm") != null or
         std.ascii.findIgnoreCase(value, "Apple_Terminal") != null or
-        std.ascii.findIgnoreCase(value, "Terminal.app") != null or
-        std.ascii.findIgnoreCase(value, "conemu") != null)
+        std.ascii.findIgnoreCase(value, "Terminal.app") != null)
     {
         return .osc9;
     }
@@ -654,7 +697,19 @@ fn parseOsc99NotificationQuery(self: *Terminal, response: []const u8) void {
     }
 }
 
-fn checkEnvironmentOverrides(self: *Terminal) void {
+// A supporting terminal replies `OSC 7501 ; ? ST`, optionally followed by
+// `:states=...:kinds=...`. Whitespace around the `?` is allowed.
+fn parseProgramStatusReply(self: *Terminal, response: []const u8) void {
+    const prefix = "\x1b]7501;";
+    const start = (std.mem.find(u8, response, prefix) orelse return) + prefix.len;
+    const payload = response[start .. start + findOscTerminator(response[start..])];
+    const first = payload[0 .. std.mem.findScalar(u8, payload, ':') orelse payload.len];
+    if (std.mem.eql(u8, std.mem.trim(u8, first, " "), "?")) self.caps.program_status = true;
+}
+
+pub fn checkEnvironmentOverrides(self: *Terminal) void {
+    defer self.caps.unicode = self.selectWidthMethod();
+    defer self.caps.ansi256 = self.caps.ansi256 or self.caps.rgb;
     if (self.isXtversionTmux()) {
         self.multiplexer = .tmux;
     } else if (self.isXtversionZellij()) {
@@ -669,14 +724,10 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
     self.graphics_enabled = true;
     self.image_protocol = .auto;
     self.skip_explicit_width_query = false;
+    self.hyperlinks_override = null;
 
     // Always just try to enable bracketed paste, even if it was reported as not supported
     self.caps.bracketed_paste = true;
-
-    if (self.caps.rgb) {
-        self.caps.ansi256 = true;
-        self.caps.hyperlinks = true;
-    }
 
     if (self.opts.remote_mode == .remote) {
         self.remote = true;
@@ -693,38 +744,45 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
         self.caps.remote = self.remote;
     }
 
-    const env_is_forwarded = if (self.host_env_map) |*host_env_map| env_map == host_env_map else false;
-    self.applyKnownUnicodeWidthIdentity();
-    if (self.opts.remote_mode == .auto and self.remote and env_is_forwarded) {
-        return;
+    // Unlike the identity keys below, color depth describes the endpoint in every mode:
+    // sshd takes TERM from the client's PTY request, and COLORTERM comes from the client or the session itself.
+    if (env_map.get("TERM")) |term| {
+        if (std.ascii.findIgnoreCase(term, "256color") != null) {
+            self.caps.ansi256 = true;
+        }
     }
-
+    if (self.insideScreen()) {
+        // Screen drops 24-bit colors unless its `truecolor` setting is on, and an inherited COLORTERM cannot tell.
+        self.caps.rgb = false;
+        self.caps.ansi256 = true;
+    } else if (env_map.get("COLORTERM")) |colorterm| {
+        if (std.mem.eql(u8, colorterm, "truecolor") or std.mem.eql(u8, colorterm, "24bit")) self.caps.rgb = true;
+    }
+    // The explicit override, for screen with `truecolor on` or a terminal that answers no query.
+    const force_truecolor = env_map.get("OPENTUI_FORCE_TRUECOLOR") orelse "";
+    if (std.mem.eql(u8, force_truecolor, "1") or std.mem.eql(u8, force_truecolor, "true")) self.caps.rgb = true;
+    // A remote client's environment names only GNU screen, which answers no query: TERM forwarded by ssh, or STY.
+    const remote_env = self.identityEnv() == null;
     if (!self.term_info.from_xtversion) {
-        if (env_map.get("TMUX")) |_| {
+        if (!remote_env and env_map.get("TMUX") != null) {
             self.multiplexer = .tmux;
-            self.caps.unicode = .wcwidth;
             self.caps.explicit_cursor_positioning = true;
-        } else if (env_map.get("ZELLIJ") != null or env_map.get("ZELLIJ_SESSION_NAME") != null or env_map.get("ZELLIJ_PANE_ID") != null) {
+        } else if (!remote_env and (env_map.get("ZELLIJ") != null or env_map.get("ZELLIJ_SESSION_NAME") != null or env_map.get("ZELLIJ_PANE_ID") != null)) {
             self.multiplexer = .zellij;
             if (self.term_info.name_len == 0) {
                 const name = "Zellij";
                 @memcpy(self.term_info.name[0..name.len], name);
                 self.term_info.name_len = name.len;
             }
-        } else if (env_map.get("STY") != null) {
+        } else if (self.insideScreen()) {
             self.multiplexer = .screen;
             self.skip_graphics_query = true;
-            self.caps.unicode = .wcwidth;
             self.caps.explicit_cursor_positioning = true;
-        } else if (env_map.get("TERM")) |term| {
+            self.caps.osc52 = true;
+        } else if (!remote_env) {
+            const term = env_map.get("TERM") orelse "";
             if (std.mem.startsWith(u8, term, "tmux")) {
                 self.multiplexer = .tmux;
-                self.caps.unicode = .wcwidth;
-                self.caps.explicit_cursor_positioning = true;
-            } else if (std.mem.startsWith(u8, term, "screen")) {
-                self.multiplexer = .screen;
-                self.skip_graphics_query = true;
-                self.caps.unicode = .wcwidth;
                 self.caps.explicit_cursor_positioning = true;
             }
             if (std.mem.find(u8, term, "alacritty") != null) {
@@ -732,11 +790,9 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
             }
         }
     }
+    if (remote_env) return;
 
     if (env_map.get("TERM")) |term| {
-        if (std.ascii.findIgnoreCase(term, "256color") != null) {
-            self.caps.ansi256 = true;
-        }
         self.applyNotificationHeuristic(term);
         self.is_foot = self.is_foot or std.ascii.findIgnoreCase(term, "foot") != null;
     }
@@ -782,7 +838,6 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
 
             if (!self.isInZellij() and std.mem.eql(u8, prog, "tmux")) {
                 self.multiplexer = .tmux;
-                self.caps.unicode = .wcwidth;
                 self.caps.explicit_cursor_positioning = true;
             }
 
@@ -795,15 +850,10 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
                     self.term_info.version_len = ver_len;
                 }
             }
-        }
 
-        if (env_map.get("TERM_PROGRAM")) |prog| {
             if (std.mem.eql(u8, prog, "vscode")) {
                 self.caps.kitty_keyboard = false;
                 self.caps.kitty_graphics = false;
-                self.caps.unicode = .unicode;
-            } else if (std.mem.eql(u8, prog, "Apple_Terminal")) {
-                self.caps.unicode = .wcwidth;
             } else if (std.mem.eql(u8, prog, "Alacritty")) {
                 self.caps.explicit_cursor_positioning = true;
             }
@@ -819,18 +869,8 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
         }
     }
 
-    if (env_map.get("COLORTERM")) |colorterm| {
-        if (std.mem.eql(u8, colorterm, "truecolor") or
-            std.mem.eql(u8, colorterm, "24bit"))
-        {
-            self.caps.rgb = true;
-            self.caps.ansi256 = true;
-        }
-    }
-
     if (env_map.get("WT_SESSION") != null) {
-        self.caps.rgb = true;
-        self.caps.ansi256 = true;
+        if (!self.insideScreen()) self.caps.rgb = true;
         self.setNotificationProtocol(.osc777, .heuristic);
     }
 
@@ -845,28 +885,9 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
 
     self.enforceNotificationProtocolForMultiplexer();
 
-    if (!self.term_info.from_xtversion) {
-        if (env_map.get("TERMUX_VERSION")) |_| {
-            self.caps.unicode = .wcwidth;
-        }
-
-        if (env_map.get("VHS_RECORD")) |_| {
-            self.caps.unicode = .wcwidth;
-            self.caps.kitty_keyboard = false;
-            self.caps.kitty_graphics = false;
-        }
-    }
-
-    self.applyKnownUnicodeWidthIdentity();
-
-    if (env_map.get("OPENTUI_FORCE_WCWIDTH")) |_| {
-        self.caps.unicode = .wcwidth;
-    }
-    if (env_map.get("OPENTUI_FORCE_UNICODE")) |_| {
-        self.caps.unicode = .unicode;
-    }
-    if (env_map.get("OPENTUI_FORCE_NOZWJ")) |_| {
-        self.caps.unicode = .no_zwj;
+    if (!self.term_info.from_xtversion and env_map.get("VHS_RECORD") != null) {
+        self.caps.kitty_keyboard = false;
+        self.caps.kitty_graphics = false;
     }
 
     if (env_map.get("OPENTUI_FORCE_EXPLICIT_WIDTH")) |val| {
@@ -878,6 +899,12 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
         }
     }
 
+    // Multiplexed panes inherit TERM, TERM_PROGRAM, and VTE_VERSION from the outer terminal.
+    if ((self.is_foot or self.host_env_hyperlinks) and self.multiplexer != .none) {
+        self.caps.hyperlinks = false;
+        self.host_env_hyperlinks = false;
+    }
+
     if (!self.caps.hyperlinks and self.term_info.from_xtversion) {
         if (isHyperlinkTerm(self.getTerminalName())) {
             self.caps.hyperlinks = true;
@@ -886,22 +913,24 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
 
     if (!self.caps.hyperlinks and !self.term_info.from_xtversion) {
         if (env_map.get("TERM")) |term| {
-            if (isHyperlinkTerm(term)) {
+            if (isHyperlinkTerm(term) and (!self.is_foot or self.multiplexer == .none)) {
                 self.caps.hyperlinks = true;
             }
         }
     }
 
-    if (!self.caps.hyperlinks and !self.term_info.from_xtversion) {
-        const is_wsl = env_map.get("WSL_DISTRO_NAME") != null or env_map.get("WSL_INTEROP") != null;
-        const has_wt_session = env_map.get("WT_SESSION") != null;
-        if (is_wsl and has_wt_session) {
-            if (env_map.get("TERM")) |term| {
-                if (std.mem.startsWith(u8, term, "xterm")) {
-                    self.caps.hyperlinks = true;
-                }
-            }
+    if (!self.caps.hyperlinks and !self.term_info.from_xtversion and self.multiplexer == .none) {
+        if (isHyperlinkHostEnv(env_map)) {
+            self.caps.hyperlinks = true;
+            self.host_env_hyperlinks = true;
         }
+    }
+
+    if (env_map.get("FORCE_HYPERLINK")) |value| {
+        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
+    }
+    if (self.hyperlinks_override) |enabled| {
+        self.caps.hyperlinks = enabled;
     }
 
     if (!self.caps.osc52 and !self.term_info.from_xtversion) {
@@ -909,7 +938,7 @@ fn checkEnvironmentOverrides(self: *Terminal) void {
             self.caps.osc52 = true;
         }
 
-        if (!self.caps.osc52 and (self.isInTmux() or self.isInScreen() or env_map.get("STY") != null)) {
+        if (!self.caps.osc52 and (self.isInTmux() or env_map.get("STY") != null)) {
             self.caps.osc52 = true;
         }
 
@@ -957,7 +986,7 @@ pub fn setMouseMode(self: *Terminal, tty: anytype, enable: bool, enable_movement
     if (enable) {
         self.state.mouse = true;
         self.state.mouse_movement = enable_movement;
-        // Arms the shutdown cleanup path so resetState() will still emit mouse
+        // Arms the shutdown cleanup path so resetInputModes() will still emit mouse
         // disable sequences even if a later best-effort disable silently fails.
         self.state.mouse_was_enabled = true;
         if (!enable_movement) {
@@ -999,20 +1028,45 @@ pub fn setFocusTracking(self: *Terminal, tty: anytype, enable: bool) !void {
     self.state.focus_tracking = enable;
 }
 
+/// Every push and pop goes through here, so each one starts a generation.
 pub fn setKittyKeyboard(self: *Terminal, tty: anytype, enable: bool, flags: u8) !void {
-    if (enable) {
-        if (!self.state.kitty_keyboard) {
-            try tty.print(ansi.ANSI.csiUPush, .{flags});
-            self.state.kitty_keyboard = true;
-            self.state.kitty_keyboard_flags = flags;
-        }
-    } else {
-        if (self.state.kitty_keyboard) {
-            try tty.writeAll(ansi.ANSI.csiUPop);
-            self.state.kitty_keyboard = false;
-            self.state.kitty_keyboard_flags = 0;
-        }
-    }
+    if (enable == self.state.kitty_keyboard) return;
+    if (enable) try tty.print(ansi.ANSI.csiUPush, .{flags}) else try tty.writeAll(ansi.ANSI.csiUPop);
+    self.state.kitty_keyboard = enable;
+    self.state.kitty_keyboard_flags = if (enable) flags else 0;
+    self.state.kitty_generation +%= 1;
+    self.state.kitty_confirmed = false;
+    // Without the sentinel the host's parser does not hold split replies, so it must see no new reply. A full queue
+    // means replies stopped; the push then stays unconfirmed.
+    if (!enable or !self.reply_sentinel or self.state.kitty_query_count == kitty_queries_max) return;
+    try tty.writeAll(ansi.ANSI.csiUQuery);
+    self.recordKittyQuery();
+}
+
+/// Whether the current push's own query is unanswered, so its reply may still come.
+pub fn kittyQueryOutstanding(self: *const Terminal) bool {
+    const count = self.state.kitty_query_count;
+    return self.reply_sentinel and self.state.kitty_keyboard and count != 0 and
+        self.state.kitty_queries[count - 1] == self.state.kitty_generation;
+}
+
+fn recordKittyQuery(self: *Terminal) void {
+    const count = self.state.kitty_query_count;
+    std.debug.assert(count < kitty_queries_max);
+    self.state.kitty_queries[count] = self.state.kitty_generation;
+    self.state.kitty_query_count = count + 1;
+}
+
+/// A `CSI ? flags u` reply answers the oldest query; it confirms only a query of the current push.
+fn answerKittyQuery(self: *Terminal, flags: u32) void {
+    const count = self.state.kitty_query_count;
+    if (count == 0) return;
+    const generation = self.state.kitty_queries[0];
+    std.mem.copyForwards(u32, self.state.kitty_queries[0 .. count - 1], self.state.kitty_queries[1..count]);
+    self.state.kitty_query_count = count - 1;
+    if (generation != self.state.kitty_generation) return;
+    if (self.state.kitty_keyboard_flags & kitty_escape_flags == 0 or flags & kitty_escape_flags == 0) return;
+    self.state.kitty_confirmed = true;
 }
 
 pub fn setModifyOtherKeys(self: *Terminal, tty: anytype, enable: bool) !void {
@@ -1077,8 +1131,9 @@ pub fn restoreTerminalModes(self: *Terminal, tty: anytype) !void {
     // Pop stale entry then re-push kitty keyboard protocol to avoid stack growth.
     // Both sequences are in the same write buffer so the terminal processes them atomically.
     if (self.state.kitty_keyboard) {
-        try tty.writeAll(ansi.ANSI.csiUPop);
-        try tty.print(ansi.ANSI.csiUPush, .{self.state.kitty_keyboard_flags});
+        const flags = self.state.kitty_keyboard_flags;
+        try self.setKittyKeyboard(tty, false, 0);
+        try self.setKittyKeyboard(tty, true, flags);
     }
 
     // Re-enable modifyOtherKeys if active
@@ -1114,27 +1169,29 @@ fn parseKittyGraphicsResponse(self: *Terminal, response: []const u8) void {
     }
 }
 
-fn parseSixelDeviceAttributes(self: *Terminal, response: []const u8) void {
-    if (!self.graphics_enabled) return;
+/// Returns whether the response holds a DA1 reply.
+fn parseSixelDeviceAttributes(self: *Terminal, response: []const u8) bool {
+    // With the graphics query skipped, DA1 answers only the sentinel. Inside tmux the caller clears Sixel.
+    const graphics = self.graphics_enabled and !self.skip_graphics_query;
+    var found = false;
     var offset: usize = 0;
     while (std.mem.findPos(u8, response, offset, "\x1b[?")) |start| {
         var end = start + 3;
         while (end < response.len and (std.ascii.isDigit(response[end]) or response[end] == ';')) : (end += 1) {}
-        if (end >= response.len) return;
-        if (response[end] != 'c') {
-            offset = end + 1;
-            continue;
-        }
+        if (end >= response.len) return found;
+        offset = end + 1;
+        if (response[end] != 'c') continue;
+        found = true;
+        if (!graphics) continue;
         var params = std.mem.splitScalar(u8, response[start + 3 .. end], ';');
         while (params.next()) |param| {
             if (std.mem.eql(u8, param, "4")) {
                 self.sixel_queried = true;
                 self.caps.sixel = true;
-                return;
             }
         }
-        offset = end + 1;
     }
+    return found;
 }
 
 fn semanticVersionAtLeast(version: []const u8, required_major: u32, required_minor: u32) bool {
@@ -1218,40 +1275,111 @@ fn applyKnownGraphicsIdentity(self: *Terminal) void {
     }
 }
 
-fn applyKnownUnicodeWidthIdentity(self: *Terminal) void {
-    if (self.unicode_wide_locked) |enabled| {
-        if (enabled) {
-            self.caps.unicode = .unicode_wide;
-        }
-        return;
-    }
+/// What a terminal's identity says about its widths, before or beside its DECRPM 2027 reply.
+const WidthIdentity = enum { unknown, wcwidth, graphemes, ghostty };
 
-    if (self.caps.unicode == .unicode_wide) {
-        self.caps.unicode = .unicode;
+/// Chooses the width method from the strongest evidence: an OPENTUI_FORCE_* variable (applied over
+/// SSH too: it configures the app, not the terminal), the multiplexer that draws the cells, the
+/// DECRPM 2027 reply, then the terminal's identity.
+fn selectWidthMethod(self: *Terminal) WidthMethod {
+    if (self.opts.env_map) |env| {
+        if (env.get("OPENTUI_FORCE_NOZWJ") != null) return .no_zwj;
+        if (env.get("OPENTUI_FORCE_UNICODE") != null) return .unicode;
+        if (env.get("OPENTUI_FORCE_WCWIDTH") != null) return .wcwidth;
     }
-    if (self.remote or self.multiplexer != .none) return;
-    const env_map = self.opts.env_map orelse return;
-    const term_program = env_map.get("TERM_PROGRAM") orelse return;
-    if (!std.ascii.eqlIgnoreCase(term_program, "ghostty")) return;
-    const version = env_map.get("TERM_PROGRAM_VERSION") orelse return;
-    if (!ghosttyWideGraphemeWidths(version)) return;
-    if (self.term_info.from_xtversion and !std.ascii.eqlIgnoreCase(self.getTerminalName(), "ghostty")) return;
-    self.caps.unicode = .unicode_wide;
+    const env_map = self.identityEnv();
+    // TMUX and TERM_PROGRAM=tmux are inherited by terminals and multiplexers started inside tmux. tmux
+    // answers XTVERSION before DECRPM 2027, so a 2027 reply without it comes from another terminal, and
+    // an inner screen or Zellij answers neither.
+    const env_tmux_inner = if (env_map) |env| env.get("STY") != null or env.get("ZELLIJ") != null else false;
+    switch (self.multiplexer) {
+        .none => {},
+        .tmux => if (self.term_info.from_xtversion or self.mode_2027 == null) {
+            const graphemes = std.mem.eql(u8, self.getTerminalName(), "tmux") and tmuxGraphemes(self.getTerminalVersion());
+            return if (graphemes and (self.term_info.from_xtversion or !env_tmux_inner)) .unicode else .wcwidth;
+        },
+        else => return .wcwidth,
+    }
+    const identity: WidthIdentity = if (self.term_info.from_xtversion)
+        xtversionWidthIdentity(self.getTerminalName(), self.getTerminalVersion())
+    else if (env_map) |env| self.envWidthIdentity(env) else .unknown;
+    const mode = self.mode_2027 orelse return switch (identity) {
+        .unknown, .graphemes => .unicode,
+        .wcwidth => .wcwidth,
+        .ghostty => .unicode_wide,
+    };
+    // kitty and iTerm2 cluster graphemes without mode 2027; other terminals that lack it draw code points.
+    if ((mode == 0 or mode == 4) and identity != .graphemes) return .wcwidth;
+    return if (identity == .ghostty) .unicode_wide else .unicode;
+}
+
+/// The environment that may describe the terminal: not a remote client's forwarded map in auto mode.
+fn identityEnv(self: *const Terminal) ?*const std.process.Environ.Map {
+    const env_map = self.opts.env_map orelse return null;
+    const forwarded = if (self.host_env_map) |*host_env_map| env_map == host_env_map else false;
+    if (self.opts.remote_mode == .auto and self.remote and forwarded) return null;
+    return env_map;
+}
+
+/// A remote client's TMUX (a tmux server started from an ssh login) or tmux TERM (ssh from a client tmux):
+/// tmux shows an unwrapped graphics query as its pane title, and its XTVERSION reply comes after the startup
+/// batch. The hint only holds that query back; like the other identity keys, it does not name the multiplexer.
+fn remoteTmuxHint(self: *const Terminal) bool {
+    if (self.identityEnv() != null) return false;
+    const env = self.opts.env_map orelse return false;
+    const tmux: []const u8 = env.get("TMUX") orelse "";
+    return tmux.len > 0 or std.mem.startsWith(u8, env.get("TERM") orelse "", "tmux");
+}
+
+/// TERM comes from the innermost terminal. TERM_PROGRAM can be inherited from the terminal that
+/// started it, so it counts only when TERM does not name another terminal.
+fn envWidthIdentity(self: *const Terminal, env: *const std.process.Environ.Map) WidthIdentity {
+    if (env.get("TERMUX_VERSION") != null or env.get("VHS_RECORD") != null) return .wcwidth;
+    const term = env.get("TERM") orelse "";
+    if (std.mem.startsWith(u8, term, "xterm-kitty")) return .graphemes;
+    if (std.mem.startsWith(u8, term, "alacritty") or std.mem.startsWith(u8, term, "rxvt")) return .wcwidth;
+    if (term.len != 0 and !std.mem.startsWith(u8, term, "xterm")) return .unknown;
+    const program = env.get("TERM_PROGRAM") orelse "";
+    if (std.ascii.eqlIgnoreCase(program, "ghostty") and !self.remote and ghosttyWideGraphemeWidths(env.get("TERM_PROGRAM_VERSION") orelse "")) return .ghostty;
+    if (std.mem.eql(u8, program, "vscode") or std.mem.eql(u8, program, "Apple_Terminal")) return .wcwidth;
+    if (program.len != 0 or env.get("KONSOLE_VERSION") != null) return .unknown;
+    if (env.get("VTE_VERSION") != null or env.get("XTERM_VERSION") != null or env.get("ALACRITTY_SOCKET") != null or env.get("ALACRITTY_LOG") != null) return .wcwidth;
+    return .unknown;
+}
+
+fn xtversionWidthIdentity(name: []const u8, version: []const u8) WidthIdentity {
+    if (std.ascii.eqlIgnoreCase(name, "libghostty") or (std.ascii.eqlIgnoreCase(name, "ghostty") and ghosttyWideGraphemeWidths(version))) return .ghostty;
+    if (std.ascii.eqlIgnoreCase(name, "kitty") or std.ascii.eqlIgnoreCase(name, "iTerm2")) return .graphemes;
+    if (std.ascii.eqlIgnoreCase(name, "XTerm") or std.ascii.eqlIgnoreCase(name, "VTE") or std.ascii.eqlIgnoreCase(name, "xterm.js")) return .wcwidth;
+    return .unknown;
+}
+
+/// tmux 3.6 draws VS16, keycap, ZWJ and emoji modifier sequences as one cluster. Accepts "3.6",
+/// "3.6a", "3.6-rc" and "next-3.8"; not "openbsd-7.8".
+fn tmuxGraphemes(version: []const u8) bool {
+    const release = if (std.mem.startsWith(u8, version, "next-")) version["next-".len..] else version;
+    const dot = std.mem.findScalar(u8, release, '.') orelse return false;
+    const major = std.fmt.parseInt(u32, release[0..dot], 10) catch return false;
+    const minor_text = release[dot + 1 ..];
+    const minor = std.fmt.parseInt(u32, minor_text[0 .. std.mem.findNone(u8, minor_text, "0123456789") orelse minor_text.len], 10) catch return false;
+    return major > 3 or (major == 3 and minor >= 6);
 }
 
 pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     self.parseOsc99NotificationQuery(response);
     self.parseItermCapabilities(response);
-    self.parseXtgettcapMs(response);
+    self.parseProgramStatusReply(response);
+    const truecolor_reply = self.parseXtgettcap(response);
     self.parseKittyGraphicsResponse(response);
-    self.parseSixelDeviceAttributes(response);
+    const device_attributes = self.parseSixelDeviceAttributes(response);
 
     // DECRPM responses
     if (std.mem.find(u8, response, "1016;2$y")) |_| {
         self.caps.sgr_pixels = true;
     }
-    if (std.mem.find(u8, response, "2027;2$y")) |_| {
-        self.caps.unicode = .unicode;
+    if (std.mem.find(u8, response, "?2027;")) |start| {
+        const reply = response[start + "?2027;".len ..];
+        if (reply.len >= 3 and reply[0] >= '0' and reply[0] <= '4' and std.mem.eql(u8, reply[1..3], "$y")) self.mode_2027 = reply[0] - '0';
     }
     if (std.mem.find(u8, response, "2031;1$y") != null or std.mem.find(u8, response, "2031;2$y") != null) {
         self.caps.color_scheme_updates = true;
@@ -1303,19 +1431,30 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
             self.setCursorPosition(col, row, self.state.cursor.visible);
             self.startup_cursor_query_captured = true;
             self.startup_cursor_query_pending = false;
-        } else if (self.explicit_width_probe_reports_pending > 0) {
+        } else if (self.explicit_width_probe_reports_pending > 0 and row == 2 and col <= 3) {
+            // A probe reply is on row 2, columns 1 to 3; a key or a repeated report forwarded as a reply is skipped.
             const probe_index = 2 - self.explicit_width_probe_reports_pending;
             self.explicit_width_probe_reports_pending -= 1;
+            // Terminals answer in order, and the probes follow the capability queries.
+            self.sync_reply_settled = true;
 
-            if (row == 1 and probe_index == 0 and col == 2) {
+            // A terminal that draws `w=1` (column 2) also moves for `s=2`: kitty to column 3, foot to 2. Deciding on
+            // the pair keeps a stray column-2 report, such as a repeated startup report, from passing alone.
+            if (probe_index == 0) self.explicit_width_probe_first_column = col;
+            if (probe_index == 1 and self.explicit_width_probe_first_column == 2 and col >= 2) {
                 self.caps.explicit_width = true;
-            } else if (row == 1 and probe_index == 1 and col == 3) {
-                self.caps.explicit_width = true;
-                self.caps.scaled_text = true;
+                self.caps.scaled_text = col == 3;
             }
         }
 
         scan_pos = pos + 1;
+    }
+    // Every DA1 query follows the 2026 query, so its reply settles the synchronized-output decision.
+    if (device_attributes) self.sync_reply_settled = true;
+    // The sentinel's reply follows every startup cursor report, so none is still coming.
+    if (device_attributes and self.reply_sentinel) {
+        self.startup_cursor_query_pending = false;
+        self.explicit_width_probe_reports_pending = 0;
     }
 
     // Parse xtversion response: ESC P > | name version ESC \
@@ -1332,34 +1471,35 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     // complete XTVERSION response determines the direct endpoint.
     if (self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "kitty")) {
         self.caps.kitty_keyboard = true;
-        self.caps.unicode = .unicode;
-        self.caps.rgb = true;
-        self.caps.ansi256 = true;
         self.caps.bracketed_paste = true;
         self.caps.hyperlinks = true;
+    }
+    // OSC 66 text sizing where setup runs no probe (the main screen): kitty since 0.40, foot since 1.21 (width only).
+    if (self.term_info.from_xtversion and !self.skip_explicit_width_query and !self.explicit_width_probed) {
+        const name = self.getTerminalName();
+        const version = self.getTerminalVersion();
+        const kitty = std.ascii.eqlIgnoreCase(name, "kitty") and semanticVersionAtLeast(version, 0, 40);
+        if (kitty or (std.ascii.eqlIgnoreCase(name, "foot") and semanticVersionAtLeast(version, 1, 21))) self.caps.explicit_width = true;
+        if (kitty) self.caps.scaled_text = true;
+    }
+    // Inside screen a reply may describe the terminal outside it, and screen drops 24-bit SGR.
+    if (!self.insideScreen() and (truecolor_reply or (self.term_info.from_xtversion and isTruecolorTerminal(self.getTerminalName())))) {
+        self.caps.rgb = true;
+        self.caps.ansi256 = true;
     }
 
     // Kitty keyboard protocol detection via CSI ? u response
     // Terminals supporting the protocol respond to CSI ? u with CSI ? <flags> u
     // Examples: \x1b[?0u (ghostty, alacritty), \x1b[?1u, etc.
-    if (std.mem.find(u8, response, "\x1b[?") != null and std.mem.find(u8, response, "u") != null) {
-        // Look for pattern \x1b[?Nu where N is 0-31
-        var i: usize = 0;
-        while (i + 4 < response.len) : (i += 1) {
-            if (response[i] == '\x1b' and i + 1 < response.len and response[i + 1] == '[' and i + 2 < response.len and response[i + 2] == '?') {
-                var num_end = i + 3;
-                while (num_end < response.len and response[num_end] >= '0' and response[num_end] <= '9') : (num_end += 1) {}
-                if (num_end > i + 3 and num_end < response.len and response[num_end] == 'u') {
-                    self.caps.kitty_keyboard = true;
-                    break;
-                }
-            }
+    var rest = response;
+    while (std.mem.find(u8, rest, "\x1b[?")) |start| {
+        rest = rest[start + 3 ..];
+        const digits = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+        if (digits != 0 and digits < rest.len and rest[digits] == 'u') {
+            self.caps.kitty_keyboard = true;
+            self.answerKittyQuery(std.fmt.parseInt(u32, rest[0..digits], 10) catch std.math.maxInt(u32));
+            break;
         }
-    }
-
-    if (std.mem.find(u8, response, "tmux")) |_| {
-        self.caps.unicode = .wcwidth;
-        self.caps.explicit_cursor_positioning = true;
     }
 
     if (std.mem.find(u8, response, "alacritty")) |_| {
@@ -1373,33 +1513,61 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     if (!self.caps.hyperlinks and isHyperlinkTerm(response)) {
         self.caps.hyperlinks = true;
     }
+    if (self.hyperlinks_override) |enabled| {
+        self.caps.hyperlinks = enabled;
+    }
+
+    self.caps.unicode = self.selectWidthMethod();
+    if (self.isInTmux()) {
+        self.caps.explicit_cursor_positioning = true;
+        // tmux has reported pane focus changes since 1.8 but answers DECRQM
+        // for mode 1004 only since 3.6.
+        self.caps.focus_tracking = true;
+
+        // Graphics replies inside tmux either have no pane ownership (Kitty
+        // passthrough) or describe tmux itself rather than the passthrough
+        // endpoint (DA/Sixel). Neither can select an outer image protocol.
+        self.kitty_graphics_queried = false;
+        self.caps.kitty_graphics = false;
+        self.sixel_queried = false;
+        self.caps.sixel = false;
+    }
 }
 
-fn parseXtgettcapMs(self: *Terminal, response: []const u8) void {
-    const prefix = "\x1bP";
+/// Applies a positive Ms reply and returns whether a positive RGB or Tc reply came. Only replies
+/// with a well-formed value count; RGB and Tc may come without one.
+fn parseXtgettcap(self: *Terminal, response: []const u8) bool {
+    const prefix = "\x1bP1+r";
+    var truecolor = false;
     var scan_pos: usize = 0;
     while (std.mem.findPos(u8, response, scan_pos, prefix)) |start| {
         const body_start = start + prefix.len;
-        const end = std.mem.findPos(u8, response, body_start, "\x1b\\") orelse return;
-        const body = response[body_start..end];
+        const end = std.mem.findPos(u8, response, body_start, "\x1b\\") orelse break;
+        const result = response[body_start..end];
         scan_pos = end + 2;
 
-        if (body.len < 6 or body[0] != '1') continue;
-        if (!std.mem.eql(u8, body[1..3], "+r")) continue;
-
-        const result = body[3..];
-        const separator = std.mem.findScalar(u8, result, '=') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(result[0..separator], "4d73")) continue;
-
-        const value = result[separator + 1 ..];
-        if (value.len == 0 or value.len % 2 != 0) continue;
+        const separator = std.mem.findScalar(u8, result, '=');
+        const name = result[0 .. separator orelse result.len];
+        const value = if (separator) |index| result[index + 1 ..] else "";
+        if ((separator != null and value.len == 0) or value.len % 2 != 0) continue;
         for (value) |byte| {
             if (!std.ascii.isHex(byte)) break;
-        } else {
+        } else if (std.ascii.eqlIgnoreCase(name, "4d73") and value.len != 0) {
             self.osc52_support = .supported;
             self.caps.osc52 = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "524742") or std.ascii.eqlIgnoreCase(name, "5463")) {
+            truecolor = true;
         }
     }
+    return truecolor;
+}
+
+/// XTVERSION names of terminals that draw 24-bit color. tmux converts 24-bit colors for its client.
+fn isTruecolorTerminal(name: []const u8) bool {
+    for ([_][]const u8{ "kitty", "ghostty", "WezTerm", "foot", "XTerm", "iTerm2", "tmux" }) |known| {
+        if (std.ascii.eqlIgnoreCase(name, known)) return true;
+    }
+    return false;
 }
 
 fn isOsc52Term(value: []const u8) bool {
@@ -1420,7 +1588,38 @@ fn isHyperlinkTerm(value: []const u8) bool {
         std.ascii.findIgnoreCase(value, "kitty") != null or
         std.ascii.findIgnoreCase(value, "wezterm") != null or
         std.ascii.findIgnoreCase(value, "alacritty") != null or
-        std.ascii.findIgnoreCase(value, "iterm") != null;
+        std.ascii.findIgnoreCase(value, "foot") != null or
+        std.ascii.findIgnoreCase(value, "iterm") != null or
+        std.ascii.findIgnoreCase(value, "xterm.js") != null or
+        std.ascii.findIgnoreCase(value, "terminology") != null or
+        std.ascii.eqlIgnoreCase(value, "rex") or
+        std.ascii.eqlIgnoreCase(value, "xterm-rex");
+}
+
+fn isHyperlinkHostEnv(env_map: *const std.process.Environ.Map) bool {
+    if (env_map.get("TERM_PROGRAM")) |program| {
+        if (std.mem.eql(u8, program, "vscode") or
+            std.mem.eql(u8, program, "zed") or
+            std.mem.eql(u8, program, "mintty")) return true;
+    }
+    // VTE releases before 0.52.2 include OSC 8 versions that can crash.
+    if (env_map.get("VTE_VERSION")) |version| {
+        const parsed = std.fmt.parseInt(u32, version, 10) catch return false;
+        return parsed >= 5202;
+    }
+    // WT_SESSION names Windows Terminal at the endpoint on any host OS, unless TERM names another terminal inside it.
+    const term = env_map.get("TERM") orelse "";
+    return env_map.get("WT_SESSION") != null and (term.len == 0 or std.mem.startsWith(u8, term, "xterm"));
+}
+
+pub fn synchronizedOutput(self: *const Terminal) bool {
+    return switch (self.synchronized_output) {
+        .always => true,
+        .never => false,
+        // A multiplexer on the app's host answers DECRQM 2026 from its own state and redraws every touched
+        // line when an update ends; between the app and a slow link that redraw costs more than partial frames.
+        .auto => !self.remote or !self.sync_reply_settled or (self.caps.sync and !self.multiplexer_on_host),
+    };
 }
 
 pub fn getCapabilities(self: *Terminal) Capabilities {
@@ -1477,72 +1676,46 @@ pub fn setKittyKeyboardFlags(self: *Terminal, flags: u8) void {
     self.opts.kitty_keyboard_flags = flags;
 }
 
-pub fn setTerminalTitle(_: *Terminal, tty: anytype, title: []const u8) void {
-    // For Windows, we might need to use different approach, but ANSI sequences work in Windows Terminal, ConPTY, etc.
-    // For other platforms, ANSI OSC sequences work reliably
-    ansi.ANSI.setTerminalTitleOutput(tty, title) catch {};
-}
-
-fn writePassthroughSequence(self: *Terminal, tty: anytype, sequence: []const u8) !void {
-    const is_tmux = self.isInTmux();
-    if (is_tmux) {
-        try tty.writeAll(ansi.ANSI.tmuxDcsStart);
-        for (sequence) |c| {
-            if (c == '\x1b') try tty.writeByte('\x1b');
-            try tty.writeByte(c);
-        }
-        try tty.writeAll(ansi.ANSI.tmuxDcsEnd);
-        return;
-    }
-
-    if (!self.remote) {
-        if (self.opts.env_map) |map| {
-            if (map.get("STY") != null) {
-                try tty.writeAll(ansi.ANSI.screenDcsStart);
-                for (sequence) |c| {
-                    if (c == '\x1b') try tty.writeByte('\x1b');
-                    try tty.writeByte(c);
-                }
-                try tty.writeAll(ansi.ANSI.screenDcsEnd);
-                return;
-            }
-        }
-    }
-
-    try tty.writeAll(sequence);
-}
-
-fn writeSanitizedNotificationText(writer: anytype, text: []const u8, replace_semicolon: bool) !void {
-    for (text) |c| {
-        if (c < 0x20 or c == 0x7f or c == '\x1b' or (replace_semicolon and c == ';')) {
+/// A C0, DEL, or C1 control in the text can end the OSC and start another one, so each becomes a space.
+/// GNU screen forwards only the low byte of a code point (U+4E07 as BEL), so there every non-ASCII
+/// code point becomes a space too.
+fn writeSanitizedNotificationText(writer: anytype, text: []const u8, replace_semicolon: bool, ascii: bool) !void {
+    var code_points = std.unicode.Utf8View.initUnchecked(text).iterator();
+    while (code_points.nextCodepointSlice()) |slice| {
+        const code_point = std.unicode.utf8Decode(slice) catch unreachable;
+        if (utf8.isControl(code_point) or (ascii and code_point >= 0x80) or (replace_semicolon and code_point == ';')) {
             try writer.writeByte(' ');
         } else {
-            try writer.writeByte(c);
+            try writer.writeAll(slice);
         }
     }
 }
 
-fn writeOsc99Payload(allocator: std.mem.Allocator, writer: anytype, id: []const u8, payload_type: []const u8, payload: []const u8, done: bool) !void {
+fn writeOsc99Payload(allocator: std.mem.Allocator, writer: anytype, id: []const u8, payload_type: []const u8, payload: []const u8, done: bool, end: []const u8) !void {
     const encoded_len = std.base64.standard.Encoder.calcSize(payload.len);
     const encoded_buf = try allocator.alloc(u8, encoded_len);
     defer allocator.free(encoded_buf);
-    const encoded = std.base64.standard.Encoder.encode(encoded_buf, payload);
+    const encoded = base64Encode(encoded_buf, payload);
 
     try writer.print("\x1b]99;i={s}:p={s}:e=1:d={d};", .{ id, payload_type, @intFromBool(done) });
     try writer.writeAll(encoded);
-    try writer.writeAll("\x1b\\");
+    try writer.writeAll(end);
 }
 
 pub fn writeNotification(self: *Terminal, allocator: std.mem.Allocator, tty: anytype, message: []const u8, title: ?[]const u8) !bool {
     if (!self.caps.notifications or self.notification_protocol == .none) {
         return false;
     }
+    const notification_title = title orelse "";
+    if (!std.unicode.utf8ValidateSlice(message) or !std.unicode.utf8ValidateSlice(notification_title)) return false;
 
     self.notification_id_counter +%= 1;
 
     var buffer: std.Io.Writer.Allocating = .init(allocator);
     defer buffer.deinit();
     const writer = &buffer.writer;
+    const end = oscEnd(self.multiplexer);
+    const ascii = self.multiplexer == .screen;
 
     switch (self.notification_protocol) {
         .none => return false,
@@ -1550,43 +1723,38 @@ pub fn writeNotification(self: *Terminal, allocator: std.mem.Allocator, tty: any
             const id = try std.fmt.allocPrint(allocator, "opentui-{d}", .{self.notification_id_counter});
             defer allocator.free(id);
 
-            if (title) |notification_title| {
-                if (notification_title.len > 0) {
-                    try writeOsc99Payload(allocator, writer, id, "title", notification_title, false);
-                    try writeOsc99Payload(allocator, writer, id, "body", message, true);
-                } else {
-                    try writeOsc99Payload(allocator, writer, id, "body", message, true);
-                }
-            } else {
-                try writeOsc99Payload(allocator, writer, id, "body", message, true);
-            }
+            if (notification_title.len > 0) try writeOsc99Payload(allocator, writer, id, "title", notification_title, false, end);
+            try writeOsc99Payload(allocator, writer, id, "body", message, true, end);
         },
         .osc777 => {
             try writer.writeAll("\x1b]777;notify;");
-            if (title) |notification_title| {
-                try writeSanitizedNotificationText(writer, notification_title, true);
+            if (title != null) {
+                try writeSanitizedNotificationText(writer, notification_title, true, ascii);
                 try writer.writeByte(';');
-                try writeSanitizedNotificationText(writer, message, true);
+                try writeSanitizedNotificationText(writer, message, true, ascii);
             } else {
-                try writeSanitizedNotificationText(writer, message, true);
+                try writeSanitizedNotificationText(writer, message, true, ascii);
                 try writer.writeByte(';');
             }
-            try writer.writeAll("\x1b\\");
+            try writer.writeAll(end);
         },
         .osc9 => {
-            try writer.writeAll("\x1b]9;");
-            if (title) |notification_title| {
-                if (notification_title.len > 0) {
-                    try writeSanitizedNotificationText(writer, notification_title, false);
-                    try writer.writeAll(": ");
-                }
+            // OSC 9 parsers (ConEmu, Windows Terminal, Ghostty, iTerm2) read text that starts with a digit as
+            // a ConEmu subcommand (progress, cwd, tab title, macro), so a space keeps it a notification.
+            const lead = if (notification_title.len > 0) notification_title else message;
+            try writer.writeAll(if (lead.len > 0 and std.ascii.isDigit(lead[0])) "\x1b]9; " else "\x1b]9;");
+            if (notification_title.len > 0) {
+                try writeSanitizedNotificationText(writer, notification_title, false, ascii);
+                try writer.writeAll(": ");
             }
-            try writeSanitizedNotificationText(writer, message, false);
-            try writer.writeAll("\x1b\\");
+            try writeSanitizedNotificationText(writer, message, false, ascii);
+            try writer.writeAll(end);
         },
     }
 
-    try self.writePassthroughSequence(tty, buffer.written());
+    var passthrough = try PassthroughWriter(@TypeOf(tty)).init(tty, self.multiplexer);
+    try passthrough.writeAll(buffer.written());
+    try passthrough.finish();
     return true;
 }
 
@@ -1620,46 +1788,76 @@ pub fn writeClipboard(self: *Terminal, tty: anytype, target: ClipboardTarget, te
     }
     _ = try self.clipboardSequenceSize(text_utf8.len);
 
-    if (self.isInTmux()) {
-        try tty.writeAll(ansi.ANSI.tmuxDcsStart);
-        try writeClipboardSequence(tty, target, text_utf8, true, "\x1b\\");
-        try tty.writeAll(ansi.ANSI.tmuxDcsEnd);
-        return;
-    }
-
-    if (self.isInScreen()) {
-        var screen_writer = ScreenPassthroughWriter(@TypeOf(tty)).init(tty);
-        try writeClipboardSequence(&screen_writer, target, text_utf8, false, "\x07");
-        try screen_writer.finish();
-        return;
-    }
-
-    try writeClipboardSequence(tty, target, text_utf8, false, "\x1b\\");
+    var writer = try PassthroughWriter(@TypeOf(tty)).init(tty, self.multiplexer);
+    try writer.writeAll("\x1b]52;");
+    try writer.writeByte(target.toChar());
+    try writer.writeByte(';');
+    try writeClipboardBase64(&writer, text_utf8);
+    try writer.writeAll(oscEnd(self.multiplexer));
+    try writer.finish();
 }
 
-fn ScreenPassthroughWriter(comptime Writer: type) type {
+/// GNU screen ends its DCS at the first ST, so an OSC that passes through it ends with BEL.
+fn oscEnd(multiplexer: Multiplexer) []const u8 {
+    return if (multiplexer == .screen) "\x07" else "\x1b\\";
+}
+
+/// Writes sequences through the multiplexer around the terminal: tmux takes one DCS with every ESC
+/// doubled, and GNU screen DCS chunks of at most SCREEN_PASSTHROUGH_CHUNK_SIZE bytes.
+fn PassthroughWriter(comptime Writer: type) type {
     return struct {
         writer: Writer,
+        multiplexer: Multiplexer,
         buffer: [SCREEN_PASSTHROUGH_CHUNK_SIZE]u8 = undefined,
         length: usize = 0,
 
         const Self = @This();
 
-        fn init(writer: Writer) Self {
-            return .{ .writer = writer };
+        fn init(writer: Writer, multiplexer: Multiplexer) !Self {
+            if (multiplexer == .tmux) try writer.writeAll(ansi.ANSI.tmuxDcsStart);
+            return .{ .writer = writer, .multiplexer = multiplexer };
         }
 
         pub fn writeAll(self: *Self, bytes: []const u8) !void {
-            for (bytes) |byte| try self.writeByte(byte);
+            switch (self.multiplexer) {
+                .tmux => {
+                    var rest = bytes;
+                    while (std.mem.findScalar(u8, rest, '\x1b')) |at| {
+                        try self.writer.writeAll(rest[0..at]);
+                        try self.writer.writeAll("\x1b\x1b");
+                        rest = rest[at + 1 ..];
+                    }
+                    try self.writer.writeAll(rest);
+                },
+                .screen => {
+                    // Screen forwards only the low byte of a code point, so its writers send ASCII.
+                    for (bytes) |byte| assert(byte < 0x80);
+                    var rest = bytes;
+                    while (rest.len > 0) {
+                        if (self.length == self.buffer.len) {
+                            // An ESC that ends a full chunk starts the next one, with the byte after it.
+                            const esc = self.buffer[self.length - 1] == '\x1b';
+                            self.length -= @intFromBool(esc);
+                            try self.flush();
+                            if (esc) self.buffer[0] = '\x1b';
+                            self.length = @intFromBool(esc);
+                        }
+                        const count = @min(rest.len, self.buffer.len - self.length);
+                        @memcpy(self.buffer[self.length..][0..count], rest[0..count]);
+                        self.length += count;
+                        rest = rest[count..];
+                    }
+                },
+                else => try self.writer.writeAll(bytes),
+            }
         }
 
         pub fn writeByte(self: *Self, byte: u8) !void {
-            if (self.length == self.buffer.len) try self.flush();
-            self.buffer[self.length] = byte;
-            self.length += 1;
+            try self.writeAll(&.{byte});
         }
 
         fn finish(self: *Self) !void {
+            if (self.multiplexer == .tmux) try self.writer.writeAll(ansi.ANSI.tmuxDcsEnd);
             try self.flush();
         }
 
@@ -1673,14 +1871,6 @@ fn ScreenPassthroughWriter(comptime Writer: type) type {
     };
 }
 
-fn writeClipboardSequence(writer: anytype, target: ClipboardTarget, text_utf8: []const u8, escape: bool, terminator: []const u8) !void {
-    try writeClipboardBytes(writer, "\x1b]52;", escape);
-    try writer.writeByte(target.toChar());
-    try writer.writeByte(';');
-    try writeClipboardBase64(writer, text_utf8);
-    try writeClipboardBytes(writer, terminator, escape);
-}
-
 fn writeClipboardBase64(writer: anytype, source: []const u8) !void {
     const source_chunk_size = 3 * 1024;
     var encoded_buffer: [4 * 1024]u8 = undefined;
@@ -1689,21 +1879,9 @@ fn writeClipboardBase64(writer: anytype, source: []const u8) !void {
     while (offset < source.len) {
         const chunk_len = @min(source.len - offset, source_chunk_size);
         const chunk = source[offset .. offset + chunk_len];
-        const encoded = std.base64.standard.Encoder.encode(&encoded_buffer, chunk);
+        const encoded = base64Encode(&encoded_buffer, chunk);
         try writer.writeAll(encoded);
         offset += chunk_len;
-    }
-}
-
-fn writeClipboardBytes(writer: anytype, bytes: []const u8, escape: bool) !void {
-    if (!escape) {
-        try writer.writeAll(bytes);
-        return;
-    }
-
-    for (bytes) |byte| {
-        if (byte == '\x1b') try writer.writeByte('\x1b');
-        try writer.writeByte(byte);
     }
 }
 
@@ -1782,6 +1960,12 @@ pub fn isXtversionZellij(self: *Terminal) bool {
     return self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "Zellij");
 }
 
+/// xterm.js, which VS Code's terminal uses. Its Kitty graphics hide a negative z behind the background, drop an image
+/// when its cells are written, and free the upload with a deleted placement, so images don't choose them by default.
+pub fn isXtermJs(self: *Terminal) bool {
+    return self.term_info.from_xtversion and std.ascii.eqlIgnoreCase(self.getTerminalName(), "xterm.js");
+}
+
 pub fn isInTmux(self: *Terminal) bool {
     return self.multiplexer == .tmux;
 }
@@ -1794,6 +1978,14 @@ pub fn isInScreen(self: *Terminal) bool {
     return self.multiplexer == .screen;
 }
 
+/// GNU screen, also behind ssh started inside it, where the forwarded TERM names screen but STY is gone.
+/// A screen TERM inside tmux is tmux; screen swallows XTVERSION, so a tmux reply means tmux is innermost.
+fn insideScreen(self: *Terminal) bool {
+    if (self.isXtversionTmux()) return false;
+    const env = self.opts.env_map orelse return false;
+    return env.get("STY") != null or (env.get("TMUX") == null and std.mem.startsWith(u8, env.get("TERM") orelse "", "screen"));
+}
+
 pub fn getTerminalInfo(self: *Terminal) TerminalInfo {
     return self.term_info;
 }
@@ -1802,11 +1994,12 @@ pub fn getTerminalName(self: *Terminal) []const u8 {
     return self.term_info.name[0..self.term_info.name_len];
 }
 
-/// Forced Sixel bypasses detection. Refuse it when identity cannot be a
-/// Sixel host. After XTVERSION, a multiplexer is not the host; DA still
-/// wins if the host reported Sixel through it. Apple Terminal has no
-/// XTVERSION, so TERM_PROGRAM is the only identity.
+/// Forced Sixel bypasses detection. Refuse it when the direct endpoint cannot
+/// be a Sixel host. Under tmux the passthrough endpoint is unknown, so the
+/// explicit override is authoritative. Apple Terminal has no XTVERSION, so
+/// TERM_PROGRAM is the only identity.
 pub fn refusesForcedSixel(self: *Terminal) bool {
+    if (self.isInTmux()) return false;
     if (self.caps.sixel) return false;
     if (self.term_info.from_xtversion) {
         if (self.multiplexer != .none) return true;
@@ -1817,4 +2010,27 @@ pub fn refusesForcedSixel(self: *Terminal) bool {
 
 pub fn getTerminalVersion(self: *Terminal) []const u8 {
     return self.term_info.version[0..self.term_info.version_len];
+}
+
+/// Discard input that the terminal queued on process stdin and the host has not read, such as mouse reports sent
+/// before mouse tracking was disabled. Best effort: a no-op when stdin is not a terminal.
+pub fn flushInput() void {
+    if (builtin.os.tag == .windows) {
+        const WindowsConsole = struct {
+            extern "kernel32" fn GetStdHandle(handle: std.os.windows.DWORD) callconv(.winapi) std.os.windows.HANDLE;
+            extern "kernel32" fn FlushConsoleInputBuffer(handle: std.os.windows.HANDLE) callconv(.winapi) std.os.windows.BOOL;
+        };
+        const stdin_handle = WindowsConsole.GetStdHandle(@bitCast(@as(i32, -10)));
+        _ = WindowsConsole.FlushConsoleInputBuffer(stdin_handle);
+        return;
+    }
+    const tciflush: c_int = switch (builtin.os.tag) {
+        .linux => 0,
+        .macos => 1,
+        else => return,
+    };
+    const PosixTerminal = struct {
+        extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
+    };
+    _ = PosixTerminal.tcflush(0, tciflush);
 }

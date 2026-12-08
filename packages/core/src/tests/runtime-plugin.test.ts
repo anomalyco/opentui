@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as coreRuntime from "../index.js"
 import { createRuntimePlugin, runtimeModuleIdForSpecifier } from "../runtime-plugin.js"
@@ -22,24 +24,26 @@ type MockBuild = {
 const createMockBuild = (): {
   build: MockBuild
   resolveHandlers: ResolveHandler[]
+  loadFilters: RegExp[]
   modules: Map<string, ModuleCallback>
 } => {
   const resolveHandlers: ResolveHandler[] = []
+  const loadFilters: RegExp[] = []
   const modules = new Map<string, ModuleCallback>()
 
   const build: MockBuild = {
     onResolve(args, callback) {
       resolveHandlers.push({ filter: args.filter, callback })
     },
-    onLoad() {
-      return
+    onLoad(args) {
+      loadFilters.push(args.filter)
     },
     module(path, callback) {
       modules.set(path, callback)
     },
   }
 
-  return { build, resolveHandlers, modules }
+  return { build, resolveHandlers, loadFilters, modules }
 }
 
 const resolveSpecifier = async (handlers: ResolveHandler[], specifier: string): Promise<ResolveResult> => {
@@ -131,44 +135,29 @@ describe("runtime plugin", () => {
     })
   })
 
-  it("registers additional runtime modules with sync and async loaders", async () => {
+  it("exposes mapped runtime modules only under their virtual IDs", async () => {
     const { build, resolveHandlers, modules } = createMockBuild()
-
     createRuntimePlugin({
       core: { marker: "core" },
       additional: {
         "fixture-sync": { value: "sync-value" },
         "@fixture/async-module": async () => ({ value: "async-value" }),
+        "./local.ts": { value: "local" },
       },
+      preserve: ["fixture-sync"],
     }).setup(build as any)
 
-    const coreResolution = await resolveSpecifier(resolveHandlers, "@opentui/core")
-    const syncResolution = await resolveSpecifier(resolveHandlers, "fixture-sync")
-    const asyncResolution = await resolveSpecifier(resolveHandlers, "@fixture/async-module")
-
-    expect(coreResolution).toEqual({ path: runtimeModuleIdForSpecifier("@opentui/core") })
-    expect(syncResolution).toEqual({ path: runtimeModuleIdForSpecifier("fixture-sync") })
-    expect(asyncResolution).toEqual({ path: runtimeModuleIdForSpecifier("@fixture/async-module") })
-
-    if (!coreResolution || !syncResolution || !asyncResolution) {
-      throw new Error("Expected runtime module resolutions")
+    for (const [specifier, exports] of [
+      ["@opentui/core", { marker: "core" }],
+      ["fixture-sync", { value: "sync-value" }],
+      ["@fixture/async-module", { value: "async-value" }],
+      ["./local.ts", { value: "local" }],
+    ] as const) {
+      const path = runtimeModuleIdForSpecifier(specifier)
+      expect(await resolveSpecifier(resolveHandlers, specifier)).toEqual({ path })
+      expect(await modules.get(path)?.()).toEqual({ exports, loader: "object" })
+      expect(modules.has(specifier)).toBe(false)
     }
-
-    const coreModuleFactory = modules.get(coreResolution.path)
-    const syncModuleFactory = modules.get(syncResolution.path)
-    const asyncModuleFactory = modules.get(asyncResolution.path)
-
-    expect(coreModuleFactory).toBeDefined()
-    expect(syncModuleFactory).toBeDefined()
-    expect(asyncModuleFactory).toBeDefined()
-
-    if (!coreModuleFactory || !syncModuleFactory || !asyncModuleFactory) {
-      throw new Error("Expected runtime module factories")
-    }
-
-    expect(await coreModuleFactory()).toEqual({ exports: { marker: "core" }, loader: "object" })
-    expect(await syncModuleFactory()).toEqual({ exports: { value: "sync-value" }, loader: "object" })
-    expect(await asyncModuleFactory()).toEqual({ exports: { value: "async-value" }, loader: "object" })
   })
 
   it("escapes exact-match resolver filters for special characters", async () => {
@@ -223,9 +212,9 @@ describe("runtime plugin", () => {
     expect(stdout).toContain("marker=resolved-from-external-root")
   })
 
-  it("rewrites runtime specifiers in node_modules modules by default", () => {
+  it.each(["default", "disabled", "bare-only"])("resolves runtime specifiers in node_modules (%s)", (mode) => {
     const fixturePath = join(import.meta.dir, "runtime-plugin-node-modules-runtime-specifier.fixture.ts")
-    const result = Bun.spawnSync([process.execPath, fixturePath], {
+    const result = Bun.spawnSync([process.execPath, fixturePath, mode], {
       cwd: join(import.meta.dir, "..", ".."),
       stdout: "pipe",
       stderr: "pipe",
@@ -235,7 +224,7 @@ describe("runtime plugin", () => {
     const stdout = result.stdout.toString().trim()
 
     expect(result.exitCode).toBe(0)
-    expect(stdout).toContain("marker=resolved-from-node-modules-runtime-specifier")
+    expect(stdout).toBe(`marker=${mode === "default" ? "host" : "private"}`)
   })
 
   it("does not crash when prescan sees import-like strings for missing files", () => {
@@ -365,5 +354,59 @@ describe("runtime plugin", () => {
 
     expect(result.exitCode).toBe(0)
     expect(stdout).toContain("marker=resolved-from-windows-file-url")
+  })
+
+  it("does not prescan on-disk copies of runtime-module or preserved specifiers", async () => {
+    const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "core-runtime-plugin-prescan-host-specifiers-")))
+    const nodeModulesDir = join(tempRoot, "node_modules")
+    const consumerPath = join(nodeModulesDir, "consumer", "index.js")
+    const writePackage = (name: string, source: string) => {
+      mkdirSync(join(nodeModulesDir, name), { recursive: true })
+      writeFileSync(
+        join(nodeModulesDir, name, "package.json"),
+        JSON.stringify({ name, type: "module", exports: "./index.js" }),
+      )
+      writeFileSync(join(nodeModulesDir, name, "index.js"), source)
+    }
+
+    // Scanning either on-disk copy would install a rewrite loader for its @opentui/core import.
+    writePackage("host-runtime", 'import { marker } from "@opentui/core"\nexport const value = marker\n')
+    writePackage("host-preserved", 'import { marker } from "@opentui/core"\nexport const value = marker\n')
+    writePackage(
+      "consumer",
+      'import { value } from "host-runtime"\nimport { value as preserved } from "host-preserved"\nexport const out = [value, preserved]\n',
+    )
+
+    try {
+      const { build, resolveHandlers, loadFilters } = createMockBuild()
+      createRuntimePlugin({
+        additional: { "host-runtime": { value: "host" } },
+        preserve: ["host-preserved"],
+      }).setup(build as any)
+
+      await resolveSpecifier(resolveHandlers, consumerPath)
+
+      expect(loadFilters).toHaveLength(1)
+      expect(loadFilters[0]!.test(consumerPath)).toBe(true)
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it("leaves preserved bare specifiers to host build.module registrations", () => {
+    const fixturePath = join(import.meta.dir, "runtime-plugin-preserve-specifiers.fixture.ts")
+    const result = Bun.spawnSync([process.execPath, fixturePath], {
+      cwd: join(import.meta.dir, "..", ".."),
+      stdout: "pipe",
+      stderr: "pipe",
+      env: process.env,
+    })
+
+    const stdout = result.stdout.toString().trim()
+
+    expect(result.exitCode).toBe(0)
+    expect(stdout).toContain(
+      "core=host-core;effect=host-effect;option=host-option;hostDep=resolved-from-plugin-node-modules",
+    )
   })
 })

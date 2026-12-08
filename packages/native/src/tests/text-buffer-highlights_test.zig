@@ -1,21 +1,319 @@
 const std = @import("std");
+const iter_mod = @import("../text-buffer-iterators.zig");
+const TestPools = @import("test-pools.zig").TestPools;
 const text_buffer = @import("../text-buffer.zig");
 const ansi = @import("../ansi.zig");
 const gp = @import("../grapheme.zig");
 const link = @import("../link.zig");
 const ss = @import("../syntax-style.zig");
+const utf8 = @import("../utf8.zig");
+const text_work = @import("../text-work.zig");
+const owned_styled = @import("owned-styled-text.zig");
 
 const TextBuffer = text_buffer.UnifiedTextBuffer;
-const RGBA = text_buffer.RGBA;
 const Highlight = text_buffer.Highlight;
+const EditBuffer = @import("../edit-buffer.zig").EditBuffer;
+
+test "TextBuffer styled seek - JSON tokens retain every line span" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .wcwidth);
+    defer tb.deinit();
+    const line_count = 200;
+    var parts: [line_count * 5]owned_styled.Part = undefined;
+    for (0..line_count) |row| {
+        for ([_][]const u8{ "  ", "\"field\"", ": ", "123", ",\n" }, 0..) |text, token| {
+            parts[row * 5 + token] = .{ .text = text, .attributes = @intCast(token) };
+        }
+    }
+    var current: ?owned_styled.Result = null;
+    for (0..2) |_| {
+        try owned_styled.replaceInPlace(tb, &current, &parts);
+        try std.testing.expectEqual(line_count + 1, tb.getLineCount());
+        try std.testing.expectEqual(parts.len, tb.getHighlightCount());
+        // Equal chunk styles share one entry; token 0 sets nothing and has none.
+        try std.testing.expectEqual(4, tb.run_styles.count());
+        for (0..line_count) |row| {
+            const highlights = tb.getLineHighlights(row);
+            const spans = (try tb.getLineSpans(row));
+            try std.testing.expectEqual(5, highlights.len);
+            try std.testing.expectEqual(6, spans.len);
+            try std.testing.expectEqual(text_buffer.StyleSpan.legacy(std.math.maxInt(u32), 0), spans[5]);
+            for ([_]u32{ 0, 2, 9, 11, 14 }, [_]u32{ 2, 9, 11, 14, 15 }, 0..) |start, end, token| {
+                try std.testing.expectEqual(start, highlights[token].col_start);
+                try std.testing.expectEqual(end, highlights[token].col_end);
+                try std.testing.expect(highlights[token].internal);
+                try std.testing.expectEqual(1, highlights[token].priority);
+                try std.testing.expectEqual(token, if (tb.resolveStyle(highlights[token].style_id)) |definition| definition.attributes else 0);
+                try std.testing.expectEqual(start, if (token == 0) 0 else spans[token - 1].end_col_exclusive);
+                try std.testing.expectEqual(end, spans[token].end_col_exclusive);
+                try std.testing.expectEqual(highlights[token].style_id, spans[token].style_id);
+            }
+        }
+        try std.testing.expectEqual(0, tb.getLineHighlights(line_count).len);
+    }
+}
+
+test "TextBuffer styled seek - newline excluded ranges across empty lines" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .wcwidth);
+    defer tb.deinit();
+    try tb.setText("\n\nabc\n\ndef\n\n");
+    try tb.addHighlightByCharRange(3, 6, 1, 1, 42);
+    try std.testing.expectEqual(1, tb.getHighlightCount());
+    try std.testing.expectEqual(0, tb.getLineHighlights(4)[0].col_start);
+    try std.testing.expectEqual(3, tb.getLineHighlights(4)[0].col_end);
+    try tb.addHighlightByCharRange(2, 4, 2, 5, 43);
+    try std.testing.expectEqual(3, tb.getHighlightCount());
+    try std.testing.expectEqual(2, tb.getLineHighlights(2)[0].col_start);
+    try std.testing.expectEqual(3, tb.getLineHighlights(2)[0].col_end);
+    try std.testing.expectEqual(0, tb.getLineHighlights(4)[1].col_start);
+    try std.testing.expectEqual(1, tb.getLineHighlights(4)[1].col_end);
+    try std.testing.expectEqual(2, (try tb.getLineSpans(4))[0].style_id);
+    tb.removeHighlightsByRef(43);
+    try std.testing.expectEqual(1, tb.getHighlightCount());
+    try std.testing.expectEqual(1, (try tb.getLineSpans(4))[0].style_id);
+    try tb.addHighlightByCharRange(6, 100, 2, 1, 0);
+    try std.testing.expectEqual(1, tb.getHighlightCount());
+}
+
+test "TextBuffer styled seek - display widths multiline chunks and links" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    const first = "\t\u{4e16}\u{754c}";
+    const emoji = "\u{1f469}\u{200d}\u{1f4bb}";
+    const combining = "e\u{301}";
+    const url = "https://example.com/fixture.json";
+    const fg = ansi.rgbaFromFloats(1, 0, 0, 1);
+    const bg = ansi.rgbaFromFloats(0, 0, 1, 1);
+    for (std.enums.values(utf8.WidthMethod)) |method| {
+        const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, method);
+        defer tb.deinit();
+        var current: ?owned_styled.Result = null;
+        for ([_]u8{ 2, 4 }) |tab_width| {
+            tb.setTabWidth(tab_width);
+            try owned_styled.replaceInPlace(tb, &current, &.{
+                .{ .text = "\n\n", .fg = fg, .bg = bg, .attributes = 3, .url = url },
+                .{ .text = first ++ "\n\n" ++ emoji, .fg = fg, .bg = bg, .attributes = 3, .url = url },
+                .{ .text = "", .fg = fg, .bg = bg, .attributes = 3, .url = url },
+                .{ .text = "\n" ++ combining ++ "\n\tX", .fg = fg, .bg = bg, .attributes = 3, .url = url },
+                .{ .text = "\n\u{301}\n", .fg = fg, .bg = bg, .attributes = 3, .url = url },
+            });
+            try std.testing.expectEqual(9, tb.getLineCount());
+            try std.testing.expectEqual(4, tb.getHighlightCount());
+            try std.testing.expectEqual(1, tb.run_styles.count());
+            for ([_]usize{ 2, 4, 5, 6 }, [_][]const u8{ first, emoji, combining, "\tX" }) |row, text| {
+                const highlights = tb.getLineHighlights(row);
+                try std.testing.expectEqual(1, highlights.len);
+                try std.testing.expectEqual(0, highlights[0].col_start);
+                try std.testing.expectEqual(tb.measureText(text), highlights[0].col_end);
+                const definition = tb.resolveStyle(highlights[0].style_id).?;
+                try std.testing.expectEqualDeep(fg, definition.fg.?);
+                try std.testing.expectEqualDeep(bg, definition.bg.?);
+                const link_id = ansi.TextAttributes.getLinkId(definition.attributes);
+                try std.testing.expectEqual(ansi.TextAttributes.setLinkId(3, link_id), definition.attributes);
+                try std.testing.expectEqualStrings(url, try pools.links.get(link_id));
+                try std.testing.expectEqual(1, try pools.links.getRefcount(link_id));
+            }
+            const text = "\n\n" ++ first ++ "\n\n" ++ emoji ++ "\n" ++ combining ++ "\n\tX\n\u{301}\n";
+            var output: [text.len]u8 = undefined;
+            try std.testing.expectEqualStrings(text, output[0..tb.getPlainTextIntoBuffer(&output)]);
+            try std.testing.expectEqual(0, (try tb.getLineSpans(7)).len);
+            const offset = tb.measureText(first ++ emoji ++ combining);
+            try tb.addHighlightByCharRange(offset, offset + tb.measureText("\tX"), 99, 9, 42);
+            try std.testing.expectEqual(2, tb.getLineHighlights(6).len);
+            try std.testing.expectEqual(99, (try tb.getLineSpans(6))[0].style_id);
+            tb.removeHighlightsByRef(42);
+            try std.testing.expectEqual(4, tb.getHighlightCount());
+        }
+    }
+}
+
+test "TextBuffer styled seek - arbitrary range order after replacing rope" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
+    defer tb.deinit();
+    const style = try ss.SyntaxStyle.init(std.testing.allocator);
+    defer style.deinit();
+    tb.setSyntaxStyle(style);
+    const style_id = try style.registerStyle("token", null, null, 1);
+    const count = 5000;
+    const text = try std.testing.allocator.alloc(u8, count * 3);
+    defer std.testing.allocator.free(text);
+    for (0..count) |i| @memcpy(text[i * 3 ..][0..3], "\nx\n");
+    try tb.setText("previous rope");
+    try tb.addHighlightByCharRange(1, 3, style_id, 1, 42);
+    tb.clearAllHighlights();
+    try tb.setText(text);
+    for (0..count) |i| {
+        const start: u32 = @intCast(count - i - 1);
+        try tb.addHighlightByCharRange(start, start + 1, style_id, 1, 42);
+    }
+    try std.testing.expectEqual(count, tb.getHighlightCount());
+    for (0..count) |i| {
+        try std.testing.expectEqual(0, tb.getLineHighlights(i * 2).len);
+        const highlights = tb.getLineHighlights(i * 2 + 1);
+        try std.testing.expectEqual(1, highlights.len);
+        try std.testing.expectEqual(0, highlights[0].col_start);
+        try std.testing.expectEqual(1, highlights[0].col_end);
+        try std.testing.expectEqual(style_id, (try tb.getLineSpans(i * 2 + 1))[0].style_id);
+    }
+}
+
+test "TextBuffer styled seek - range highlights visit only overlapping lines" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
+    defer tb.deinit();
+    const line_count = 100_000;
+    const text = try std.testing.allocator.alloc(u8, line_count * 3 - 1);
+    defer std.testing.allocator.free(text);
+    for (0..line_count) |row| @memcpy(text[row * 3 ..][0..2], "ab");
+    for (1..line_count) |row| text[row * 3 - 1] = '\n';
+    try tb.setText(text);
+    try std.testing.expectEqual(line_count, tb.getLineCount());
+
+    // Highlight offsets exclude newlines, so line `row` starts at offset `row * 2`.
+    const cases = [_]struct { start: u32, end: u32, first: u32, last: u32 }{
+        .{ .start = 90_000 * 2 + 1, .end = 90_000 * 2 + 2, .first = 90_000, .last = 90_000 },
+        .{ .start = 50_000 * 2 + 1, .end = 50_009 * 2 + 1, .first = 50_000, .last = 50_009 },
+        .{ .start = line_count * 2 - 1, .end = line_count * 2 + 5, .first = line_count - 1, .last = line_count - 1 },
+    };
+    for (cases) |case| {
+        tb.clearAllHighlights();
+        _ = text_work.take();
+        try tb.addHighlightByCharRange(case.start, case.end, 1, 1, 0);
+        const work = text_work.take();
+        const lines_spanned = case.last - case.first + 1;
+        // Two descents find the first line; the walk then reads each spanned line's three leaves.
+        try std.testing.expectEqual(case.first, iter_mod.firstLineEndingAfter(tb.rope(), case.start));
+        try std.testing.expectEqual(2, work.line_seeks);
+        try std.testing.expect(work.line_seek_nodes <= 2 * tb.rope().root.depth());
+        try std.testing.expect(work.highlight_leaves <= 3 * lines_spanned);
+        try std.testing.expectEqual(lines_spanned, tb.getHighlightCount());
+        try std.testing.expectEqual(0, tb.getLineHighlights(case.first - 1).len);
+        try std.testing.expectEqual(case.start - case.first * 2, tb.getLineHighlights(case.first)[0].col_start);
+        try std.testing.expectEqual(@min(case.end - case.last * 2, 2), tb.getLineHighlights(case.last)[0].col_end);
+        try std.testing.expectEqual(0, tb.getLineHighlights(case.last + 1).len);
+    }
+}
+
+test "TextBuffer styled text - failed growth keeps storage safe to reuse" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const tb = try TextBuffer.init(failing.allocator(), &pools.graphemes, &pools.links, .unicode);
+    defer tb.deinit();
+    var current: ?owned_styled.Result = null;
+    try owned_styled.replaceInPlace(tb, &current, &.{.{ .text = "a" }});
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, owned_styled.replace(tb, current.?.mem_id, &.{.{ .text = "larger" }}));
+    failing.fail_index = std.math.maxInt(usize);
+    var output: [1]u8 = undefined;
+    try std.testing.expectEqualStrings("a", output[0..tb.getPlainTextIntoBuffer(&output)]);
+    try owned_styled.replaceInPlace(tb, &current, &.{.{ .text = "a" }});
+    try std.testing.expectEqualStrings("a", output[0..tb.getPlainTextIntoBuffer(&output)]);
+}
+
+test "TextBuffer rejection - single highlight preserves accepted highlights and spans" {
+    try checkHighlightRejection(false);
+}
+
+test "TextBuffer rejection - range highlight is atomic across lines" {
+    try checkHighlightRejection(true);
+}
+
+fn checkHighlightRejection(comptime range: bool) !void {
+    var pool = gp.GraphemePool.init(std.testing.allocator);
+    defer pool.deinit();
+    var links = link.LinkPool.init(std.testing.allocator);
+    defer links.deinit();
+    var succeeded = false;
+    for (0..64) |fail_index| {
+        const tb = try TextBuffer.init(std.testing.allocator, &pool, &links, .wcwidth);
+        defer tb.deinit();
+        try tb.setText("hello\nworld\nlast\nfour\nfive\nsix\nseven\neight\nnine\nten");
+        try tb.addHighlight(0, 0, 2, 11, 1, 7);
+        const accepted = tb.getLineHighlights(0)[0];
+        const spans = try std.testing.allocator.dupe(text_buffer.StyleSpan, (try tb.getLineSpans(0)));
+        defer std.testing.allocator.free(spans);
+        const highlights_len = tb.line_highlights.items.len;
+        const spans_len = tb.line_spans.count();
+        const allocator = tb.global_allocator;
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        tb.global_allocator = failing.allocator();
+        const result = if (range) tb.addHighlightByCharRange(1, 100, 22, 2, 8) else tb.addHighlight(0, 1, 4, 22, 2, 8);
+        tb.global_allocator = allocator;
+        if (result) |_| {
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(@as(u32, if (range) 11 else 2), tb.getHighlightCount());
+            try std.testing.expectEqual(@as(u32, 22), (try tb.getLineSpans(0))[1].style_id);
+            succeeded = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+        }
+        try std.testing.expectEqual(@as(u32, 1), tb.getHighlightCount());
+        try std.testing.expectEqualDeep(accepted, tb.getLineHighlights(0)[0]);
+        try std.testing.expectEqualSlices(text_buffer.StyleSpan, spans, (try tb.getLineSpans(0)));
+        try std.testing.expectEqual(highlights_len, tb.line_highlights.items.len);
+        try std.testing.expectEqual(spans_len, tb.line_spans.count());
+        for (1..tb.getLineCount()) |line_idx| {
+            try std.testing.expectEqual(@as(usize, 0), tb.getLineHighlights(line_idx).len);
+            try std.testing.expectEqual(@as(usize, 0), (try tb.getLineSpans(line_idx)).len);
+        }
+        try std.testing.expectEqual(@as(usize, 0), tb.internal_highlight_count);
+        try tb.addHighlightByCharRange(1, 100, 22, 2, 8);
+        try std.testing.expectEqual(@as(u32, 11), tb.getHighlightCount());
+    }
+    try std.testing.expect(succeeded);
+}
+
+test "TextBuffer rejection - first highlight does not publish partial storage" {
+    var pool = gp.GraphemePool.init(std.testing.allocator);
+    defer pool.deinit();
+    var links = link.LinkPool.init(std.testing.allocator);
+    defer links.deinit();
+    var succeeded = false;
+    for (0..16) |fail_index| {
+        const tb = try TextBuffer.init(std.testing.allocator, &pool, &links, .wcwidth);
+        defer tb.deinit();
+        try tb.setText("hello\nworld");
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        tb.global_allocator = failing.allocator();
+        const result = tb.addHighlight(1, 0, 3, 9, 1, 4);
+        tb.global_allocator = std.testing.allocator;
+        if (result) |_| {
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(@as(u32, 1), tb.getHighlightCount());
+            try std.testing.expectEqual(@as(u32, 9), (try tb.getLineSpans(1))[0].style_id);
+            succeeded = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+        try std.testing.expectEqual(@as(usize, 0), tb.line_highlights.items.len);
+        try std.testing.expectEqual(@as(u32, 0), tb.line_spans.count());
+        try std.testing.expectEqual(@as(u32, 0), tb.getHighlightCount());
+    }
+    try std.testing.expect(succeeded);
+}
 
 test "TextBuffer coords - addHighlightByCoords" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .wcwidth);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .wcwidth);
     defer tb.deinit();
 
     try tb.setText("Hello\nWorld");
@@ -29,12 +327,10 @@ test "TextBuffer coords - addHighlightByCoords" {
 }
 
 test "TextBuffer coords - addHighlightByCoords multi-line" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .wcwidth);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .wcwidth);
     defer tb.deinit();
 
     try tb.setText("Hello\nWorld");
@@ -46,17 +342,34 @@ test "TextBuffer coords - addHighlightByCoords multi-line" {
 
     try std.testing.expectEqual(@as(usize, 1), line0_highlights.len);
     try std.testing.expectEqual(@as(usize, 1), line1_highlights.len);
+    try std.testing.expectEqual(@as(u32, 3), line0_highlights[0].col_start);
+    try std.testing.expectEqual(@as(u32, 5), line0_highlights[0].col_end);
+    try std.testing.expectEqual(@as(u32, 0), line1_highlights[0].col_start);
+    try std.testing.expectEqual(@as(u32, 3), line1_highlights[0].col_end);
+}
+
+test "TextBuffer coords - highlights after empty lines keep line-local columns" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    const tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
+    defer tb.deinit();
+
+    try tb.setText("a\n\nword");
+    try tb.addHighlightByCoords(2, 1, 2, 3, 1, 1, 0);
+    const highlights = tb.getLineHighlights(2);
+    try std.testing.expectEqual(@as(usize, 1), highlights.len);
+    try std.testing.expectEqual(@as(u32, 1), highlights[0].col_start);
+    try std.testing.expectEqual(@as(u32, 3), highlights[0].col_end);
 }
 
 // ===== Highlight System Tests =====
 
 test "TextBuffer highlights - add single highlight to line" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
@@ -71,12 +384,10 @@ test "TextBuffer highlights - add single highlight to line" {
 }
 
 test "TextBuffer highlights - add multiple highlights to same line" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
@@ -91,12 +402,10 @@ test "TextBuffer highlights - add multiple highlights to same line" {
 }
 
 test "TextBuffer highlights - add highlights to multiple lines" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Line 1\nLine 2\nLine 3");
@@ -111,12 +420,10 @@ test "TextBuffer highlights - add highlights to multiple lines" {
 }
 
 test "TextBuffer highlights - remove highlights by reference" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Line 1\nLine 2");
@@ -135,13 +442,66 @@ test "TextBuffer highlights - remove highlights by reference" {
     try std.testing.expectEqual(@as(usize, 0), line1_highlights.len);
 }
 
-test "TextBuffer highlights - clear line highlights" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+test "TextBuffer removal - mixed refs remove in place without memory" {
+    var pool = gp.GraphemePool.init(std.testing.allocator);
+    defer pool.deinit();
+    var links = link.LinkPool.init(std.testing.allocator);
+    defer links.deinit();
+    for ([_]u16{ 0, 200 }) |hl_ref| {
+        const tb = try TextBuffer.init(std.testing.allocator, &pool, &links, .wcwidth);
+        defer tb.deinit();
+        _ = try owned_styled.replace(tb, null, &.{.{ .text = "abcdef\nabcdef", .attributes = 1 }});
+        for (0..2) |line_idx| try tb.addHighlight(line_idx, 2, 6, 9, 2, 200);
+        const retained = tb.getLineHighlights(0)[if (hl_ref == 0) 1 else 0];
+        // Removal filters in place: with no memory at all it still succeeds.
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        tb.global_allocator = failing.allocator();
+        try tb.removeHighlightsByRefChecked(hl_ref);
+        tb.global_allocator = std.testing.allocator;
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(@as(u32, 2), tb.getHighlightCount());
+        try std.testing.expectEqual(@as(usize, if (hl_ref == 0) 0 else 2), tb.internal_highlight_count);
+        for (0..2) |line_idx| {
+            try std.testing.expectEqualSlices(Highlight, &.{retained}, tb.getLineHighlights(line_idx));
+            const actual = (try tb.getLineSpans(line_idx));
+            try std.testing.expectEqual(@as(usize, if (hl_ref == 0) 3 else 2), actual.len);
+            try std.testing.expectEqual(retained.style_id, actual[actual.len - 2].style_id);
+            try std.testing.expectEqual(@as(u32, 6), actual[actual.len - 2].end_col_exclusive);
+            try std.testing.expectEqual(text_buffer.StyleSpan.legacy(std.math.maxInt(u32), 0), actual[actual.len - 1]);
+        }
+    }
+}
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+test "TextBuffer removal - absent and final refs" {
+    var pool = gp.GraphemePool.init(std.testing.allocator);
+    defer pool.deinit();
+    var links = link.LinkPool.init(std.testing.allocator);
+    defer links.deinit();
+    const tb = try TextBuffer.init(std.testing.allocator, &pool, &links, .wcwidth);
+    defer tb.deinit();
+    try tb.setText("one\ntwo\nthree");
+    try tb.addHighlight(0, 0, 3, 1, 1, 7);
+    try tb.addHighlight(1, 0, 3, 2, 1, 8);
+    try tb.addHighlight(2, 0, 5, 3, 1, 9);
+    try std.testing.expectEqual(@as(u32, 1), (try tb.getLineSpans(0))[0].style_id);
+    const generation = tb.span_generation;
+    try tb.removeHighlightsByRefChecked(70);
+    try std.testing.expectEqual(generation, tb.span_generation);
+    try tb.removeHighlightsByRefChecked(7);
+    try std.testing.expectEqual(@as(usize, 0), tb.getLineHighlights(0).len);
+    try std.testing.expectEqual(@as(usize, 0), (try tb.getLineSpans(0)).len);
+    try std.testing.expectEqual(@as(u32, 2), (try tb.getLineSpans(1))[0].style_id);
+    try std.testing.expectEqual(@as(u32, 3), (try tb.getLineSpans(2))[0].style_id);
+    try tb.removeHighlightsByRefChecked(8);
+    try std.testing.expectEqual(@as(usize, 0), (try tb.getLineSpans(1)).len);
+    try std.testing.expectEqual(@as(u32, 1), tb.getHighlightCount());
+}
+
+test "TextBuffer highlights - clear line highlights" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Line 1\nLine 2");
@@ -153,15 +513,14 @@ test "TextBuffer highlights - clear line highlights" {
 
     const highlights = tb.getLineHighlights(0);
     try std.testing.expectEqual(@as(usize, 0), highlights.len);
+    try std.testing.expectEqual(@as(usize, 0), (try tb.getLineSpans(0)).len);
 }
 
 test "TextBuffer highlights - clear all highlights" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Line 1\nLine 2\nLine 3");
@@ -178,12 +537,10 @@ test "TextBuffer highlights - clear all highlights" {
 }
 
 test "TextBuffer highlights - get highlights from non-existent line" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Line 1");
@@ -194,12 +551,10 @@ test "TextBuffer highlights - get highlights from non-existent line" {
 }
 
 test "TextBuffer highlights - overlapping highlights" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
@@ -212,30 +567,26 @@ test "TextBuffer highlights - overlapping highlights" {
 }
 
 test "TextBuffer highlights - reset clears highlights" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
     try tb.addHighlight(0, 0, 5, 1, 0, 0);
 
-    tb.reset();
+    try tb.reset();
 
     const highlights = tb.getLineHighlights(0);
     try std.testing.expectEqual(@as(usize, 0), highlights.len);
 }
 
 test "TextBuffer highlights - setSyntaxStyle and getSyntaxStyle" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     var syntax_style = try ss.SyntaxStyle.init(std.testing.allocator);
@@ -250,52 +601,67 @@ test "TextBuffer highlights - setSyntaxStyle and getSyntaxStyle" {
     try std.testing.expect(tb.getSyntaxStyle() == null);
 }
 
-test "TextBuffer highlights - rejects syntax style when destroy listener allocation fails" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
-
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
-    var syntax_style = try ss.SyntaxStyle.init(failing_allocator.allocator());
-    defer syntax_style.deinit();
-    defer tb.deinit();
-
-    tb.setSyntaxStyle(syntax_style);
-
-    try std.testing.expect(failing_allocator.has_induced_failure);
-    try std.testing.expect(tb.getSyntaxStyle() == null);
-}
-
-test "TextBuffer highlights - preserves syntax style when replacement listener allocation fails" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
-
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
-    defer tb.deinit();
-    var first_style = try ss.SyntaxStyle.init(std.testing.allocator);
-    defer first_style.deinit();
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
-    var second_style = try ss.SyntaxStyle.init(failing_allocator.allocator());
-    defer second_style.deinit();
-
-    tb.setSyntaxStyle(first_style);
-    tb.setSyntaxStyle(second_style);
-
-    try std.testing.expect(failing_allocator.has_induced_failure);
-    try std.testing.expectEqual(@as(?*const ss.SyntaxStyle, first_style), tb.getSyntaxStyle());
+test "TextBuffer highlights - a style lists exactly the buffers bound to it" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    var prng = std.Random.DefaultPrng.init(0xc2);
+    const random = prng.random();
+    var styles: [3]*ss.SyntaxStyle = undefined;
+    for (&styles) |*style| style.* = try ss.SyntaxStyle.init(std.testing.allocator);
+    defer for (styles) |style| style.deinit();
+    var buffers: [6]*TextBuffer = undefined;
+    for (&buffers) |*tb| tb.* = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
+    defer for (buffers) |tb| tb.deinit();
+    // Model: the style index each buffer draws with.
+    var model: [buffers.len]?usize = @splat(null);
+    for (0..500) |_| {
+        const index = random.uintLessThan(usize, buffers.len);
+        const style_index = random.uintLessThan(usize, styles.len);
+        switch (random.uintLessThan(u8, 5)) {
+            0, 1 => {
+                buffers[index].setSyntaxStyle(styles[style_index]);
+                model[index] = style_index;
+            },
+            2 => {
+                buffers[index].setSyntaxStyle(null);
+                model[index] = null;
+            },
+            3 => {
+                buffers[index].retireStorage();
+                try buffers[index].reinitStorage(.unicode);
+                model[index] = null;
+            },
+            else => {
+                styles[style_index].deinit();
+                styles[style_index] = try ss.SyntaxStyle.init(std.testing.allocator);
+                for (&model) |*entry| if (entry.* == style_index) {
+                    entry.* = null;
+                };
+            },
+        }
+        for (styles, 0..) |style, style_number| {
+            var listed: usize = 0;
+            var previous: ?*ss.Borrower = null;
+            var next = style.borrowers;
+            while (next) |borrower| : (next = borrower.next) {
+                try std.testing.expectEqual(previous, borrower.previous);
+                try std.testing.expectEqual(style, borrower.style.?);
+                listed += 1;
+                previous = borrower;
+            }
+            try std.testing.expectEqual(std.mem.count(?usize, &model, &.{style_number}), listed);
+        }
+        for (buffers, model) |tb, entry| {
+            try std.testing.expectEqual(if (entry) |value| @as(?*const ss.SyntaxStyle, styles[value]) else null, tb.getSyntaxStyle());
+        }
+    }
 }
 
 test "TextBuffer highlights - integration with SyntaxStyle" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     var syntax_style = try ss.SyntaxStyle.init(std.testing.allocator);
@@ -321,70 +687,68 @@ test "TextBuffer highlights - integration with SyntaxStyle" {
     try std.testing.expect(style.resolveById(comment_id) != null);
 }
 
-test "TextBuffer highlights - style spans computed correctly" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
-
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
-    defer tb.deinit();
-
-    try tb.setText("0123456789");
-
-    try tb.addHighlight(0, 0, 3, 1, 1, 0);
-    try tb.addHighlight(0, 5, 8, 2, 1, 0);
-
-    const spans = tb.getLineSpans(0);
-    try std.testing.expect(spans.len > 0);
-
-    // Should have spans for: [0-3 style:1], [3-5 style:0/default], [5-8 style:2], ...
-    var found_style1 = false;
-    var found_style2 = false;
-    for (spans) |span| {
-        if (span.style_id == 1) found_style1 = true;
-        if (span.style_id == 2) found_style2 = true;
-    }
-    try std.testing.expect(found_style1);
-    try std.testing.expect(found_style2);
-}
-
-test "TextBuffer highlights - priority handling in spans" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
-
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
-    defer tb.deinit();
-
-    try tb.setText("0123456789");
-
-    try tb.addHighlight(0, 0, 8, 1, 1, 0);
-    try tb.addHighlight(0, 3, 6, 2, 5, 0);
-
-    const spans = tb.getLineSpans(0);
-    try std.testing.expect(spans.len > 0);
-
-    // In range 3-6, style 2 should win due to higher priority
-    var found_high_priority = false;
-    for (spans) |span| {
-        if (span.col >= 3 and span.col < 6 and span.style_id == 2) {
-            found_high_priority = true;
+// Each row highlights `line` of `text` with [start, end, style, priority] ranges, applies `edit` with `arg`,
+// and expects [start col, style, end col] spans on `line`: the spans the final text gets from a fresh highlight.
+test "TextBuffer highlights - spans after the line grows match a fresh build" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const max = std.math.maxInt(u32);
+    const red: []const [4]u32 = &.{.{ 0, 3, 1, 1 }};
+    const red_spans: []const [3]u32 = &.{ .{ 0, 1, 3 }, .{ 3, 0, max } };
+    const Edit = enum { none, append, insert, clear_append, replace_undo };
+    for ([_]struct { []const u8, usize, []const [4]u32, Edit, []const u8, []const [3]u32 }{
+        .{ "0123456789", 0, &.{ .{ 0, 3, 1, 1 }, .{ 5, 8, 2, 1 } }, .none, "", &.{ .{ 0, 1, 3 }, .{ 3, 0, 5 }, .{ 5, 2, 8 }, .{ 8, 0, max } } },
+        .{ "0123456789", 0, &.{ .{ 0, 8, 1, 1 }, .{ 3, 6, 2, 5 } }, .none, "", &.{ .{ 0, 1, 3 }, .{ 3, 2, 6 }, .{ 6, 1, 8 }, .{ 8, 0, max } } },
+        .{ "xyz", 0, red, .append, "abc", red_spans },
+        .{ "xyzw", 0, red, .append, "ab", red_spans },
+        .{ "x", 0, red, .append, "yzabc", red_spans },
+        .{ "xyz\n", 1, red, .append, "abcdef", red_spans },
+        .{ "xyz", 0, red, .insert, "abc", red_spans },
+        .{ "first\nsecond", 0, red, .clear_append, "abcdef", red_spans },
+        .{ "first\nsecond", 0, red, .replace_undo, "", red_spans },
+    }) |row| {
+        const text, const line, const highlights, const edit, const arg, const expected = row;
+        const eb = try EditBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode, null);
+        defer eb.deinit();
+        const fresh = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
+        defer fresh.deinit();
+        try eb.setText(text);
+        for (highlights) |hl| try eb.tb.addHighlight(line, hl[0], hl[1], hl[2], @intCast(hl[3]), 0);
+        switch (edit) {
+            .none => {},
+            .append => try eb.tb.append(arg),
+            .insert => try eb.insertText(arg),
+            .clear_append => {
+                try eb.tb.setText("");
+                try eb.tb.append(arg);
+            },
+            .replace_undo => {
+                try eb.replaceText(arg);
+                _ = try eb.undo();
+            },
+        }
+        var output: [32]u8 = undefined;
+        try fresh.setText(output[0..eb.tb.getPlainTextIntoBuffer(&output)]);
+        for (highlights) |hl| try fresh.addHighlight(line, hl[0], hl[1], hl[2], @intCast(hl[3]), 0);
+        for ([_]*TextBuffer{ eb.tb, fresh }) |tb| {
+            const spans = (try tb.getLineSpans(line));
+            try std.testing.expectEqual(expected.len, spans.len);
+            var start: u32 = 0;
+            for (expected, spans) |want, span| {
+                try std.testing.expectEqual(want, [3]u32{ start, span.style_id, span.end_col_exclusive });
+                start = span.end_col_exclusive;
+            }
         }
     }
-    try std.testing.expect(found_high_priority);
 }
 
 // ===== Character Range Highlight Tests =====
 
 test "TextBuffer char range highlights - single line highlight" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
@@ -399,12 +763,10 @@ test "TextBuffer char range highlights - single line highlight" {
 }
 
 test "TextBuffer char range highlights - multi-line highlight" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     // "Hello" = 5 chars (0-4, newlines not counted in offsets)
@@ -432,12 +794,10 @@ test "TextBuffer char range highlights - multi-line highlight" {
 }
 
 test "TextBuffer char range highlights - spanning three lines" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Line1\nLine2\nLine3");
@@ -460,12 +820,10 @@ test "TextBuffer char range highlights - spanning three lines" {
 }
 
 test "TextBuffer char range highlights - exact line boundaries" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("AAAA\nBBBB\nCCCC");
@@ -484,12 +842,10 @@ test "TextBuffer char range highlights - exact line boundaries" {
 }
 
 test "TextBuffer char range highlights - empty range" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
@@ -502,12 +858,10 @@ test "TextBuffer char range highlights - empty range" {
 }
 
 test "TextBuffer char range highlights - invalid range" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
@@ -520,12 +874,10 @@ test "TextBuffer char range highlights - invalid range" {
 }
 
 test "TextBuffer char range highlights - out of bounds range" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello");
@@ -539,12 +891,10 @@ test "TextBuffer char range highlights - out of bounds range" {
 }
 
 test "TextBuffer char range highlights - multiple non-overlapping ranges" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("function hello() { return 42; }");
@@ -561,12 +911,10 @@ test "TextBuffer char range highlights - multiple non-overlapping ranges" {
 }
 
 test "TextBuffer char range highlights - with reference ID for removal" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Line1\nLine2\nLine3");
@@ -583,12 +931,10 @@ test "TextBuffer char range highlights - with reference ID for removal" {
 }
 
 test "TextBuffer char range highlights - priority handling" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("0123456789");
@@ -596,26 +942,26 @@ test "TextBuffer char range highlights - priority handling" {
     try tb.addHighlightByCharRange(0, 8, 1, 1, 0);
     try tb.addHighlightByCharRange(3, 6, 2, 5, 0);
 
-    const spans = tb.getLineSpans(0);
+    const spans = (try tb.getLineSpans(0));
     try std.testing.expect(spans.len > 0);
 
     // Higher priority should win in overlap region
     var found_high_priority = false;
+    var start: u32 = 0;
     for (spans) |span| {
-        if (span.col >= 3 and span.col < 6 and span.style_id == 2) {
+        if (start >= 3 and start < 6 and span.style_id == 2) {
             found_high_priority = true;
         }
+        start = span.end_col_exclusive;
     }
     try std.testing.expect(found_high_priority);
 }
 
 test "TextBuffer char range highlights - unicode text" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello 世界 🌟");
@@ -628,12 +974,10 @@ test "TextBuffer char range highlights - unicode text" {
 }
 
 test "TextBuffer char range highlights - preserved after setText" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("Hello World");
@@ -652,12 +996,10 @@ test "TextBuffer char range highlights - preserved after setText" {
 }
 
 test "TextBuffer char range highlights - multi-width chars before highlight" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("前后端分离 @git-committer");
@@ -670,12 +1012,10 @@ test "TextBuffer char range highlights - multi-width chars before highlight" {
 }
 
 test "TextBuffer char range highlights - multi-width chars between highlights" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("abc前后端def");
@@ -688,12 +1028,10 @@ test "TextBuffer char range highlights - multi-width chars between highlights" {
 }
 
 test "TextBuffer char range highlights - emoji grapheme clusters" {
-    const pool = gp.initGlobalPool(std.testing.allocator);
-    defer gp.deinitGlobalPool();
-    const link_pool = link.initGlobalLinkPool(std.testing.allocator);
-    defer link.deinitGlobalLinkPool();
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
 
-    var tb = try TextBuffer.init(std.testing.allocator, pool, link_pool, .unicode);
+    var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
 
     try tb.setText("前🌟test");

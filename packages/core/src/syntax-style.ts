@@ -1,6 +1,7 @@
 import { RGBA, parseColor, type ColorInput } from "./lib/RGBA.js"
-import { resolveRenderLib, type RenderLib, type SyntaxStyleHandle } from "./zig.js"
+import { type RenderLib, type ContextSyntaxStyleHandle } from "./zig.js"
 import { createTextAttributes } from "./utils.js"
+import type { NativeResourceOwner, ResourceContext } from "./buffer.js"
 
 export interface StyleDefinition {
   fg?: RGBA
@@ -9,6 +10,7 @@ export interface StyleDefinition {
   italic?: boolean
   underline?: boolean
   dim?: boolean
+  strikethrough?: boolean
 }
 
 export interface StyleDefinitionInput {
@@ -18,6 +20,7 @@ export interface StyleDefinitionInput {
   italic?: boolean
   underline?: boolean
   dim?: boolean
+  strikethrough?: boolean
 }
 
 export interface MergedStyle {
@@ -35,6 +38,17 @@ export interface ThemeTokenStyle {
     italic?: boolean
     underline?: boolean
     dim?: boolean
+    strikethrough?: boolean
+  }
+}
+
+const attributeNames = ["bold", "italic", "underline", "dim", "strikethrough"] as const
+
+function cloneStyle<T extends { fg?: RGBA; bg?: RGBA }>(style: T): T {
+  return {
+    ...style,
+    fg: style.fg ? RGBA.clone(style.fg) : undefined,
+    bg: style.bg ? RGBA.clone(style.bg) : undefined,
   }
 }
 
@@ -42,31 +56,17 @@ export function convertThemeToStyles(theme: ThemeTokenStyle[]): Record<string, S
   const flatStyles: Record<string, StyleDefinition> = {}
 
   for (const tokenStyle of theme) {
+    const { foreground, background } = tokenStyle.style
     const styleDefinition: StyleDefinition = {}
-
-    if (tokenStyle.style.foreground) {
-      styleDefinition.fg = parseColor(tokenStyle.style.foreground)
-    }
-    if (tokenStyle.style.background) {
-      styleDefinition.bg = parseColor(tokenStyle.style.background)
-    }
-
-    if (tokenStyle.style.bold !== undefined) {
-      styleDefinition.bold = tokenStyle.style.bold
-    }
-    if (tokenStyle.style.italic !== undefined) {
-      styleDefinition.italic = tokenStyle.style.italic
-    }
-    if (tokenStyle.style.underline !== undefined) {
-      styleDefinition.underline = tokenStyle.style.underline
-    }
-    if (tokenStyle.style.dim !== undefined) {
-      styleDefinition.dim = tokenStyle.style.dim
+    if (foreground) styleDefinition.fg = parseColor(foreground)
+    if (background) styleDefinition.bg = parseColor(background)
+    for (const name of attributeNames) {
+      if (tokenStyle.style[name] !== undefined) styleDefinition[name] = tokenStyle.style[name]
     }
 
     // Apply the same style to all scopes
     for (const scope of tokenStyle.scope) {
-      flatStyles[scope] = styleDefinition
+      flatStyles[scope] = cloneStyle(styleDefinition)
     }
   }
 
@@ -75,66 +75,110 @@ export function convertThemeToStyles(theme: ThemeTokenStyle[]): Record<string, S
 
 export class SyntaxStyle {
   private lib: RenderLib
-  private stylePtr: SyntaxStyleHandle
+  private native: { owner: ResourceContext; handle: ContextSyntaxStyleHandle }
   private _destroyed: boolean = false
   private nameCache: Map<string, number> = new Map()
   private styleDefs: Map<string, StyleDefinition> = new Map()
   private mergedCache: Map<string, MergedStyle> = new Map()
 
-  constructor(lib: RenderLib, ptr: SyntaxStyleHandle) {
+  constructor(lib: RenderLib, handle: ContextSyntaxStyleHandle, source: NativeResourceOwner) {
+    const owner = source?.resourceContext
+    if (!owner) throw new Error("SyntaxStyle requires an explicit resource owner")
+    owner.assertAlive()
+    if (owner.renderLib !== lib || !handle || typeof handle !== "object" || handle.context !== owner.context) {
+      throw new Error("SyntaxStyle Context owner mismatch")
+    }
     this.lib = lib
-    this.stylePtr = ptr
+    this.native = { owner, handle }
   }
 
-  static create(): SyntaxStyle {
-    const lib = resolveRenderLib()
-    const ptr = lib.createSyntaxStyle()
-    return new SyntaxStyle(lib, ptr)
-  }
-
-  static fromTheme(theme: ThemeTokenStyle[]): SyntaxStyle {
-    const style = SyntaxStyle.create()
-    const flatStyles = convertThemeToStyles(theme)
-
-    for (const [name, styleDef] of Object.entries(flatStyles)) {
-      style.registerStyle(name, styleDef)
+  static create(source: NativeResourceOwner): SyntaxStyle {
+    const owner = source?.resourceContext
+    if (!owner)
+      throw new Error(
+        "SyntaxStyle requires an explicit resource owner: pass renderer.nativeScene, or a ResourceContext when there is no renderer",
+      )
+    owner.assertAlive()
+    const lib = owner.renderLib
+    const handle = lib.createContextSyntaxStyle(owner.context)
+    try {
+      return new SyntaxStyle(lib, handle, owner)
+    } catch (error) {
+      lib.destroyContextSyntaxStyle(owner.context, handle)
+      throw error
     }
-
-    return style
   }
 
-  static fromStyles(styles: Record<string, StyleDefinitionInput>): SyntaxStyle {
-    const style = SyntaxStyle.create()
+  static fromTheme(theme: ThemeTokenStyle[], owner: NativeResourceOwner): SyntaxStyle {
+    return SyntaxStyle.fromStyles(convertThemeToStyles(theme), owner)
+  }
 
-    for (const [name, styleDef] of Object.entries(styles)) {
-      style.registerStyle(name, styleDef)
+  static fromStyles(
+    styles: Record<string, StyleDefinitionInput> | Map<string, StyleDefinitionInput>,
+    owner: NativeResourceOwner,
+  ): SyntaxStyle {
+    const style = SyntaxStyle.create(owner)
+    try {
+      for (const [name, styleDef] of styles instanceof Map ? styles : Object.entries(styles)) {
+        style.registerStyle(name, styleDef)
+      }
+      return style
+    } catch (error) {
+      style.destroy()
+      throw error
     }
-
-    return style
   }
 
   private guard(): void {
     if (this._destroyed) throw new Error("NativeSyntaxStyle is destroyed")
+    this.native.owner.assertAlive()
+  }
+
+  /** @internal Whether the style lives in the Context of `scene`, so it can bind there. */
+  public _ownedBy(scene: NativeResourceOwner): boolean {
+    return this.native.owner === scene.resourceContext
+  }
+
+  /** @internal Attachment borrows the Context-owned style; it never allocates a copy. */
+  public _getSceneHandle(scene: NativeResourceOwner): ContextSyntaxStyleHandle {
+    this.guard()
+    if (this.native.owner !== scene.resourceContext)
+      throw new Error("SyntaxStyle owner mismatch: bind definitions in the destination Context")
+    return this.native.handle
   }
 
   public registerStyle(name: string, style: StyleDefinitionInput): number {
     this.guard()
 
-    const attributes = createTextAttributes({
-      bold: style.bold,
-      italic: style.italic,
-      underline: style.underline,
-      dim: style.dim,
+    const { bold, italic, underline, dim, strikethrough, fg: foreground, bg: background } = style
+    const definition: StyleDefinition = {
+      bold,
+      italic,
+      underline,
+      dim,
+      strikethrough,
+      fg: foreground ? RGBA.clone(parseColor(foreground)) : undefined,
+      bg: background ? RGBA.clone(parseColor(background)) : undefined,
+    }
+    const attributes = createTextAttributes(definition)
+    // An attribute left undefined lets an earlier name in a group set show through.
+    const suppliedAttributes = createTextAttributes(
+      Object.fromEntries(attributeNames.map((key) => [key, definition[key] !== undefined])),
+    )
+    const fg = definition.fg ?? null
+    const bg = definition.bg ?? null
+    return this.lib.getYogaHost().runMutation(() => {
+      const id = this.lib.contextSyntaxStyleRegister(this.native.handle.context, this.native.handle, name, {
+        fg,
+        bg,
+        attributes,
+        suppliedAttributes,
+      })
+      this.nameCache.set(name, id)
+      this.styleDefs.set(name, definition)
+      this.mergedCache.clear()
+      return id
     })
-
-    const fg = style.fg ? parseColor(style.fg) : null
-    const bg = style.bg ? parseColor(style.bg) : null
-    const id = this.lib.syntaxStyleRegister(this.stylePtr, name, fg, bg, attributes)
-
-    this.nameCache.set(name, id)
-    this.styleDefs.set(name, { ...style, fg: fg ?? undefined, bg: bg ?? undefined })
-
-    return id
   }
 
   public resolveStyleId(name: string): number | null {
@@ -144,7 +188,7 @@ export class SyntaxStyle {
     const cached = this.nameCache.get(name)
     if (cached !== undefined) return cached
 
-    const id = this.lib.syntaxStyleResolveByName(this.stylePtr, name)
+    const id = this.lib.contextSyntaxStyleResolveByName(this.native.handle.context, this.native.handle, name)
 
     if (id !== null) {
       this.nameCache.set(name, id)
@@ -168,47 +212,34 @@ export class SyntaxStyle {
     return null
   }
 
-  public get ptr(): SyntaxStyleHandle {
-    this.guard()
-    return this.stylePtr
-  }
-
   public getStyleCount(): number {
     this.guard()
-    return this.lib.syntaxStyleGetStyleCount(this.stylePtr)
+    return this.lib.contextSyntaxStyleGetStyleCount(this.native.handle.context, this.native.handle)
   }
 
   public clearNameCache(): void {
+    this.guard()
     this.nameCache.clear()
   }
 
   public getStyle(name: string): StyleDefinition | undefined {
     this.guard()
 
-    if (Object.prototype.hasOwnProperty.call(this.styleDefs, name)) {
-      return undefined
+    const style = this.styleDefs.get(name) ?? (name.includes(".") ? this.styleDefs.get(name.split(".")[0]) : undefined)
+    // ~~x~~ is struck through unless the theme sets strikethrough for it, as in Rust's Markdown.
+    // Without any style it keeps the default colors it was drawn with before.
+    if (name === "markup.strikethrough" && style?.strikethrough === undefined) {
+      return { ...cloneStyle(style ?? this.styleDefs.get("default") ?? {}), strikethrough: true }
     }
-
-    const style = this.styleDefs.get(name)
-    if (style) return style
-
-    if (name.includes(".")) {
-      const baseName = name.split(".")[0]
-      if (Object.prototype.hasOwnProperty.call(this.styleDefs, baseName)) {
-        return undefined
-      }
-      return this.styleDefs.get(baseName)
-    }
-
-    return undefined
+    return style ? cloneStyle(style) : undefined
   }
 
   public mergeStyles(...styleNames: string[]): MergedStyle {
     this.guard()
 
-    const cacheKey = styleNames.join(":")
+    const cacheKey = JSON.stringify(styleNames)
     const cached = this.mergedCache.get(cacheKey)
-    if (cached) return cached
+    if (cached) return cloneStyle(cached)
 
     const styleDefinition: StyleDefinition = {}
 
@@ -219,28 +250,20 @@ export class SyntaxStyle {
 
       if (style.fg) styleDefinition.fg = style.fg
       if (style.bg) styleDefinition.bg = style.bg
-      if (style.bold !== undefined) styleDefinition.bold = style.bold
-      if (style.italic !== undefined) styleDefinition.italic = style.italic
-      if (style.underline !== undefined) styleDefinition.underline = style.underline
-      if (style.dim !== undefined) styleDefinition.dim = style.dim
+      for (const name of attributeNames) {
+        if (style[name] !== undefined) styleDefinition[name] = style[name]
+      }
     }
-
-    const attributes = createTextAttributes({
-      bold: styleDefinition.bold,
-      italic: styleDefinition.italic,
-      underline: styleDefinition.underline,
-      dim: styleDefinition.dim,
-    })
 
     const merged: MergedStyle = {
       fg: styleDefinition.fg,
       bg: styleDefinition.bg,
-      attributes,
+      attributes: createTextAttributes(styleDefinition),
     }
 
     this.mergedCache.set(cacheKey, merged)
 
-    return merged
+    return cloneStyle(merged)
   }
 
   public clearCache(): void {
@@ -255,7 +278,7 @@ export class SyntaxStyle {
 
   public getAllStyles(): Map<string, StyleDefinition> {
     this.guard()
-    return new Map(this.styleDefs)
+    return new Map(Array.from(this.styleDefs, ([name, style]) => [name, cloneStyle(style)]))
   }
 
   public getRegisteredNames(): string[] {
@@ -265,10 +288,13 @@ export class SyntaxStyle {
 
   public destroy(): void {
     if (this._destroyed) return
-    this._destroyed = true
-    this.nameCache.clear()
-    this.styleDefs.clear()
-    this.mergedCache.clear()
-    this.lib.destroySyntaxStyle(this.stylePtr)
+    this.lib.getYogaHost().runMutation(() => {
+      if (!this.native.owner.disposed)
+        this.lib.destroyContextSyntaxStyle(this.native.handle.context, this.native.handle)
+      this._destroyed = true
+      this.nameCache.clear()
+      this.styleDefs.clear()
+      this.mergedCache.clear()
+    })
   }
 }

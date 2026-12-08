@@ -1,26 +1,21 @@
 /* @refresh skip */
 import {
-  BaseRenderable,
+  type BaseRenderable,
   createTextAttributes,
   ImageRenderable,
-  InputRenderable,
-  InputRenderableEvents,
+  isRenderable,
   isTextNodeRenderable,
-  isEditBufferRenderable,
-  parseColor,
   Renderable,
   RootTextNodeRenderable,
-  ScrollBoxRenderable,
-  SelectRenderable,
-  SelectRenderableEvents,
-  TabSelectRenderable,
-  TabSelectRenderableEvents,
+  setRenderableProp,
   TextNodeRenderable,
   TextRenderable,
+  TextTableRenderable,
+  type RenderContext,
   type TextNodeOptions,
 } from "@opentui/core"
 import { decodeHTMLStrict } from "entities"
-import { onCleanup, useContext } from "solid-js"
+import { createContext, onCleanup, useContext } from "solid-js"
 import { createRenderer } from "./renderer/index.js"
 import { getComponentCatalogue, RendererContext, SlotRenderable } from "./elements/index.js"
 import { getNextId } from "./utils/id-counter.js"
@@ -35,6 +30,9 @@ class TextNode extends TextNodeRenderable {
 }
 
 export type DomNode = BaseRenderable
+
+/** @internal Portal allocation target, separate from the renderer exposed to application hooks. */
+export const RenderableContext = createContext<() => RenderContext>()
 
 /**
  * Gets the id of a node, or content if it's a text chunk.
@@ -68,13 +66,14 @@ function _insertNode(parent: DomNode, node: DomNode, anchor?: DomNode): void {
     node instanceof TextNode,
   )
 
-  if (node instanceof SlotRenderable) {
-    node.parent = parent
-    node = node.getSlotChild(parent)
+  const slot = node instanceof SlotRenderable ? node : undefined
+  if (slot) {
+    slot.parent = parent
+    node = slot.getSlotChild(parent)
   }
 
   if (anchor && anchor instanceof SlotRenderable) {
-    anchor = anchor.getSlotChild(parent)
+    anchor = anchor.getSlotChildForRemoval(parent)
   }
 
   if (isTextNodeRenderable(node)) {
@@ -89,25 +88,26 @@ function _insertNode(parent: DomNode, node: DomNode, anchor?: DomNode): void {
   }
 
   // Renderable nodes
-  if (!(parent instanceof BaseRenderable)) {
+  if (!isRenderable(parent)) {
     console.error("[INSERT]", "Tried to mount a non base renderable")
     // Can't be a noop, have to panic
     throw new Error("Tried to mount a non base renderable")
   }
 
-  if (!anchor) {
-    parent.add(node)
-    return
+  let anchorIndex: number | undefined
+  if (anchor) {
+    const children = getNodeChildren(parent)
+    anchorIndex = children.indexOf(anchor)
+    if (anchorIndex === -1) {
+      log("[INSERT]", "Could not find anchor", logId(parent), logId(anchor), "[children]", ...children.map((c) => c.id))
+    }
   }
 
-  const children = getNodeChildren(parent)
+  // Insert through the wide BaseRenderable contract, which validates children at runtime.
+  ;(parent as BaseRenderable).add(node, anchorIndex)
 
-  const anchorIndex = children.indexOf(anchor)
-  if (anchorIndex === -1) {
-    log("[INSERT]", "Could not find anchor", logId(parent), logId(anchor), "[children]", ...children.map((c) => c.id))
-  }
-
-  parent.add(node, anchorIndex)
+  // Hosts such as LineNumberRenderable ignore children they do not render.
+  if (slot && !node.parent) node.destroy()
 }
 
 function _removeNode(parent: DomNode, node: DomNode): void {
@@ -133,12 +133,14 @@ function _removeNode(parent: DomNode, node: DomNode): void {
   slotParent?.didRemoveSlotChild(parent, node)
 
   process.nextTick(() => {
-    if (node instanceof BaseRenderable && !node.parent) {
+    if (isRenderable(node) && !node.parent) {
       node.destroyRecursively()
       return
     }
   })
 }
+
+export { _removeNode as removeNode }
 
 function _createTextNode(value: string | number, decodeEntities: boolean): TextNode {
   log("Creating text node:", value)
@@ -165,19 +167,11 @@ function _getParentNode(childNode: DomNode): DomNode | undefined {
   if (parent instanceof RootTextNodeRenderable) {
     parent = parent.textParent ?? undefined
   }
-  // ScrollBox delegates add/remove to its internal `content` wrapper
-  // (scrollbox → wrapper → viewport → content), so children report
-  // `content` as their parent. Return the ScrollBox so the identity
-  // check in cleanChildren (getParentNode(el) === parent) succeeds.
-  const scrollBoxCandidate = parent?.parent?.parent?.parent
-  if (scrollBoxCandidate instanceof ScrollBoxRenderable && scrollBoxCandidate.content === parent) {
-    parent = scrollBoxCandidate
-  }
   return parent
 }
 
-export const {
-  render: _render,
+const {
+  render: renderRoot,
   effect,
   memo,
   createComponent,
@@ -193,7 +187,7 @@ export const {
   createElement(tagName: string): DomNode {
     log("Creating element:", tagName)
     const id = getNextId(tagName)
-    const solidRenderer = useContext(RendererContext)
+    const solidRenderer = useContext(RenderableContext)?.() ?? useContext(RendererContext)
     if (!solidRenderer) {
       throw new Error("No renderer found")
     }
@@ -230,13 +224,8 @@ export const {
   setProperty(node: DomNode, name: string, value: any, prev: any): void {
     if (name.startsWith("on:")) {
       const eventName = name.slice(3)
-      if (value) {
-        node.on(eventName, value)
-      }
-      if (prev) {
-        node.off(eventName, prev)
-      }
-
+      if (prev) node.off(eventName, prev)
+      if (value) node.on(eventName, value)
       return
     }
 
@@ -247,9 +236,9 @@ export const {
       }
 
       if (name === "style") {
-        node.attributes |= createTextAttributes(value)
-        node.fg = value.fg ? parseColor(value.fg) : node.fg
-        node.bg = value.bg ? parseColor(value.bg) : node.bg
+        node.attributes = (node.attributes & ~createTextAttributes(prev)) | createTextAttributes(value)
+        node.fg = value?.fg
+        node.bg = value?.bg
         return
       }
 
@@ -261,108 +250,20 @@ export const {
         log("Id mapped", node.id, "=", value)
         node[name] = value
         break
-      case "focused":
-        if (!(node instanceof Renderable)) return
-        if (value) {
-          node.focus()
-        } else {
-          node.blur()
-        }
-        break
-      case "onChange":
-        let event: string | undefined = undefined
-        if (node instanceof SelectRenderable) {
-          event = SelectRenderableEvents.SELECTION_CHANGED
-        } else if (node instanceof TabSelectRenderable) {
-          event = TabSelectRenderableEvents.SELECTION_CHANGED
-        } else if (node instanceof InputRenderable) {
-          event = InputRenderableEvents.CHANGE
-        }
-        if (!event) break
-
-        if (value) {
-          node.on(event, value)
-        }
-        if (prev) {
-          node.off(event, prev)
-        }
-        break
-      case "onInput":
-        if (node instanceof InputRenderable) {
-          if (value) {
-            node.on(InputRenderableEvents.INPUT, value)
-          }
-
-          if (prev) {
-            node.off(InputRenderableEvents.INPUT, prev)
-          }
-        }
-
-        break
-      case "onSubmit":
-        if (node instanceof InputRenderable) {
-          if (value) {
-            node.on(InputRenderableEvents.ENTER, value)
-          }
-
-          if (prev) {
-            node.off(InputRenderableEvents.ENTER, prev)
-          }
-        } else {
-          // @ts-expect-error todo validate if prop is actually settable
-          node[name] = value
-        }
-        break
-      case "onSelect":
-        if (node instanceof SelectRenderable) {
-          if (value) {
-            node.on(SelectRenderableEvents.ITEM_SELECTED, value)
-          }
-
-          if (prev) {
-            node.off(SelectRenderableEvents.ITEM_SELECTED, prev)
-          }
-        } else if (node instanceof TabSelectRenderable) {
-          if (value) {
-            node.on(TabSelectRenderableEvents.ITEM_SELECTED, value)
-          }
-
-          if (prev) {
-            node.off(TabSelectRenderableEvents.ITEM_SELECTED, prev)
-          }
-        }
-        break
-      case "style":
-        const nextStyle = value ?? {}
-        const previousStyle = prev ?? {}
-        if (isEditBufferRenderable(node) && previousStyle.selectionOccupancy && !nextStyle.selectionOccupancy) {
-          node.selectionOccupancy = undefined
-        }
-        if (node instanceof ImageRenderable) {
-          for (const prop in previousStyle) {
-            if (Object.prototype.hasOwnProperty.call(nextStyle, prop)) continue
-            if (prop !== "fit" && prop !== "protocol") continue
-            node[prop] = undefined
-          }
-        }
-        for (const prop in nextStyle) {
-          const propVal = nextStyle[prop]
-          if (propVal === previousStyle[prop]) continue
-          // @ts-expect-error todo validate if prop is actually settable
-          node[prop] = propVal
-        }
-        break
       case "text":
       case "content": {
-        const textValue = typeof value === "string" ? value : Array.isArray(value) ? value.join("") : `${value}`
+        if (name === "content" && node instanceof TextTableRenderable) {
+          node.content = value
+          break
+        }
+        const textValue = typeof value === "string" ? value : Array.isArray(value) ? value.join("") : `${value ?? ""}`
         // @ts-expect-error todo validate if prop is actually settable
         node[name] = textValue
         break
       }
 
       default:
-        // @ts-expect-error todo validate if prop is actually settable
-        node[name] = value
+        setRenderableProp(node, name, value, prev)
     }
   },
 
@@ -425,3 +326,31 @@ export const {
     return nextSibling
   },
 })
+
+export {
+  effect,
+  memo,
+  createComponent,
+  createElement,
+  createTextNode,
+  insertNode,
+  insert,
+  spread,
+  setProp,
+  mergeProps,
+  use,
+}
+
+/** @internal Start an independent root without inheriting a Portal allocation target. */
+export function _render(code: () => DomNode, root: DomNode): () => void {
+  return renderRoot(
+    () =>
+      RenderableContext.Provider({
+        value: root instanceof Renderable ? () => root.ctx : undefined,
+        get children() {
+          return code() as any
+        },
+      }) as unknown as DomNode,
+    root,
+  )
+}

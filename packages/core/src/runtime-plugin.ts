@@ -14,9 +14,8 @@
  * - a matched `onLoad` cannot safely fall through, so loaders must be narrow.
  * - Bun may canonicalize paths before `onLoad`, so loaders are registered for
  *   both the resolved path spelling and its realpath, then canonical-checked.
- * - Bun may native-load `node_modules` ESM without firing `onResolve` for
- *   nested package imports, so `node_modules` ESM is recursively prescanned and
- *   only files that actually need runtime rewriting get exact-path loaders.
+ * - Bun may load package imports without firing `onResolve`. Prescan installed ESM
+ *   and linked ESM dependencies of local sources for files that need an exact loader.
  *
  * Behavior:
  * - non-`node_modules` source files get a dedicated rewrite loader immediately.
@@ -26,9 +25,15 @@
  *   untouched.
  * - optional bare-specifier rewriting is preserved for sibling files in
  *   packages already marked for runtime rewriting.
+ * - bare specifiers matched by `preserve` are never rewritten, so host
+ *   `build.module` registrations resolve them directly.
+ * - prescanning does not follow runtime-module or preserved specifiers into
+ *   their on-disk copies, because those copies are never loaded.
  *
  * Notes:
- * - import scanning is regex-based, not a full parser.
+ * - import scanning is regex-based, not a full parser. A match that starts
+ *   immediately inside quotes is left unchanged so string literals such as
+ *   `'from "@opentui/core"'` are not rewritten.
  * - CJS helper libraries that themselves import runtime modules are still not
  *   supported.
  * - `package.json#type` caching is per plugin setup, not module-global, so a
@@ -43,6 +48,7 @@ import * as coreRuntime from "@opentui/core"
 export type RuntimeModuleExports = Record<string, unknown>
 export type RuntimeModuleLoader = () => RuntimeModuleExports | Promise<RuntimeModuleExports>
 export type RuntimeModuleEntry = RuntimeModuleExports | RuntimeModuleLoader
+export type RuntimeSpecifierPreserve = readonly string[] | ReadonlySet<string> | ((specifier: string) => boolean)
 
 interface SourceAnalysis {
   importSpecifiers: string[]
@@ -57,6 +63,7 @@ export interface RuntimePluginRewriteOptions {
 export interface CreateRuntimePluginOptions {
   core?: RuntimeModuleEntry
   additional?: Record<string, RuntimeModuleEntry>
+  preserve?: RuntimeSpecifierPreserve
   rewrite?: RuntimePluginRewriteOptions
 }
 
@@ -91,27 +98,15 @@ const exactSpecifierFilter = (specifier: string): RegExp => {
 
 const exactPathFilter = (paths: string[]): RegExp => {
   const candidates = [...new Set(paths.map(sourcePath))]
-  return new RegExp(`^(?:${candidates.map(escapeRegExp).join("|")})(?:[?#].*)?$`)
+  return new RegExp(`^(?:${candidates.map(escapeRegExp).join("|")})(?:\\?.*)?$`)
 }
 
 export const runtimeModuleIdForSpecifier = (specifier: string): string => {
   return `${RUNTIME_MODULE_PREFIX}${encodeURIComponent(specifier)}`
 }
 
-const resolveRuntimeModuleExports = async (moduleEntry: RuntimeModuleEntry): Promise<RuntimeModuleExports> => {
-  if (typeof moduleEntry === "function") {
-    return await moduleEntry()
-  }
-
-  return moduleEntry
-}
-
-const sourcePath = (path: string): string => {
-  const searchIndex = path.indexOf("?")
-  const hashIndex = path.indexOf("#")
-  const end = [searchIndex, hashIndex].filter((index) => index >= 0).sort((a, b) => a - b)[0]
-  return end === undefined ? path : path.slice(0, end)
-}
+// Bun passes a file path, with the import's query if it has one. A "#" before the query is part of the file name.
+const sourcePath = (path: string): string => path.split("?", 1)[0]!
 
 const normalizedSourcePathByPath = new Map<string, string>()
 
@@ -176,15 +171,8 @@ const packageTypeForPath = (
   }
 }
 
-const isNodeModulesEsmPath = (
-  path: string,
-  packageTypeByPackageJsonPath: Map<string, "module" | "commonjs">,
-): boolean => {
+const isEsmPath = (path: string, packageTypeByPackageJsonPath: Map<string, "module" | "commonjs">): boolean => {
   const normalizedPath = normalizeSourcePath(path)
-
-  if (!isNodeModulesPath(normalizedPath)) {
-    return false
-  }
 
   if (
     normalizedPath.endsWith(".mjs") ||
@@ -264,6 +252,11 @@ const resolveImportSpecifierPatterns = [
   /(require\s*\(\s*["'])([^"']+)(["']\s*\))/g,
 ] as const
 
+const isImportLikeMatchInsideQuotes = (code: string, offset: number): boolean => {
+  const previous = code[offset - 1]
+  return previous === '"' || previous === "'" || previous === "`"
+}
+
 const isBareSpecifier = (specifier: string): boolean => {
   if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("\\")) {
     return false
@@ -304,14 +297,21 @@ const rewriteImportSpecifiers = (code: string, resolveReplacement: (specifier: s
   let transformedCode = code
 
   for (const pattern of resolveImportSpecifierPatterns) {
-    transformedCode = transformedCode.replace(pattern, (fullMatch, prefix, specifier, suffix) => {
-      const replacement = resolveReplacement(specifier)
-      if (!replacement || replacement === specifier) {
-        return fullMatch
-      }
+    transformedCode = transformedCode.replace(
+      pattern,
+      (fullMatch: string, prefix: string, specifier: string, suffix: string, offset: number) => {
+        if (isImportLikeMatchInsideQuotes(transformedCode, offset)) {
+          return fullMatch
+        }
 
-      return `${prefix}${replacement}${suffix}`
-    })
+        const replacement = resolveReplacement(specifier)
+        if (!replacement || replacement === specifier) {
+          return fullMatch
+        }
+
+        return `${prefix}${replacement}${suffix}`
+      },
+    )
   }
 
   return transformedCode
@@ -321,8 +321,11 @@ const collectImportSpecifiers = (code: string): string[] => {
   const specifiers = new Set<string>()
 
   for (const pattern of resolveImportSpecifierPatterns) {
-    code.replace(pattern, (_fullMatch, _prefix, specifier) => {
-      specifiers.add(specifier)
+    code.replace(pattern, (_fullMatch: string, _prefix: string, specifier: string, _suffix: string, offset: number) => {
+      if (!isImportLikeMatchInsideQuotes(code, offset)) {
+        specifiers.add(specifier)
+      }
+
       return _fullMatch
     })
   }
@@ -383,13 +386,26 @@ const resolveSourcePathFromSpecifier = (specifier: string, importer: string): st
   return null
 }
 
-const rewriteImportsFromResolveParents = (code: string, resolveParentsByRecency: string[]): string => {
+const createPreservePredicate = (preserve: RuntimeSpecifierPreserve | undefined): ((specifier: string) => boolean) => {
+  if (typeof preserve === "function") {
+    return (specifier) => isBareSpecifier(specifier) && preserve(specifier)
+  }
+
+  const specifiers = new Set(preserve)
+  return (specifier) => isBareSpecifier(specifier) && specifiers.has(specifier)
+}
+
+const rewriteImportsFromResolveParents = (
+  code: string,
+  resolveParentsByRecency: string[],
+  isPreservedSpecifier: (specifier: string) => boolean,
+): string => {
   if (resolveParentsByRecency.length === 0) {
     return code
   }
 
   const resolveFromParents = (specifier: string): string | null => {
-    if (!isBareSpecifier(specifier)) {
+    if (!isBareSpecifier(specifier) || isPreservedSpecifier(specifier)) {
       return null
     }
 
@@ -424,20 +440,18 @@ export function createRuntimePlugin(input: CreateRuntimePluginOptions = {}): Bun
     runtimeModules.set(specifier, moduleEntry)
   }
 
-  const runtimeModuleIdsBySpecifier = new Map<string, string>()
-  for (const specifier of runtimeModules.keys()) {
-    runtimeModuleIdsBySpecifier.set(specifier, runtimeModuleIdForSpecifier(specifier))
-  }
+  const isPreservedSpecifier = createPreservePredicate(input.preserve)
 
   return {
     name: "bun-plugin-opentui-runtime-modules",
     setup: (build) => {
+      const runtimeModuleIdsBySpecifier = new Map<string, string>()
       const resolveParentsByRecency: string[] = []
       const installedRewriteLoaders = new Set<string>()
       const nodeModulesBareRewritePackageRoots = new Set<string>()
       const packageTypeByPackageJsonPath = new Map<string, "module" | "commonjs">()
       const sourceAnalysisByPath = new Map<string, SourceAnalysis>()
-      const nodeModulesRuntimeRewritePathsByPath = new Map<string, string[]>()
+      const scannedNodeModulesPaths = new Set<string>()
 
       const installRewriteLoader = (path: string): void => {
         const resolvedTargetPath = sourcePath(path)
@@ -476,7 +490,7 @@ export function createRuntimePlugin(input: CreateRuntimePluginOptions = {}): Bun
           }
 
           const transformedContents = shouldRewriteBareSpecifiers
-            ? rewriteImportsFromResolveParents(runtimeRewrittenContents, resolveParentsByRecency)
+            ? rewriteImportsFromResolveParents(runtimeRewrittenContents, resolveParentsByRecency, isPreservedSpecifier)
             : runtimeRewrittenContents
 
           return {
@@ -488,7 +502,8 @@ export function createRuntimePlugin(input: CreateRuntimePluginOptions = {}): Bun
 
       const analyzeSourcePath = (path: string): SourceAnalysis => {
         const normalizedPath = normalizeSourcePath(path)
-        const cachedAnalysis = sourceAnalysisByPath.get(normalizedPath)
+        const cache = isNodeModulesPath(normalizedPath) ? sourceAnalysisByPath : undefined
+        const cachedAnalysis = cache?.get(normalizedPath)
         if (cachedAnalysis) {
           return cachedAnalysis
         }
@@ -499,7 +514,7 @@ export function createRuntimePlugin(input: CreateRuntimePluginOptions = {}): Bun
         } catch (error) {
           if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
             const analysis = { importSpecifiers: [], needsRuntimeSpecifierRewrite: false }
-            sourceAnalysisByPath.set(normalizedPath, analysis)
+            cache?.set(normalizedPath, analysis)
             return analysis
           }
           throw error
@@ -513,62 +528,36 @@ export function createRuntimePlugin(input: CreateRuntimePluginOptions = {}): Bun
           ),
         }
 
-        sourceAnalysisByPath.set(normalizedPath, analysis)
+        cache?.set(normalizedPath, analysis)
         return analysis
       }
 
-      const collectNodeModulesRuntimeRewritePaths = (path: string, visiting = new Set<string>()): string[] => {
+      const scanPackageImports = (path: string, visited = new Set<string>()): void => {
         const normalizedPath = normalizeSourcePath(path)
-
-        if (!isNodeModulesEsmPath(normalizedPath, packageTypeByPackageJsonPath)) {
-          return []
-        }
-
-        const cachedPaths = nodeModulesRuntimeRewritePathsByPath.get(normalizedPath)
-        if (cachedPaths) {
-          return cachedPaths
-        }
-
-        if (visiting.has(normalizedPath)) {
-          return []
-        }
-
-        visiting.add(normalizedPath)
-
-        const rewritePaths = new Set<string>()
+        const installed = isNodeModulesPath(normalizedPath)
+        const seen = installed ? scannedNodeModulesPaths : visited
+        if (seen.has(normalizedPath)) return
+        seen.add(normalizedPath)
         const analysis = analyzeSourcePath(normalizedPath)
-
-        if (analysis.needsRuntimeSpecifierRewrite) {
-          rewritePaths.add(normalizedPath)
-        }
+        if (analysis.needsRuntimeSpecifierRewrite) installRewriteLoader(path)
 
         for (const specifier of analysis.importSpecifiers) {
+          if (runtimeModuleIdsBySpecifier.has(specifier) || isPreservedSpecifier(specifier)) continue
+          // Bun resolves relative imports in local sources through onResolve, but can skip bare imports.
+          if (!installed && !isBareSpecifier(specifier)) continue
+
           const resolvedPath = resolveSourcePathFromSpecifier(specifier, normalizedPath)
-          if (!resolvedPath || !isNodeModulesEsmPath(resolvedPath, packageTypeByPackageJsonPath)) {
-            continue
-          }
-
-          for (const nestedPath of collectNodeModulesRuntimeRewritePaths(resolvedPath, visiting)) {
-            rewritePaths.add(nestedPath)
-          }
+          // A local parent's new bare edge is only for linked packages, not arbitrary installed dependencies.
+          if (!resolvedPath || (!installed && isNodeModulesPath(normalizeSourcePath(resolvedPath)))) continue
+          if (isEsmPath(resolvedPath, packageTypeByPackageJsonPath)) scanPackageImports(resolvedPath, visited)
         }
-
-        visiting.delete(normalizedPath)
-
-        const resolvedRewritePaths = [...rewritePaths]
-        nodeModulesRuntimeRewritePathsByPath.set(normalizedPath, resolvedRewritePaths)
-        return resolvedRewritePaths
       }
 
-      for (const [specifier, moduleEntry] of runtimeModules.entries()) {
-        const moduleId = runtimeModuleIdsBySpecifier.get(specifier)
-
-        if (!moduleId) {
-          continue
-        }
-
+      for (const [specifier, moduleEntry] of runtimeModules) {
+        const moduleId = runtimeModuleIdForSpecifier(specifier)
+        runtimeModuleIdsBySpecifier.set(specifier, moduleId)
         build.module(moduleId, async () => ({
-          exports: await resolveRuntimeModuleExports(moduleEntry),
+          exports: typeof moduleEntry === "function" ? await moduleEntry() : moduleEntry,
           loader: "object",
         }))
 
@@ -589,6 +578,7 @@ export function createRuntimePlugin(input: CreateRuntimePluginOptions = {}): Bun
 
         if (!nodeModulesPath) {
           installRewriteLoader(path)
+          scanPackageImports(path)
           return undefined
         }
 
@@ -596,9 +586,7 @@ export function createRuntimePlugin(input: CreateRuntimePluginOptions = {}): Bun
           return undefined
         }
 
-        for (const rewritePath of collectNodeModulesRuntimeRewritePaths(path)) {
-          installRewriteLoader(rewritePath)
-        }
+        if (isEsmPath(path, packageTypeByPackageJsonPath)) scanPackageImports(path)
 
         const packageRoot = nodeModulesPackageRootForPath(path)
         if (

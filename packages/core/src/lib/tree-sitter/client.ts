@@ -1,11 +1,8 @@
 import { EventEmitter } from "events"
-import { createDebounce, clearDebounceScope, DebounceController } from "../debounce.js"
-import { ProcessQueue } from "../queue.js"
 import type {
   TreeSitterClientOptions,
   TreeSitterClientEvents,
   BufferState,
-  ParsedBuffer,
   FiletypeParserOptions,
   Edit,
   PerformanceStats,
@@ -35,13 +32,6 @@ registerEnvVar({
 
 declare global {
   const OTUI_TREE_SITTER_WORKER_PATH: string
-}
-
-interface EditQueueItem {
-  edits: Edit[]
-  newContent: string
-  version: number
-  isReset?: boolean
 }
 
 type TreeSitterWorkerPath = string | URL
@@ -81,8 +71,8 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
     | undefined
   private messageCallbacks = new Map<string, PendingRequest>()
   private messageIdCounter: number = 0
-  private editQueues: Map<number, ProcessQueue<EditQueueItem>> = new Map()
-  private debouncer: DebounceController
+  // The version of each buffer's last reset sent to the worker.
+  private resetVersions = new Map<number, number>()
   private options: TreeSitterClientOptions
   private destroyCallbacks = new Set<() => void>()
   private lifecycleGeneration = 0
@@ -93,7 +83,6 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
   constructor(options: TreeSitterClientOptions, internalOptions: TreeSitterClientInternalOptions = {}) {
     super()
     this.options = options
-    this.debouncer = createDebounce("tree-sitter-client")
     if (internalOptions.autoStartWorker ?? true) {
       this.startWorker()
     }
@@ -186,9 +175,8 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
     this.initializePromise = undefined
     this.rejectActiveInitialization(error)
     this.rejectPendingRequests(error)
-    this.editQueues.clear()
+    this.resetVersions.clear()
     this.buffers.clear()
-    this.debouncer.clear()
 
     try {
       void Promise.resolve(worker.terminate()).catch(() => {})
@@ -396,6 +384,41 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
     content: string,
     filetype: string,
   ): Promise<{ highlights?: SimpleHighlight[]; warning?: string; error?: string }> {
+    return this.request({
+      type: "ONESHOT_HIGHLIGHT",
+      content,
+      filetype,
+      messageId: `oneshot_${this.messageIdCounter++}`,
+    })
+  }
+
+  /**
+   * @internal Appends `text` at `offset` to the worker's copy `copyId` (created by the first append, at offset 0; free
+   * it with `removeCopy`), parses it with the tree it kept, and answers the highlights of the whole copy. An offset
+   * that differs from the copy's length is an error. Copies have their own ids, apart from buffers.
+   */
+  public async highlightAppend(
+    copyId: number,
+    offset: number,
+    text: string,
+    filetype: string,
+  ): Promise<{ highlights?: SimpleHighlight[]; warning?: string; error?: string }> {
+    const messageId = `append_${this.messageIdCounter++}`
+    return this.request({ type: "APPEND_HIGHLIGHT", copyId, offset, text, filetype, messageId })
+  }
+
+  /** @internal Frees copy `copyId`. An append still waiting for the worker to start posts first, so this waits too. */
+  public async removeCopy(copyId: number): Promise<void> {
+    if (!this.initialized) {
+      if (!this.initializePromise) return
+      await this.initialize().catch(() => {})
+    }
+    if (this.worker) this.sendWorkerMessage({ type: "DISPOSE_COPY", copyId })
+  }
+
+  private async request(
+    message: Extract<TreeSitterWorkerRequest, { type: "ONESHOT_HIGHLIGHT" | "APPEND_HIGHLIGHT" }>,
+  ): Promise<{ highlights?: SimpleHighlight[]; warning?: string; error?: string }> {
     if (!this.initialized) {
       try {
         await this.initialize()
@@ -403,17 +426,11 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
         return { error: "Could not highlight because of initialization error" }
       }
     }
-
-    const messageId = `oneshot_${this.messageIdCounter++}`
+    const messageId = message.messageId
     return new Promise((resolve, reject) => {
       this.messageCallbacks.set(messageId, { resolve, reject })
       try {
-        this.sendWorkerMessage({
-          type: "ONESHOT_HIGHLIGHT",
-          content,
-          filetype,
-          messageId,
-        })
+        this.sendWorkerMessage(message)
       } catch (error) {
         this.messageCallbacks.delete(messageId)
         reject(error instanceof Error ? error : new Error(String(error)))
@@ -431,8 +448,12 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
           return
         }
 
+        // A stale reply resets unless a later reset was sent: replies come in order, so that reset's reply is still to
+        // come. An edit's reply covers only its changed range, so a reply at the last reset's version resets too.
         if (buffer.version !== message.version) {
-          this.resetBuffer(message.bufferId, buffer.version, buffer.content)
+          if ((this.resetVersions.get(message.bufferId) ?? -Infinity) <= message.version) {
+            this.resetBuffer(message.bufferId, buffer.version, buffer.content)
+          }
           return
         }
 
@@ -572,25 +593,28 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
     version: number = 1,
     autoInitialize: boolean = true,
   ): Promise<boolean> {
-    if (!this.initialized) {
-      if (!autoInitialize) {
-        this.emitError("Could not create buffer because client is not initialized")
-        return false
-      }
-      try {
-        await this.initialize()
-      } catch (error) {
-        this.emitError("Could not create buffer because of initialization error")
-        return false
-      }
+    if (!this.initialized && !autoInitialize) {
+      this.emitError("Could not create buffer because client is not initialized")
+      return false
     }
-
     if (this.buffers.has(id)) {
       throw new Error(`Buffer with id ${id} already exists`)
     }
 
-    // Set buffer state immediately to avoid race conditions
-    this.buffers.set(id, { id, content, filetype, version, hasParser: false })
+    // A removeBuffer, or another createBuffer of this id, replaces this record; this call then returns false.
+    const created: BufferState = { id, content, filetype, version, hasParser: false }
+    this.buffers.set(id, created)
+    const drop = () => this.buffers.get(id) === created && this.buffers.delete(id)
+    if (!this.initialized) {
+      try {
+        await this.initialize()
+      } catch (error) {
+        drop()
+        this.emitError("Could not create buffer because of initialization error")
+        return false
+      }
+      if (this.buffers.get(id) !== created) return false
+    }
 
     const messageId = `init_${this.messageIdCounter++}`
     const response = await new Promise<{ hasParser: boolean; warning?: string; error?: string }>((resolve, reject) => {
@@ -608,8 +632,9 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
         this.messageCallbacks.delete(messageId)
         reject(error instanceof Error ? error : new Error(String(error)))
       }
-    })
+    }).catch((error) => (drop(), Promise.reject(error)))
 
+    if (this.buffers.get(id) !== created) return false
     if (!response.hasParser) {
       this.emit("buffer:initialized", id, false)
       if (filetype !== "plaintext") {
@@ -618,9 +643,7 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
       return false
     }
 
-    // Update buffer state to indicate it has a parser
-    const bufferState: ParsedBuffer = { id, content, filetype, version, hasParser: true }
-    this.buffers.set(id, bufferState)
+    this.buffers.set(id, { id, content, filetype, version, hasParser: true })
 
     this.emit("buffer:initialized", id, true)
     return true
@@ -636,54 +659,29 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
       return
     }
 
-    // Update buffer state
+    // The worker runs a buffer's messages in the order they are posted, so edits and resets apply in call order.
     this.buffers.set(id, { ...buffer, content: newContent, version })
-
-    if (!this.editQueues.has(id)) {
-      this.editQueues.set(
-        id,
-        new ProcessQueue<EditQueueItem>((item) =>
-          this.processEdit(id, item.edits, item.newContent, item.version, item.isReset),
-        ),
-      )
-    }
-
-    const bufferQueue = this.editQueues.get(id)!
-    bufferQueue.enqueue({ edits, newContent, version })
-  }
-
-  private async processEdit(
-    bufferId: number,
-    edits: Edit[],
-    newContent: string,
-    version: number,
-    isReset = false,
-  ): Promise<void> {
-    this.sendWorkerMessage({
-      type: isReset ? "RESET_BUFFER" : "HANDLE_EDITS",
-      bufferId,
-      version,
-      content: newContent,
-      edits,
-    })
+    this.sendWorkerMessage({ type: "HANDLE_EDITS", bufferId: id, version, content: newContent, edits })
   }
 
   public async removeBuffer(bufferId: number): Promise<void> {
+    this.buffers.delete(bufferId)
+    this.resetVersions.delete(bufferId)
+    // A client that is not initialized has no worker buffers, only createBuffer records waiting for it to start.
     if (!this.initialized) {
       return
-    }
-
-    this.buffers.delete(bufferId)
-
-    if (this.editQueues.has(bufferId)) {
-      this.editQueues.get(bufferId)?.clear()
-      this.editQueues.delete(bufferId)
     }
 
     if (this.worker) {
       await new Promise<boolean>((resolve, reject) => {
         const messageId = `dispose_${bufferId}`
-        this.messageCallbacks.set(messageId, { resolve, reject })
+        // An overlapping removeBuffer of this id replaces the stored callback, so it settles the earlier call too.
+        const previous = this.messageCallbacks.get(messageId)
+        const callback = {
+          resolve: (disposed: boolean) => (previous?.resolve(disposed), resolve(disposed)),
+          reject: (error: Error) => (previous?.reject(error), reject(error)),
+        }
+        this.messageCallbacks.set(messageId, callback)
         try {
           this.sendWorkerMessage({
             type: "DISPOSE_BUFFER",
@@ -692,21 +690,19 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
         } catch (error) {
           console.error("Error disposing buffer", error)
           this.messageCallbacks.delete(messageId)
-          resolve(false)
+          callback.resolve(false)
         }
 
-        // Add a timeout in case the worker doesn't respond
+        // Add a timeout in case the worker doesn't respond; a later removeBuffer of this id reuses messageId
         setTimeout(() => {
-          if (this.messageCallbacks.has(messageId)) {
+          if (this.messageCallbacks.get(messageId) === callback) {
             this.messageCallbacks.delete(messageId)
             console.warn({ bufferId }, "Timed out waiting for buffer to be disposed")
-            resolve(false)
+            callback.resolve(false)
           }
         }, 3000)
       })
     }
-
-    this.debouncer.clearDebounce(`reset-${bufferId}`)
   }
 
   public destroy(): Promise<void> {
@@ -738,10 +734,7 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
     }
     this.destroyCallbacks.clear()
 
-    clearDebounceScope("tree-sitter-client")
-    this.debouncer.clear()
-
-    this.editQueues.clear()
+    this.resetVersions.clear()
     this.buffers.clear()
 
     void this.stopWorker().then(
@@ -774,11 +767,9 @@ export class TreeSitterClient extends EventEmitter<TreeSitterClientEvents> {
       return
     }
 
-    // Update buffer state
     this.buffers.set(bufferId, { ...buffer, content, version })
-
-    // Use debouncer to avoid excessive resets
-    this.debouncer.debounce(`reset-${bufferId}`, 10, () => this.processEdit(bufferId, [], content, version, true))
+    this.resetVersions.set(bufferId, version)
+    this.sendWorkerMessage({ type: "RESET_BUFFER", bufferId, version, content, edits: [] })
   }
 
   public getBuffer(bufferId: number): BufferState | undefined {

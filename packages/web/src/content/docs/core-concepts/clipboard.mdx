@@ -48,6 +48,10 @@ await clipboard.dispose()
 connects the terminal path to a `CliRenderer` and its OSC 52 support. `createClipboard()` combines both into one
 service.
 
+OpenTUI no longer has the old `Clipboard(RenderLib, RendererHandle)` adapter. For terminal-only copying, use
+`renderer.copyToClipboardOSC52()` and `renderer.clearClipboardOSC52()`. For destination policies or host access,
+use `createClipboard()` with the services above.
+
 ## Public service API
 
 ```typescript
@@ -74,9 +78,14 @@ The composed service owns the host service passed to `createClipboard()`. The re
 | `terminal-only`  | Terminal only                                                     | Terminal only                              |
 | `host-only`      | Host only                                                         | Skipped unless `allowRemoteHost` is `true` |
 | `best-available` | Host first, then the terminal if the host is unsupported or fails | Terminal only                              |
-| `all-available`  | Both concurrently                                                 | Terminal, plus host with `allowRemoteHost` |
+| `all-available`  | Host first, then the terminal when the host settles               | Terminal, plus host with `allowRemoteHost` |
 
 Skipped destinations report `{ status: "not-attempted" }` in the result.
+
+Host writes can settle out of order, for example when they time out. When operations on one selection overlap, the
+newest one wins, whatever its destination. Each settled `all-available` or `best-available` host write sends the newest
+operation's terminal write, unless the terminal already took it and no host write has taken the selection since, and
+reports that write's result. A newer `host-only` write stops the older operations' terminal writes.
 
 ### Remote sessions
 
@@ -139,16 +148,22 @@ All platforms read and write `text/plain`. Image support varies by platform:
 | macOS               | `image/png` from native PNG data, or TIFF converted to PNG                                    |
 
 Linux selects Wayland when `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` is nonempty and
-`libwayland-client.so.0` supplies the required symbols. It selects X11 when `DISPLAY` is nonempty and `libxcb.so.1`
-supplies the required symbols. Wayland has priority. It can fall back to X11 when Wayland reports unsupported and both
-are available. OpenTUI talks to these protocols directly. It does not invoke `wl-copy`, `wl-paste`, `xclip`, or `xsel`.
+`libwayland-client.so.0` supplies the required symbols. It selects X11 when `DISPLAY` is nonempty; X11 needs no
+library, because OpenTUI speaks the X11 protocol itself. Wayland has priority. It can fall back to X11 when Wayland
+reports unsupported and both are available. OpenTUI talks to these protocols directly. It does not invoke `wl-copy`,
+`wl-paste`, `xclip`, or `xsel`. Wayland needs a data-control protocol; only WSLg reads work without one. GNOME has
+none, so there the clipboard uses X11 through Xwayland. When no backend can serve an operation, the process logs once
+why each backend it tried failed: a library that does not load, a display that does not connect, or a compositor without
+data-control.
 
 Windows uses the Win32 clipboard API and does not invoke PowerShell. macOS uses native pasteboard and image APIs and
 does not invoke `pbcopy` or `pbpaste`.
 
-On Windows Subsystem for Linux (WSL), the standard clipboard supports reads and text writes through the available
-display backend. Primary-selection operations and host clear operations return `unsupported`. WSLg can offer BMP image
-data, which OpenTUI converts to PNG for an `image/png` request.
+On Windows Subsystem for Linux (WSL), the standard clipboard supports reads through the available display backend.
+A host text write returns `unsupported` unless the compositor has data-control, which WSLg lacks, because an X11 write
+can crash WSLg; `best-available` and `all-available` then copy through the terminal. Primary-selection operations and
+host clear operations return `unsupported`. WSLg can offer BMP image data, which OpenTUI converts to PNG for an
+`image/png` request.
 
 ## Writing text
 
@@ -198,10 +213,16 @@ When a service reaches `maxConcurrentOperations`, additional operations resolve 
 not throw. The service exposes the resolved `maxWriteBytes` value, so you can check the text size before you
 write.
 
+On Wayland, a service keeps the text of at most four writes, shared by both selections, to serve pastes. When all four
+are in use, a new write drops the oldest replaced one, one that nobody reads first. A paste from the dropped write,
+which can be of the other selection, ends early and receives cut-off or empty text. The current text of a selection is
+never dropped.
+
 ## Cancellation
 
-Every operation accepts an `AbortSignal`. Cancellation is cooperative. A synchronous platform call that is already
-in progress finishes before the service observes the abort.
+Every operation accepts an `AbortSignal`. Cancellation is cooperative. On Windows and macOS, a cancelled or timed-out
+operation settles at once. A platform call already in progress keeps running, so a timed-out write or clear can still
+take effect, and later operations wait for it.
 
 ```typescript
 import { createHostClipboard } from "@opentui/core"
@@ -252,8 +273,12 @@ if (renderer.isOsc52Supported()) {
 
 Both methods accept an optional `ClipboardTarget` (`Clipboard`, `Primary`, `Select`, or `Secondary`) and return
 `true` only when OpenTUI generates and queues the sequence. They return `false` when policy blocks the operation or a
-local generation or output step fails. `isOsc52Supported()` returns `false` only when the terminal reported OSC 52 as
-unsupported. An `unknown` capability therefore returns `true` from this check.
+local generation or output step fails. They throw when the terminal is not active, for example in a
+`createTestRenderer()` renderer, which skips terminal setup. The renderer adapter does not catch that error, so a
+composed write or clear that tries the terminal rejects. `isOsc52Supported()` returns `false` only when the terminal
+reported OSC 52 as unsupported. An `unknown` capability therefore returns `true` from this check. Copy and clear throw
+after `renderer.destroy()`. `isOsc52Supported()` throws once the Session closes, which happens in a microtask after
+`destroy()`.
 
 ## Disposal
 
@@ -265,8 +290,8 @@ Dispose the service when your application exits:
 
 Keep the service alive while your application runs. On Linux, the OpenTUI process can own the clipboard after
 `writeText()` resolves. Other applications request the data from your process when they paste. `dispose()` is
-asynchronous. Await it before exit, so that the service releases the native resources. `renderer.destroy()` does
-not dispose a clipboard service that you created.
+asynchronous. Await it before exit, so that the service releases the native resources. Each host service owns a
+separate native Context, so `renderer.destroy()` does not dispose a clipboard service that you created.
 
 `dispose()` returns the same promise on repeated calls. If native cleanup rejects, later calls return that same rejected
 promise rather than starting a new cleanup attempt. Put renderer destruction in a `finally` block so a clipboard cleanup

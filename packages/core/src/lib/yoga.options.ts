@@ -15,6 +15,7 @@ import {
   Unit,
   Wrap,
 } from "../yoga.js"
+import { nativeConstants } from "../native-abi.generated.js"
 
 export type AlignString =
   | "auto"
@@ -34,6 +35,7 @@ export type EdgeString = "left" | "top" | "right" | "bottom" | "start" | "end" |
 export type FlexDirectionString = "column" | "column-reverse" | "row" | "row-reverse"
 export type GutterString = "column" | "row" | "all"
 export type JustifyString = "flex-start" | "center" | "flex-end" | "space-between" | "space-around" | "space-evenly"
+export type LayoutModeString = "flex" | "list"
 export type LogLevelString = "error" | "warn" | "info" | "debug" | "verbose" | "fatal"
 export type MeasureModeString = "undefined" | "exactly" | "at-most"
 export type OverflowString = "visible" | "hidden" | "scroll"
@@ -41,11 +43,8 @@ export type PositionTypeString = "static" | "relative" | "absolute"
 export type UnitString = "undefined" | "point" | "percent" | "auto"
 export type WrapString = "no-wrap" | "wrap" | "wrap-reverse"
 
-export function parseAlign(value: string | null | undefined): Align {
-  if (value == null) {
-    return Align.Auto
-  }
-  switch (value.toLowerCase()) {
+function parseAlignment(value: string | null | undefined, fallback: Align): Align {
+  switch (value?.toLowerCase()) {
     case "auto":
       return Align.Auto
     case "flex-start":
@@ -65,50 +64,24 @@ export function parseAlign(value: string | null | undefined): Align {
     case "space-evenly":
       return Align.SpaceEvenly
     default:
-      return Align.Auto
+      return fallback
   }
+}
+
+export function parseAlign(value: string | null | undefined): Align {
+  return parseAlignment(value, Align.Auto)
 }
 
 export function parseAlignItems(value: string | null | undefined): Align {
-  if (value == null) {
-    return Align.Stretch
-  }
-  switch (value.toLowerCase()) {
-    case "auto":
-      return Align.Auto
-    case "flex-start":
-      return Align.FlexStart
-    case "center":
-      return Align.Center
-    case "flex-end":
-      return Align.FlexEnd
-    case "stretch":
-      return Align.Stretch
-    case "baseline":
-      return Align.Baseline
-    case "space-between":
-      return Align.SpaceBetween
-    case "space-around":
-      return Align.SpaceAround
-    case "space-evenly":
-      return Align.SpaceEvenly
-    default:
-      return Align.Stretch
-  }
+  return parseAlignment(value, Align.Stretch)
 }
 
-export function parseBoxSizing(value: string): BoxSizing {
-  if (value == null) {
-    return BoxSizing.BorderBox
-  }
-  switch (value.toLowerCase()) {
-    case "border-box":
-      return BoxSizing.BorderBox
-    case "content-box":
-      return BoxSizing.ContentBox
-    default:
-      return BoxSizing.BorderBox
-  }
+export function parseAlignContent(value: string | null | undefined): Align {
+  return parseAlignment(value, Align.FlexStart)
+}
+
+export function parseBoxSizing(value: string | null | undefined): BoxSizing {
+  return value?.toLowerCase() === "content-box" ? BoxSizing.ContentBox : BoxSizing.BorderBox
 }
 
 export function parseDimension(value: string): Dimension {
@@ -239,6 +212,10 @@ export function parseJustify(value: string | null | undefined): Justify {
     default:
       return Justify.FlexStart
   }
+}
+
+export function parseLayoutMode(value: string | null | undefined): number {
+  return value?.toLowerCase() === "list" ? nativeConstants.OT_LAYOUT_MODE_LIST : nativeConstants.OT_LAYOUT_MODE_FLEX
 }
 
 export function parseLogLevel(value: string): LogLevel {

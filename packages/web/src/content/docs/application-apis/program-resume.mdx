@@ -1,0 +1,86 @@
+---
+title: Program resume
+description: Tell the terminal which command brings the program back after the terminal restarts
+skill:
+  intents: [program-resume, osc7577, terminal, session, renderer]
+---
+
+# Program resume
+
+OpenTUI sends [OSC 7577 Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) reports.
+A report tells the terminal which command brings the program back, for example after the terminal restarts. The
+terminal decides when to run it.
+
+```typescript
+renderer.setProgramResume({ argv: ["myapp", "--session", sessionId], cwd: process.cwd() })
+```
+
+## Token
+
+A terminal that supports the protocol sets `OSC7577_TOKEN` in the program's environment. The renderer reads it when it
+is created, and only when it writes to `process.stdout`: the token belongs to the terminal the process runs in. A
+renderer with another stdout, such as a remote terminal, never reports.
+
+OpenTUI writes each report with a mac made from the token and never writes the token itself. A terminal ignores a
+report unless it set the token.
+
+Remove the variable after the renderer is created, so that no program you start gets the token:
+
+```typescript
+const renderer = await createCliRenderer()
+delete process.env.OSC7577_TOKEN
+```
+
+## Reports
+
+`argv` is the command and its arguments. The first element is a bare command name, such as `myapp`, or an absolute
+path. `cwd` is optional and absolute. No element can contain control characters. A report has at most 64 elements
+and 2048 bytes. The terminal runs the command in a new environment, so report one that is safe to run again.
+
+Report again when the command changes, for example when the user switches to another session. Each report replaces
+the last one.
+
+## Results
+
+`setProgramResume()` and `clearProgramResume()` return `true` when OpenTUI queues the report. They return `false` in
+these cases:
+
+- There is no token, or the renderer does not write to `process.stdout`.
+- The renderer is destroyed: from the moment `destroy()` is called.
+- The session failed, or the process is exiting.
+- The terminal is not active, for example before `setupTerminal()` finishes or while the renderer is suspended.
+- The output queue is full.
+
+The renderer keeps the last report and sends it again, with a new time, each time the terminal becomes active: when
+`setupTerminal()` finishes and after `resume()`. A report made before setup goes out then.
+
+A report that breaks a rule above, such as a relative command path, clears the terminal's record and the kept report,
+then throws.
+
+## Lifetime
+
+OpenTUI never clears the record on its own. `destroy()`, Ctrl+C with `exitOnCtrlC`, exit signals such as SIGHUP and
+SIGTERM, `process.exit()`, and errors all keep it, so the terminal can bring the program back.
+
+Call `clearProgramResume()` when the user ends the program, before `destroy()`:
+
+```typescript
+function quit() {
+  renderer.clearProgramResume()
+  renderer.destroy()
+}
+```
+
+A `destroy` listener is not the place to clear: it also runs on SIGHUP and SIGTERM, when the record must stay, so
+`clearProgramResume()` returns `false` there. The built-in Ctrl+C exit never clears. A program that wants Ctrl+C to
+clear sets `exitOnCtrlC: false` and handles Ctrl+C itself.
+
+## Multiplexers
+
+OpenTUI does not wrap reports in tmux or GNU Screen passthrough. A multiplexer that implements OSC 7577 sets its own
+token for each pane and receives reports directly.
+
+## Next
+
+- [Program status](/docs/application-apis/program-status) covers OSC 7501 status reports.
+- [Renderer](/docs/core-concepts/renderer) documents the renderer lifecycle.

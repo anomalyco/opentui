@@ -13,11 +13,11 @@
 
 OpenTUI is a library to build terminal user interfaces.
 
-- It is written in Zig.
-- You write TypeScript directly or through React and Solid.
+- It is written in Zig, with a C API.
+- You write Rust, TypeScript, React, or Solid.
 - You arrange boxes and text with flexbox.
 - You add selects, inputs, and scroll boxes with keyboard and mouse controls.
-- You can play sounds, show images, and render 3D graphics.
+- You can play videos and sounds, show images, and render 3D graphics.
 
 OpenCode uses OpenTUI in production for millions of users.
 
@@ -49,8 +49,10 @@ Then build your first app with the [quickstart](https://opentui.com/docs/getting
 
 ## Runtime and platform support
 
-`@opentui/core` runs on Bun 1.3.0 or later, or on Node.js 26.4.0 or later with ECMAScript modules (ESM) and
+`@opentui/core` runs on Bun 1.3.14 or later, or on Node.js 26.4.0 or later with ECMAScript modules (ESM) and
 `--experimental-ffi`.
+
+Use Bun 1.4.0 or later on native Windows arm64.
 
 The native ABI and the generated platform packages, such as `@opentui/core-linux-x64`, are internal distribution
 surfaces, not application APIs.
@@ -60,10 +62,12 @@ surfaces, not application APIs.
 Install the OpenTUI documentation as a skill for your AI coding assistant with [`npx skills`](https://skills.sh):
 
 ```bash
-npx skills add anomalyco/opentui --skill opentui
+npx skills add https://opentui.com --skill opentui
 ```
 
-Add `-g` to install the skill globally.
+Add `-g` to install the skill globally. The skill matches the latest release, and `npx skills update` moves it to each
+new release. Install from `https://opentui.com/docs/next` to follow the main branch. A skill installed with
+`npx skills add anomalyco/opentui` follows the main branch; run the command above to switch it to releases.
 
 ## License
 

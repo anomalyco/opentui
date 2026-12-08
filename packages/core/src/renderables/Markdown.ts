@@ -1,37 +1,34 @@
-import { Renderable, type RenderableOptions } from "../Renderable.js"
-import { type RenderContext } from "../types.js"
-import { SyntaxStyle, type StyleDefinition } from "../syntax-style.js"
+import { Renderable, type RenderableOptions, type NativeRenderableIntegration } from "../Renderable.js"
+import { TextAttributes, type RenderContext, type TerminalCapabilities } from "../types.js"
+import { SyntaxStyle } from "../syntax-style.js"
 import type { TextChunk } from "../text-buffer.js"
 import { createTextAttributes } from "../utils.js"
 import type { BorderStyle } from "../lib/border.js"
 import { RGBA, parseColor, type ColorInput } from "../lib/RGBA.js"
-import { Lexer, type MarkedToken, type Token, type Tokens } from "marked"
-import { CodeRenderable, type OnChunksCallback } from "./Code.js"
+import { CodeRenderable } from "./Code.js"
 import { BoxRenderable } from "./Box.js"
 import { StyledText } from "../lib/styled-text.js"
 import { TextRenderable } from "./Text.js"
 import {
   TextTableRenderable,
-  type TextTableCellContent,
   type TextTableColumnFitter,
   type TextTableColumnWidthMode,
   type TextTableContent,
 } from "./TextTable.js"
-import type { TreeSitterClient } from "../lib/tree-sitter/index.js"
+import { getTreeSitterClient, type TreeSitterClient } from "../lib/tree-sitter/index.js"
 import { infoStringToFiletype } from "../lib/tree-sitter/resolve-ft.js"
-import { parseMarkdownIncremental, type ParseState } from "./markdown-parser.js"
-import type { OptimizedBuffer } from "../buffer.js"
-import { detectLinks } from "../lib/detect-links.js"
+import { Gutter } from "../yoga.js"
+import { nativeConstants as md } from "../native-abi.generated.js"
+import type { NativeMarkdownBlock, NativeMarkdownOptions } from "../zig.js"
+import { MarkdownDocument, type MarkdownChanges } from "./markdown-document.js"
 
 export type MarkdownTableStyle = "grid" | "columns"
 
 export interface MarkdownTableOptions {
   /**
    * Visual style preset for markdown tables.
-   * - "grid": boxed table with visible borders.
+   * - "grid": boxed table with visible borders (the default).
    * - "columns": borderless columns optimized for separated block output.
-   *
-   * Defaults to "columns" in `internalBlockMode: "top-level"`, otherwise "grid".
    */
   style?: MarkdownTableStyle
   /**
@@ -82,6 +79,12 @@ export interface MarkdownTableOptions {
   selectable?: boolean
 }
 
+/** The text of a task item's box with conceal on. */
+export interface MarkdownTaskMarkers {
+  unchecked: string
+  checked: string
+}
+
 export interface MarkdownOptions extends RenderableOptions<MarkdownRenderable> {
   content?: string
   syntaxStyle: SyntaxStyle
@@ -91,19 +94,18 @@ export interface MarkdownOptions extends RenderableOptions<MarkdownRenderable> {
   conceal?: boolean
   /** Controls concealment inside fenced code blocks rendered by CodeRenderable. */
   concealCode?: boolean
+  /**
+   * The box a task item shows with `conceal` on: `☐` and `☑` by default. `{ unchecked: "[ ]", checked: "[x]" }`
+   * shows ASCII boxes. Without conceal, items show the source's `[ ]` or `[x]`.
+   */
+  taskMarkers?: MarkdownTaskMarkers
+  /** Highlights fenced code blocks. Paragraphs, headings and tables never reach it. */
   treeSitterClient?: TreeSitterClient
   /**
-   * Enable streaming mode for incremental content updates.
-   *
-   * Semantics:
-   * - The trailing markdown block stays unstable while streaming is enabled.
-   * - Tables render all rows produced by the markdown parser (including trailing rows).
-   * - Incomplete table rows are normalized by the parser and rendered with empty cells
-   *   where data is missing.
-   *
-   * Expectations:
-   * - Keep this true while chunks are still being appended.
-   * - Set this to false once streaming is complete to finalize trailing token parsing.
+   * Whether more content is still to come. While streaming, the last line shows as far as it is decided: a line
+   * that may still become a table row, a fence's end or a heading's underline waits for its end, and an emphasis
+   * or code span that has not closed yet draws as if it had. Set it to false once the content is complete; the
+   * document then shows as it would from one `content` without streaming.
    */
   streaming?: boolean
   /**
@@ -111,29 +113,111 @@ export interface MarkdownOptions extends RenderableOptions<MarkdownRenderable> {
    */
   tableOptions?: MarkdownTableOptions
   /**
-   * Custom node renderer. Return a Renderable to override default rendering,
-   * or undefined/null to use default rendering.
+   * Custom block renderer, called for each top-level block and each code block at any depth when it is built or
+   * changes. Return a Renderable to show instead, or undefined/null for the default rendering, which
+   * `context.defaultRender()` also returns.
    */
-  renderNode?: (token: Token, context: RenderNodeContext) => Renderable | undefined | null
+  renderBlock?: (block: MarkdownBlock, context: RenderNodeContext) => Renderable | undefined | null
   /**
-   * Internal only.
-   * - "coalesced": combine ordinary markdown into larger render blocks.
-   * - "top-level": preserve top-level markdown blocks as separate render blocks.
+   * Rewrites the display text of every paragraph, heading and table cell, in lists and quotes too, before it is
+   * shown: to show IDs as titled links, for example. Code blocks and `renderBlock` results never reach it. It runs
+   * when a block is drawn or changes, and must be synchronous.
    */
-  internalBlockMode?: "coalesced" | "top-level"
+  inlineHook?: MarkdownInlineHook
+  /** When set, the hook runs only on blocks and cells whose source contains one of these strings. */
+  inlineHookFilter?: readonly string[]
+  /**
+   * Delimiter extensions to parse. `"math"`: `$…$` and `\(…\)` are inline math, and `$$` or `\[` lines open a
+   * display math block, a code block of the language `math`.
+   */
+  extensions?: readonly "math"[]
 }
+
+/** One piece of a prose block's display text, as an inline hook sees and returns it. */
+export interface MarkdownInlineSpan {
+  text: string
+  fg?: RGBA
+  bg?: RGBA
+  attributes?: number
+  /** A hyperlink Markdown already found (a Markdown link, an autolink or a bare URL). */
+  link?: { url: string }
+  /** Whether the span is a code span. Without conceal its text keeps the backticks. */
+  code: boolean
+  /** Inline math: its TeX without delimiters. Set only with `extensions: ["math"]`. */
+  math?: string
+  /** What a click on the span means to the app, such as a session ID. Never sent to the terminal. */
+  target?: string
+}
+
+/** What an inline hook knows about the block or table cell. */
+export interface MarkdownInlineContext {
+  /** The block's or cell's Markdown source. */
+  source: string
+  conceal: boolean
+  syntaxStyle: SyntaxStyle
+  /** Whether the spans are one table cell's content; false for paragraphs and headings, in lists and quotes too. */
+  tableCell: boolean
+}
+
+export type MarkdownInlineHook = (spans: MarkdownInlineSpan[], context: MarkdownInlineContext) => MarkdownInlineSpan[]
 
 export interface RenderNodeContext {
   syntaxStyle: SyntaxStyle
   conceal: boolean
   concealCode: boolean
   treeSitterClient?: TreeSitterClient
-  /** Creates default renderable for this token */
+  /** Creates the default renderable for this block, or returns the one it shows. */
   defaultRender: () => Renderable | null
 }
 
+export type MarkdownBlockKind =
+  | "paragraph"
+  | "heading"
+  | "code"
+  | "html"
+  | "rule"
+  | "table"
+  | "row"
+  | "cell"
+  | "quote"
+  | "list"
+  | "item"
+
+/** A block of the document, read when a renderer needs it. */
+export interface MarkdownBlock {
+  /** The block's id: its place in document order, counting nested blocks. */
+  readonly index: number
+  readonly kind: MarkdownBlockKind
+  /** A heading's level, 1 to 6. */
+  readonly level?: number
+  /** Whether a list is numbered, and its first number. */
+  readonly ordered?: boolean
+  readonly start?: number
+  /** A task item's box; undefined for other items. */
+  readonly checked?: boolean
+  /** A code block's language (the first word of its info string; `math` for display math) and info string. */
+  readonly lang?: string
+  readonly info?: string
+  /** Whether a code block's closing delimiter arrived. */
+  readonly closed?: boolean
+  /** The block's Markdown source. */
+  readonly raw: string
+  /** A code block's code, or a paragraph's, heading's or cell's display text; empty for other blocks. */
+  readonly text: string
+  readonly children: readonly MarkdownBlock[]
+}
+
+/** A fenced, indented or display math code block. */
+export interface MarkdownCodeBlock extends MarkdownBlock {
+  readonly type: "code"
+  readonly kind: "code"
+  readonly lang: string
+  readonly info: string
+  readonly closed: boolean
+}
+
 export type MarkdownCodeBlockRenderer = (
-  token: Tokens.Code,
+  block: MarkdownCodeBlock,
   context: RenderNodeContext,
 ) => Renderable | undefined | null
 
@@ -141,71 +225,27 @@ export type MarkdownCodeBlockRendererMap =
   | ReadonlyMap<string, MarkdownCodeBlockRenderer>
   | Readonly<Record<string, MarkdownCodeBlockRenderer>>
 
-type MarkdownRenderNode = NonNullable<MarkdownOptions["renderNode"]> & {
+type MarkdownRenderBlock = NonNullable<MarkdownOptions["renderBlock"]> & {
   codeBlockOnly?: boolean
-}
-
-function normalizeMarkdownCodeBlockRenderers(
-  renderers: MarkdownCodeBlockRendererMap,
-): ReadonlyMap<string, MarkdownCodeBlockRenderer> {
-  const rendererMap = new Map<string, MarkdownCodeBlockRenderer>()
-  const maybeMap = renderers as Partial<ReadonlyMap<string, MarkdownCodeBlockRenderer>>
-
-  if (typeof maybeMap.forEach === "function") {
-    maybeMap.forEach((renderer, language) => {
-      rendererMap.set(language, renderer)
-    })
-    return rendererMap
-  }
-
-  const rendererRecord = renderers as Readonly<Record<string, MarkdownCodeBlockRenderer>>
-  for (const [language, renderer] of Object.entries(rendererRecord)) {
-    rendererMap.set(language, renderer)
-  }
-
-  return rendererMap
 }
 
 export function createMarkdownCodeBlockRenderer(
   renderers: MarkdownCodeBlockRendererMap,
-): MarkdownOptions["renderNode"] {
-  const rendererMap = normalizeMarkdownCodeBlockRenderers(renderers)
+): MarkdownOptions["renderBlock"] {
+  const rendererMap = new Map<string, MarkdownCodeBlockRenderer>()
+  const maybeMap = renderers as Partial<ReadonlyMap<string, MarkdownCodeBlockRenderer>>
+  if (typeof maybeMap.forEach === "function")
+    maybeMap.forEach((renderer, language) => rendererMap.set(language, renderer))
+  else for (const [language, renderer] of Object.entries(renderers)) rendererMap.set(language, renderer)
 
-  const renderNode: MarkdownRenderNode = (token, context) => {
-    if (token.type !== "code") {
-      return undefined
-    }
-
-    const language = infoStringToFiletype(token.lang ?? "")
+  const renderBlock: MarkdownRenderBlock = (block, context) => {
+    if (block.kind !== "code") return undefined
+    const language = infoStringToFiletype(block.lang ?? "")
     if (!language) return undefined
-
-    return rendererMap.get(language)?.(token as Tokens.Code, context)
+    return rendererMap.get(language)?.(block as MarkdownCodeBlock, context)
   }
-
-  renderNode.codeBlockOnly = true
-  return renderNode
-}
-
-interface TableContentCache {
-  content: TextTableContent
-  cellKeys: Uint32Array[]
-}
-
-interface CustomRenderableResult {
-  renderable?: Renderable
-  tableContentCache?: TableContentCache
-  tracksInterBlockMargin: boolean
-  canUpdateInPlace: boolean
-}
-
-interface CustomRenderDefaultResult {
-  renderable: Renderable | null | undefined
-  tableContentCache?: TableContentCache
-}
-
-interface RenderNodeResult {
-  renderable?: Renderable
-  defaultResult?: CustomRenderDefaultResult
+  renderBlock.codeBlockOnly = true
+  return renderBlock
 }
 
 interface ResolvedTableRenderableOptions {
@@ -221,72 +261,149 @@ interface ResolvedTableRenderableOptions {
   showBorders: boolean
   borderStyle: BorderStyle
   borderColor: ColorInput
+  fg?: RGBA
   selectable: boolean
 }
-
-const TRAILING_MARKDOWN_BLOCK_BREAKS_RE = /(?:\r?\n){2,}$/
-const TRAILING_MARKDOWN_BLOCK_NEWLINES_RE = /(?:\r?\n)+$/
 
 function colorsEqual(left?: RGBA, right?: RGBA): boolean {
   if (!left || !right) return left === right
   return left.equals(right)
 }
 
-export interface BlockState {
-  token: MarkedToken
-  tokenRaw: string // Cache raw for comparison
-  marginTop?: number
-  renderable: Renderable
-  tableContentCache?: TableContentCache
-  tracksInterBlockMargin?: boolean
-  /** Whether built-in reconciliation can update this renderable without replacing it. */
-  canUpdateInPlace: boolean
+function cloneTableOptions(options: MarkdownTableOptions | undefined): MarkdownTableOptions | undefined {
+  if (!options) return undefined
+  return {
+    ...options,
+    borderColor: options.borderColor ? RGBA.clone(parseColor(options.borderColor)) : undefined,
+  }
 }
 
-export type { ParseState }
+const kindNames: readonly MarkdownBlockKind[] = [
+  "paragraph",
+  "heading",
+  "code",
+  "html",
+  "rule",
+  "table",
+  "row",
+  "cell",
+  "quote",
+  "list",
+  "item",
+]
 
-interface MarkdownRenderBlock {
-  token: MarkedToken
-  sourceTokenEnd: number
-  marginTop: number
+const isProse = (kind: number) => kind === md.OT_MD_PARAGRAPH || kind === md.OT_MD_HEADING
+const sameRecord = (a: NativeMarkdownBlock, b: NativeMarkdownBlock) =>
+  a.kind === b.kind &&
+  a.flags === b.flags &&
+  a.parent === b.parent &&
+  a.sourceStart === b.sourceStart &&
+  a.sourceEnd === b.sourceEnd &&
+  a.infoStart === b.infoStart &&
+  a.infoEnd === b.infoEnd &&
+  a.number === b.number
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true })
+const sameChunks = (a: TextChunk[], b: TextChunk[]) =>
+  a.length === b.length &&
+  a.every(
+    (chunk, index) =>
+      chunk.text === b[index]!.text &&
+      colorsEqual(chunk.fg, b[index]!.fg) &&
+      colorsEqual(chunk.bg, b[index]!.bg) &&
+      (chunk.attributes ?? 0) === (b[index]!.attributes ?? 0) &&
+      chunk.link?.url === b[index]!.link?.url,
+  )
+
+/**
+ * The click targets of a text the host writes, as display-byte ranges. They change only with the text, and native code
+ * answers no byte of a text until a frame paints it, so they are always those of the text a lookup reads.
+ */
+type Targets = [start: number, end: number, target: string][]
+
+/** Whether `inner` is `outer` or inside it. */
+function holds(outer: Renderable, inner: Renderable): boolean {
+  for (let at: Renderable | null = inner; at; at = at.parent) if (at === outer) return true
+  return false
 }
 
-interface ListItemRenderInput {
-  item: Tokens.ListItem
-  marker: string
-  markerWidth: number
-  id: string
+/** What shows block i (document order); table rows and cells have none: their table shows them. */
+interface Shown {
+  /** The block's record as last shown: a renderer runs again only when it changes. */
+  record: NativeMarkdownBlock
+  /** What the block's parent holds: the default renderable, or a renderer's result. */
+  renderable?: Renderable
+  /**
+   * The default renderable while it shows, on its own or inside a renderer's result: it is written and styled, and
+   * the block's children go in it. Without one, a renderer's result shows the block and its children.
+   */
+  default?: Renderable
+  /** Where the block's children go: a quote's or list's box, an item's body. */
+  container?: Renderable
+  marker?: TextRenderable
+  /** The parser output last written by the host to a paragraph or heading, so an unchanged one is not written again. */
+  written?: string
+  /** Whether the doc has the paragraph's or heading's node bound. */
+  bound?: boolean
+  /** A table cell's content as its table shows it, kept until the cell changes. */
+  cell?: TextChunk[]
+  targets?: Targets
+  /** A list's items and whether one is loose, and the gap and marker width it shows; an item's place and gap. */
+  count?: number
+  loose?: boolean
+  gap?: number
+  width?: number
+  ordinal?: number
+}
+
+/** What a call's changes touch besides each block: tables to fill, lists to lay out again, items to mark. */
+interface Refresh {
+  tables: Set<number>
+  lists: Set<number>
+  items: Set<number>
 }
 
 export class MarkdownRenderable extends Renderable {
-  private _content: string = ""
+  static override readonly nativeIntegration: NativeRenderableIntegration = {
+    ...Renderable.nativeIntegration,
+  }
+  private static _capabilitySubscriptions = new WeakMap<
+    RenderContext,
+    { renderables: Set<MarkdownRenderable>; listener: (capabilities: TerminalCapabilities) => void }
+  >()
+  private _doc: MarkdownDocument
+  private _shown: Shown[] = []
   private _syntaxStyle: SyntaxStyle
   private _fg?: RGBA
   private _bg?: RGBA
   private _conceal: boolean
   private _concealCode: boolean
+  private _taskMarkers: MarkdownTaskMarkers
   private _treeSitterClient?: TreeSitterClient
   private _tableOptions?: MarkdownTableOptions
-  private _renderNode?: MarkdownOptions["renderNode"]
-  private _internalBlockMode: "coalesced" | "top-level"
-
-  _parseState: ParseState | null = null
-  private _streaming: boolean = false
-  _blockStates: BlockState[] = []
-  _stableBlockCount = 0
+  private _renderBlock?: MarkdownOptions["renderBlock"]
+  private _streaming: boolean
+  private _inlineHook?: MarkdownInlineHook
+  private _inlineHookFilter?: readonly string[]
+  private _extensions: readonly "math"[]
+  // The style's definitions in this Context when the style lives in another (a scrollback surface's renderer).
+  private _styleCopy?: { source: SyntaxStyle; copy: SyntaxStyle }
+  // The engine flags the doc has, so an option change sends only a real change.
+  private _flags = 0
+  // The source before the call being applied, when it changed, for blocks the call takes back.
+  private _before?: string
+  private _beforeBytes?: Uint8Array
+  // The blocks a call showed, which a restyle in the same call does not show again.
+  private _shownInCall?: Set<number>
   private _styleDirty: boolean = false
-  private _linkifyMarkdownChunks: OnChunksCallback = (chunks, context) =>
-    detectLinks(chunks, {
-      content: context.content,
-      highlights: context.highlights,
-    })
+  private readonly applyStyleChanges = () => this.rerenderDirtyStyles()
 
   protected _contentDefaultOptions = {
     content: "",
     conceal: true,
     concealCode: false,
+    taskMarkers: { unchecked: "☐", checked: "☑" },
     streaming: false,
-    internalBlockMode: "coalesced",
   } satisfies Partial<MarkdownOptions>
 
   constructor(ctx: RenderContext, options: MarkdownOptions) {
@@ -296,32 +413,58 @@ export class MarkdownRenderable extends Renderable {
       flexShrink: options.flexShrink ?? 0,
     })
 
-    this._syntaxStyle = options.syntaxStyle
-    this._fg = options.fg ? parseColor(options.fg) : undefined
-    this._bg = options.bg ? parseColor(options.bg) : undefined
-    this._conceal = options.conceal ?? this._contentDefaultOptions.conceal
-    this._concealCode = options.concealCode ?? this._contentDefaultOptions.concealCode
-    this._content = options.content ?? this._contentDefaultOptions.content
-    this._treeSitterClient = options.treeSitterClient
-    this._tableOptions = options.tableOptions
-    this._renderNode = options.renderNode
-    this._streaming = options.streaming ?? this._contentDefaultOptions.streaming
-    this._internalBlockMode = options.internalBlockMode ?? this._contentDefaultOptions.internalBlockMode
+    try {
+      this._syntaxStyle = options.syntaxStyle
+      this._fg = options.fg ? RGBA.clone(parseColor(options.fg)) : undefined
+      this._bg = options.bg ? RGBA.clone(parseColor(options.bg)) : undefined
+      this._conceal = options.conceal ?? this._contentDefaultOptions.conceal
+      this._concealCode = options.concealCode ?? this._contentDefaultOptions.concealCode
+      this._taskMarkers = { ...(options.taskMarkers ?? this._contentDefaultOptions.taskMarkers) }
+      this._treeSitterClient = options.treeSitterClient
+      this._tableOptions = cloneTableOptions(options.tableOptions)
+      this._renderBlock = options.renderBlock
+      this._streaming = options.streaming ?? this._contentDefaultOptions.streaming
+      this._inlineHook = options.inlineHook
+      this._inlineHookFilter = options.inlineHookFilter
+      this._extensions = options.extensions ?? []
+      this.setGap(Gutter.Row, 1)
+      const { renderLib, context } = ctx.nativeScene.driver
+      this._doc = new MarkdownDocument(renderLib, context, this.engineOptions())
+      this._flags = this.engineFlags()
+      this.apply(this._doc.write(options.content ?? this._contentDefaultOptions.content, this._streaming))
+      this.onLifecyclePass = this.applyStyleChanges
 
-    this.updateBlocks()
+      let subscription = MarkdownRenderable._capabilitySubscriptions.get(ctx)
+      if (!subscription) {
+        const renderables = new Set<MarkdownRenderable>()
+        subscription = {
+          renderables,
+          listener: () => {
+            for (const renderable of renderables) renderable.changeOptions()
+          },
+        }
+        ctx.on("capabilities", subscription.listener)
+        MarkdownRenderable._capabilitySubscriptions.set(ctx, subscription)
+      }
+      subscription.renderables.add(this)
+    } catch (error) {
+      try {
+        this.destroyRecursively()
+      } catch {
+        // Preserve the construction failure.
+      }
+      throw error
+    }
   }
 
   get content(): string {
-    return this._content
+    return this._doc.content
   }
 
   set content(value: string) {
-    if (this.isDestroyed) return
-    if (this._content !== value) {
-      this._content = value
-      this.updateBlocks()
-      this.requestRender()
-    }
+    if (this.isDestroyed || value === this._doc.content) return
+    this.assertMutable()
+    this.change(() => this._doc.write(value, this._streaming))
   }
 
   get syntaxStyle(): SyntaxStyle {
@@ -331,32 +474,47 @@ export class MarkdownRenderable extends Renderable {
   set syntaxStyle(value: SyntaxStyle) {
     if (this._syntaxStyle !== value) {
       this._syntaxStyle = value
-      // Mark dirty - actual re-render happens in renderSelf
-      this._styleDirty = true
+      // The doc's bound text repaints with the new style; host-written leaves come back listed, and are written again
+      // even when the parser's output is unchanged, since a hook reads the style.
+      for (const shown of this._shown) shown.written = undefined
+      this.change(() => this._doc.setOptions(this.engineOptions()))
+      this.markStyleDirty()
+    }
+  }
+
+  get treeSitterClient(): TreeSitterClient | undefined {
+    return this._treeSitterClient
+  }
+
+  set treeSitterClient(value: TreeSitterClient | undefined) {
+    if (this._treeSitterClient === value) return
+    this._treeSitterClient = value ?? undefined
+    for (const shown of this._shown) {
+      if (shown.default instanceof CodeRenderable) shown.default.treeSitterClient = value ?? getTreeSitterClient()
     }
   }
 
   get fg(): RGBA | undefined {
-    return this._fg
+    return this._fg ? RGBA.clone(this._fg) : undefined
   }
 
   set fg(value: ColorInput | undefined) {
-    const next = value ? parseColor(value) : undefined
+    const next = value ? RGBA.clone(parseColor(value)) : undefined
     if (!colorsEqual(this._fg, next)) {
       this._fg = next
-      this._styleDirty = true
+      this.markStyleDirty()
     }
   }
 
   get bg(): RGBA | undefined {
-    return this._bg
+    return this._bg ? RGBA.clone(this._bg) : undefined
   }
 
   set bg(value: ColorInput | undefined) {
-    const next = value ? parseColor(value) : undefined
+    const next = value ? RGBA.clone(parseColor(value)) : undefined
     if (!colorsEqual(this._bg, next)) {
       this._bg = next
-      this._styleDirty = true
+      this.markStyleDirty()
     }
   }
 
@@ -367,8 +525,10 @@ export class MarkdownRenderable extends Renderable {
   set conceal(value: boolean) {
     if (this._conceal !== value) {
       this._conceal = value
-      // Mark dirty - actual re-render happens in renderSelf
-      this._styleDirty = true
+      this.changeOptions()
+      // The hook sees conceal, so it runs again where the parser's output did not change.
+      this.rerunInlineHook(() => true)
+      this.markStyleDirty()
     }
   }
 
@@ -379,9 +539,21 @@ export class MarkdownRenderable extends Renderable {
   set concealCode(value: boolean) {
     if (this._concealCode !== value) {
       this._concealCode = value
-      // Mark dirty - actual re-render happens in renderSelf
-      this._styleDirty = true
+      this.markStyleDirty()
     }
+  }
+
+  get taskMarkers(): MarkdownTaskMarkers {
+    return { ...this._taskMarkers }
+  }
+
+  set taskMarkers(value: MarkdownTaskMarkers | undefined) {
+    this._taskMarkers = { ...(value ?? this._contentDefaultOptions.taskMarkers) }
+    if (this.isDestroyed) return
+    this._shown.forEach((_, index) => {
+      if (this._doc.blocks[index]!.kind === md.OT_MD_LIST) this.updateList(index)
+    })
+    this.requestRender()
   }
 
   get streaming(): boolean {
@@ -389,939 +561,881 @@ export class MarkdownRenderable extends Renderable {
   }
 
   set streaming(value: boolean) {
-    if (this.isDestroyed) return
-    if (this._streaming !== value) {
-      this._streaming = value
-      this.updateBlocks(true)
+    if (this.isDestroyed || this._streaming === value) return
+    this.assertMutable()
+    this._streaming = value
+    const shown = new Set<number>()
+    this._shownInCall = shown
+    try {
+      this.change(() => this._doc.write(this._doc.content, value))
+    } finally {
+      this._shownInCall = undefined
     }
+    // Code blocks follow the stream's end, and renderers see it, once each.
+    this.restyle(shown)
   }
 
   get tableOptions(): MarkdownTableOptions | undefined {
-    return this._tableOptions
+    return cloneTableOptions(this._tableOptions)
   }
 
   set tableOptions(value: MarkdownTableOptions | undefined) {
-    this._tableOptions = value
-    this.applyTableOptionsToBlocks()
-  }
-
-  get renderNode(): MarkdownOptions["renderNode"] | undefined {
-    return this._renderNode
-  }
-
-  set renderNode(value: MarkdownOptions["renderNode"] | undefined) {
-    if (this._renderNode === value) return
-    this._renderNode = value
-    this.clearBlockStates()
-    this._parseState = null
-    this.updateBlocks(true)
+    this._tableOptions = cloneTableOptions(value)
+    this.restyle()
     this.requestRender()
   }
 
-  get internalBlockMode(): "coalesced" | "top-level" {
-    return this._internalBlockMode
+  get renderBlock(): MarkdownOptions["renderBlock"] | undefined {
+    return this._renderBlock
   }
 
-  set internalBlockMode(value: "coalesced" | "top-level") {
-    if (this._internalBlockMode === value) return
-    this._internalBlockMode = value
-    this.updateBlocks(true)
-    this.requestRender()
+  set renderBlock(value: MarkdownOptions["renderBlock"] | undefined) {
+    if (this.isDestroyed || this._renderBlock === value) return
+    this.assertMutable()
+    this._renderBlock = value
+    this.rebuild()
   }
 
-  private getStyle(group: string): StyleDefinition | undefined {
-    // The solid reconciler applies props via setters in JSX declaration order.
-    // If `content` is set before `syntaxStyle`, updateBlocks() runs before
-    // _syntaxStyle is initialized.
-    if (!this._syntaxStyle) return undefined
-    let style = this._syntaxStyle.getStyle(group)
-    if (!style && group.includes(".")) {
-      const baseName = group.split(".")[0]
-      style = this._syntaxStyle.getStyle(baseName)
+  get inlineHook(): MarkdownInlineHook | undefined {
+    return this._inlineHook
+  }
+
+  set inlineHook(value: MarkdownInlineHook | undefined) {
+    if (this._inlineHook === value) return
+    const swap = this._inlineHook && value
+    this._inlineHook = value
+    // Another hook marks the same leaves; turning one on or off parses again.
+    if (swap) this.rerunInlineHook(() => true)
+    else this.changeOptions(true)
+  }
+
+  get inlineHookFilter(): readonly string[] | undefined {
+    return this._inlineHookFilter
+  }
+
+  set inlineHookFilter(value: readonly string[] | undefined) {
+    if (this._inlineHookFilter === value) return
+    this._inlineHookFilter = value
+    this.changeOptions(true)
+  }
+
+  get extensions(): readonly "math"[] {
+    return this._extensions
+  }
+
+  set extensions(value: readonly "math"[] | null | undefined) {
+    if (this._extensions === value) return
+    this._extensions = value ?? []
+    this.changeOptions()
+  }
+
+  /** Each block the document holds, in document order (the index is the block's id), with what shows it. */
+  get blocks(): readonly { kind: MarkdownBlockKind; renderable: Renderable | undefined }[] {
+    return this._shown.map((shown) => ({ kind: kindNames[shown.record.kind]!, renderable: shown.renderable }))
+  }
+
+  /**
+   * How many top-level blocks are final: their rows equal those a render of the finished document draws, except
+   * that a link definition arriving after a committed block used its label makes that label a link. It counts from
+   * the first block and never goes down while the content only grows.
+   */
+  get committedBlockCount(): number {
+    return this._doc.committed
+  }
+
+  /**
+   * Runs the inline hook again on the paragraphs, headings and table cells it rewrites whose source `select`
+   * accepts, for a change only the hook knows about, such as a new title for an ID it links. Nothing is parsed or
+   * highlighted again. Does nothing without a hook.
+   */
+  public rerunInlineHook(select: (source: string) => boolean): void {
+    if (!this._inlineHook) return
+    const tables = new Set<number>()
+    this._doc.blocks.forEach((block, index) => {
+      if ((block.flags & md.OT_MD_BLOCK_HOOKED) === 0) return
+      if (block.kind === md.OT_MD_TABLE_CELL) {
+        if (select(this._doc.readSource(index))) tables.add(this.tableOf(index))
+      } else if (isProse(block.kind) && !this.isHidden(index) && select(this._doc.readSource(index))) {
+        this.writeProse(index, true)
+      }
+    })
+    // A table's cells run again together, as a table shows them.
+    for (const table of tables) {
+      for (let at = table + 1, end = this.subtreeEnd(table); at < end; at++) this._shown[at]!.cell = undefined
+      this.fillTable(table)
     }
-    return style
+    this.requestRender()
   }
 
-  private createChunk(text: string, group: string, link?: { url: string }): TextChunk {
-    const style = this.getStyle(group) || this.getStyle("default")
+  /** The `target` of the inline hook span the latest finished frame drew at screen cell (x, y), if any. */
+  public targetAt(x: number, y: number): string | undefined {
+    const scene = this.ctx.nativeScene
+    const hit = Renderable.renderablesByNumber.get(scene.hitTest(x, y))
+    if (!hit) return undefined
+    const shown = this._shown.find((shown) => shown.targets && shown.default === hit)
+    if (!shown?.targets) return undefined
+    const byte = scene.textByteAt(hit, x, y)
+    if (byte === undefined) return undefined
+    return shown.targets.find(([start, end]) => start <= byte && byte < end)?.[2]
+  }
+
+  public clearCache(): void {
+    this.rebuild()
+  }
+
+  public refreshStyles(): void {
+    this._styleDirty = false
+    this._ctx.nativeScene.lifecyclePasses.refresh(this)
+    // A copy of a style from another Context takes its definitions again.
+    if (this._styleCopy) {
+      this._styleCopy.copy.destroy()
+      this._styleCopy = undefined
+      this.change(() => this._doc.setOptions(this.engineOptions()))
+    }
+    this.restyle()
+    // Text the host writes holds resolved colors.
+    this._shown.forEach((_, index) => {
+      const block = this._doc.blocks[index]!
+      const host = block.kind === md.OT_MD_HTML || (isProse(block.kind) && this.hostWrites(block))
+      if (host && !this.isHidden(index)) this.writeProse(index, true)
+    })
+    this.requestRender()
+  }
+
+  private engineFlags(): number {
+    let flags = 0
+    if (this._conceal) flags |= md.OT_MD_CONCEAL
+    // The terminal owns the capability; the doc gets it from here (N5).
+    if (this.ctx.capabilities?.hyperlinks === true) flags |= md.OT_MD_HYPERLINKS
+    if (this._extensions.includes("math")) flags |= md.OT_MD_MATH
+    // An empty filter selects no block.
+    if (this._inlineHook && this._inlineHookFilter?.length !== 0) flags |= md.OT_MD_HOOK
+    return flags
+  }
+
+  private engineOptions(): NativeMarkdownOptions {
     return {
+      flags: this.engineFlags(),
+      syntaxStyle: this.nativeStyle(),
+      hookFilter: this._inlineHook ? this._inlineHookFilter : undefined,
+    }
+  }
+
+  /** The style the doc binds: the style itself, or a copy of its definitions when it lives in another Context. */
+  private nativeStyle() {
+    const style = this._syntaxStyle
+    const scene = this.ctx.nativeScene
+    if (!style) return null
+    if (style._ownedBy(scene)) return style._getSceneHandle(scene)
+    if (this._styleCopy?.source !== style) {
+      this._styleCopy?.copy.destroy()
+      this._styleCopy = { source: style, copy: SyntaxStyle.fromStyles(style.getAllStyles(), scene) }
+    }
+    return this._styleCopy.copy._getSceneHandle(scene)
+  }
+
+  /** Sends changed engine flags; `force` sends the hook filter too. */
+  private changeOptions(force = false): void {
+    if (this.isDestroyed) return
+    const flags = this.engineFlags()
+    if (!force && flags === this._flags) return
+    this._flags = flags
+    this.change(() => this._doc.setOptions(this.engineOptions()))
+    this.syncLeaves()
+  }
+
+  private change(run: () => MarkdownChanges): void {
+    if (this.isDestroyed) return
+    const before = this._doc.content
+    const changes = run()
+    this._before = before === this._doc.content ? undefined : before
+    try {
+      this.apply(changes)
+    } finally {
+      this._before = this._beforeBytes = undefined
+    }
+    this.requestRender()
+  }
+
+  /** Whether a removed block's source (before this call) equals a new block's: the same bytes at its range. */
+  private sameSource(old: NativeMarkdownBlock, block: NativeMarkdownBlock): boolean {
+    if (this._before === undefined) return true
+    const before = (this._beforeBytes ??= textEncoder.encode(this._before))
+    const source = before.subarray(old.sourceStart, old.sourceEnd)
+    return (
+      source.length === block.sourceEnd - block.sourceStart &&
+      textDecoder.decode(source) === this.sourceText(block.sourceStart, block.sourceEnd)
+    )
+  }
+
+  /** Binds a paragraph's or heading's node, which hands it to the doc. */
+  private bind(index: number, text: TextRenderable): void {
+    this._doc.bind(index, this.ctx.nativeScene.textNode(text))
+    const shown = this._shown[index]
+    if (shown) {
+      shown.bound = true
+      shown.written = shown.targets = undefined
+    }
+  }
+
+  /**
+   * After an option change, each paragraph and heading goes to the writer the options now give it: the doc does not
+   * list a leaf whose output did not change, so the host hands it over or takes it back here.
+   */
+  private syncLeaves(): void {
+    this._shown.forEach((shown, index) => {
+      const block = this._doc.blocks[index]!
+      if (!isProse(block.kind) || this.isHidden(index) || !(shown.default instanceof TextRenderable)) return
+      if (this.hostWrites(block)) this.writeProse(index, false)
+      else if (!shown.bound || shown.written !== undefined) this.bind(index, shown.default)
+    })
+  }
+
+  /** Whether the host writes a paragraph or heading: the doc writes only concealed, linked, unhooked text. */
+  private hostWrites(block: NativeMarkdownBlock): boolean {
+    const live = md.OT_MD_CONCEAL | md.OT_MD_HYPERLINKS
+    return (this._flags & live) !== live || (block.flags & md.OT_MD_BLOCK_HOOKED) !== 0
+  }
+
+  /**
+   * Shows a call's changes: builds or updates each listed block, then drops the renderables of removed blocks. A code
+   * block or text that takes a removed one's place, index and kind, keeps its renderable and highlight.
+   */
+  private apply(changes: MarkdownChanges): void {
+    const from = changes.removedFrom ?? this._shown.length
+    const removed = new Map(this._shown.splice(from).map((shown, at) => [from + at, shown]))
+    // Lists count their items again after a removal.
+    if (removed.size > 0) for (const shown of this._shown) shown.count = undefined
+    const refresh: Refresh = { tables: new Set(), lists: new Set(), items: new Set() }
+    for (const block of changes.changed) this.update(block, refresh, removed)
+    for (const shown of [...removed.values()].reverse()) {
+      if (shown.renderable && !shown.renderable.isDestroyed) shown.renderable.destroyRecursively()
+    }
+    this.refresh(refresh)
+  }
+
+  private refresh(refresh: Refresh): void {
+    for (const table of refresh.tables) this.fillTable(table)
+    for (const list of refresh.lists) this.updateList(list)
+    // Items of lists not laid out again: only their markers and gaps.
+    const items = new Map<number, number[]>()
+    for (const item of refresh.items) {
+      const list = this._doc.blocks[item]!.parent!
+      if (!refresh.lists.has(list)) items.set(list, [...(items.get(list) ?? []), item])
+    }
+    for (const [list, listed] of items) this.updateList(list, listed)
+  }
+
+  private update(block: NativeMarkdownBlock, refresh: Refresh, removed = new Map<number, Shown>()): void {
+    const index = block.index
+    const shown = this._shown[index]
+    let layout = true
+    if (!shown) {
+      // Blocks without children of their own: what shows them holds no other block's renderable.
+      const old = removed.get(index)
+      const leaf = block.kind !== md.OT_MD_QUOTE && block.kind !== md.OT_MD_LIST && block.kind !== md.OT_MD_ITEM
+      const equal = old && sameRecord(old.record, block) && this.sameSource(old.record, block)
+      if (leaf && old?.renderable && equal && !this.isHidden(index)) {
+        // An equal block (an option change parsed again): what showed it, a renderer's result too, shows it again.
+        this._shown.push({ ...old, record: block, written: undefined, targets: undefined })
+        this.parentOf(index).add(old.renderable)
+        old.renderable = undefined
+        this._shown[index]!.bound = false
+        if (old.default instanceof TextRenderable && isProse(block.kind) && !this.hostWrites(block)) {
+          this.bind(index, old.default)
+        }
+        this.afterChange(index, refresh, true)
+        return
+      }
+      const same = old?.record.kind === block.kind || (isProse(block.kind) && isProse(old?.record.kind ?? -1))
+      const reuse = leaf && same && old!.default === old!.renderable ? old!.default : undefined
+      this._shown.push({ record: block, default: reuse })
+      if (reuse) old!.renderable = undefined
+      if (!this.isHidden(index)) this.show(index, undefined, refresh)
+      // The doc unbound the removed block's node.
+      if (reuse instanceof TextRenderable && isProse(block.kind) && !this.hostWrites(block)) this.bind(index, reuse)
+    } else {
+      // A list or item grows with each delta inside it; it is laid out again only when its flags or number change.
+      layout = shown.record.flags !== block.flags || shown.record.number !== block.number
+      // A kind change at the same index rebuilds, except that a paragraph that becomes a setext heading keeps its text.
+      const rebuild = shown.record.kind !== block.kind && !(isProse(shown.record.kind) && isProse(block.kind))
+      // A block listed for its output alone (a style or capability change) does not ask its renderer again.
+      const changed = rebuild || !sameRecord(shown.record, block)
+      shown.record = block
+      if (this.isHidden(index)) {
+        // Shown with its parent.
+      } else if (rebuild || (changed && this.rendersCustom(block))) this.show(index, shown.renderable, refresh)
+      else if (shown.default instanceof CodeRenderable) this.setCode(index, shown.default)
+    }
+    this.afterChange(index, refresh, layout)
+  }
+
+  /**
+   * Builds the renderable of block `index` and puts it where `old` was, or last in its parent. Descendants shown again
+   * list their tables and lists in `refresh`, which the caller runs once every block of the call is shown.
+   */
+  private show(index: number, old: Renderable | undefined, refresh: Refresh): void {
+    this._shownInCall?.add(index)
+    const shown = this._shown[index]!
+    const before = shown.default
+    const { renderable, fallback } = this.resolve(index)
+    shown.default = fallback
+    if (renderable !== old) {
+      const parent = this.parentOf(index)
+      const position = old ? parent.getChildren().indexOf(old) : -1
+      // The default the new result shows leaves the old result before it goes.
+      if (fallback && old && old !== fallback && holds(old, fallback)) fallback.parent?.remove(fallback)
+      if (old !== fallback) old?.destroyRecursively()
+      shown.renderable = renderable
+      if (renderable) parent.add(renderable, position === -1 ? undefined : position)
+    }
+    if (before === fallback) return
+    if (before && !before.isDestroyed) before.destroyRecursively()
+    shown.written = shown.targets = shown.gap = shown.width = shown.count = undefined
+    if (!fallback) shown.container = shown.marker = undefined
+    // Descendants lose what showed them with the old default, and show again in the new one; shown children of a block
+    // its renderer showed alone show in a default that appears.
+    if (before || (fallback && this._shown[index + 1]?.record.parent === index)) this.showDescendants(index, refresh)
+  }
+
+  private showDescendants(index: number, refresh: Refresh): void {
+    // Descendants listed later in the same call are not shown yet; they show when they come.
+    const end = Math.min(this.subtreeEnd(index), this._shown.length)
+    for (let at = index + 1; at < end; at++) {
+      const shown = this._shown[at]!
+      shown.renderable = shown.default = shown.container = shown.marker = shown.written = shown.targets = undefined
+      shown.gap = shown.width = shown.count = shown.ordinal = undefined
+    }
+    for (let at = index + 1; at < end; at++) {
+      // A child whose default appears shows its own descendants first; showing them again would add a second result.
+      if (!this.isHidden(at) && !this._shown[at]!.renderable) this.show(at, undefined, refresh)
+      this.afterChange(at, refresh, true)
+    }
+    this.afterChange(index, refresh, true)
+  }
+
+  private subtreeEnd(index: number): number {
+    const blocks = this._doc.blocks
+    let at = index + 1
+    while (at < blocks.length && blocks[at]!.parent !== undefined && blocks[at]!.parent! >= index) at++
+    return at
+  }
+
+  private parentOf(index: number): Renderable {
+    const parent = this._doc.blocks[index]!.parent
+    return parent === undefined ? this : this._shown[parent]!.container!
+  }
+
+  /** Whether block `index` lies in a table or a renderer's result without a default, so nothing shows it on its own. */
+  private isHidden(index: number): boolean {
+    for (
+      let parent = this._doc.blocks[index]!.parent;
+      parent !== undefined;
+      parent = this._doc.blocks[parent]!.parent
+    ) {
+      const shown = this._shown[parent]!
+      if (shown.record.kind === md.OT_MD_TABLE || !shown.default) return true
+    }
+    return false
+  }
+
+  private rendersCustom(block: NativeMarkdownBlock): boolean {
+    const renderBlock = this._renderBlock as MarkdownRenderBlock | undefined
+    if (!renderBlock) return false
+    if (block.kind === md.OT_MD_CODE) return true
+    return !renderBlock.codeBlockOnly && block.parent === undefined
+  }
+
+  /**
+   * The renderable of block `index`, a renderer's or the default one, and the default one if it shows (the one shown
+   * already, when it is still right).
+   */
+  private resolve(index: number): { renderable: Renderable | undefined; fallback: Renderable | undefined } {
+    const block = this._doc.blocks[index]!
+    const shown = this._shown[index]!
+    let fallback: Renderable | undefined
+    const defaultRender = () => (fallback ??= this.buildDefault(index, shown.default))
+    if (!this.rendersCustom(block)) return { renderable: defaultRender(), fallback }
+    // A default the renderer built but did not show goes; the shown one stays until the result replaces it.
+    const unused = () => fallback && fallback !== shown.default && !fallback.parent && fallback.destroyRecursively()
+    let custom: Renderable | null | undefined
+    try {
+      custom = this._renderBlock!(this.view(index), {
+        syntaxStyle: this._syntaxStyle,
+        conceal: this._conceal,
+        concealCode: this._concealCode,
+        treeSitterClient: this._treeSitterClient,
+        defaultRender: () => defaultRender() ?? null,
+      })
+    } catch (error) {
+      unused()
+      throw error
+    }
+    if (!custom) return { renderable: defaultRender(), fallback }
+    // A result that is or holds the default (a wrapper) keeps it shown.
+    if (fallback && holds(custom, fallback)) return { renderable: custom, fallback }
+    unused()
+    return { renderable: custom, fallback: undefined }
+  }
+
+  /** The default renderable of block `index`; `current` is kept when it already shows a block of that kind. */
+  private buildDefault(index: number, current: Renderable | undefined): Renderable | undefined {
+    const block = this._doc.blocks[index]!
+    const shown = this._shown[index]!
+    const id = `${this.id}-block-${index}`
+    switch (block.kind) {
+      case md.OT_MD_PARAGRAPH:
+      case md.OT_MD_HEADING:
+      case md.OT_MD_HTML: {
+        // A text taken back from a removed block may show a block in another place, such as out of a quote.
+        const text =
+          current instanceof TextRenderable
+            ? current
+            : new TextRenderable(this.ctx, { id, flexShrink: 0, wrapMode: "word" })
+        this.styleText(index, text)
+        if (text === current) return text
+        if (isProse(block.kind) && !this.hostWrites(block)) {
+          this._doc.bind(index, this.ctx.nativeScene.textNode(text))
+          shown.bound = true
+        }
+        return text
+      }
+      case md.OT_MD_CODE: {
+        if (current instanceof CodeRenderable) {
+          this.setCode(index, current)
+          return current
+        }
+        const code = new CodeRenderable(this.ctx, {
+          id,
+          syntaxStyle: this._syntaxStyle,
+          treeSitterClient: this._treeSitterClient,
+          width: "100%",
+          flexShrink: 0,
+        })
+        code._setStreamsDeltas(true)
+        this.setCode(index, code)
+        return code
+      }
+      case md.OT_MD_RULE:
+        if (current instanceof BoxRenderable) return current
+        return new BoxRenderable(this.ctx, {
+          id,
+          width: "100%",
+          height: 1,
+          border: ["top"],
+          borderColor: this.getStyle("conceal")?.fg ?? this._fg ?? "#888888",
+          flexShrink: 0,
+        })
+      case md.OT_MD_TABLE: {
+        if (current instanceof TextTableRenderable) return current
+        const table = new TextTableRenderable(this.ctx, { id, width: "100%", flexShrink: 0, content: [] })
+        this.applyTableRenderableOptions(table, this.resolveTableRenderableOptions())
+        shown.container = undefined
+        return table
+      }
+      case md.OT_MD_QUOTE: {
+        const quote = new BoxRenderable(this.ctx, {
+          id,
+          width: "100%",
+          // An empty quote still shows its bar.
+          minHeight: 1,
+          border: ["left"],
+          borderColor: this.getStyle("conceal")?.fg ?? this.getStyle("default")?.fg ?? this._fg ?? "#FFFFFF",
+          paddingLeft: 1,
+          flexDirection: "column",
+          rowGap: 1,
+          flexShrink: 0,
+        })
+        shown.container = quote
+        return quote
+      }
+      case md.OT_MD_LIST: {
+        const list = new BoxRenderable(this.ctx, { id, width: "100%", flexDirection: "column", flexShrink: 0 })
+        shown.container = list
+        return list
+      }
+      case md.OT_MD_ITEM: {
+        const row = new BoxRenderable(this.ctx, { id, width: "100%", flexDirection: "row", flexShrink: 0 })
+        shown.marker = new TextRenderable(this.ctx, { id: `${id}-marker`, flexShrink: 0 })
+        shown.container = new BoxRenderable(this.ctx, {
+          id: `${id}-content`,
+          flexDirection: "column",
+          flexGrow: 1,
+          flexShrink: 1,
+        })
+        row.add(shown.marker)
+        row.add(shown.container)
+        return row
+      }
+      default:
+        return undefined
+    }
+  }
+
+  private setCode(index: number, code: CodeRenderable): void {
+    const block = this._doc.blocks[index]!
+    // Display math without a renderer shows its TeX as plain code text.
+    code.filetype =
+      (block.flags & md.OT_MD_BLOCK_MATH) !== 0 ? undefined : infoStringToFiletype(this.view(index).lang ?? "")
+    // The style the doc binds, so a theme from another Context binds to the fence's text too.
+    const copy = this._styleCopy
+    code.syntaxStyle = copy && copy.source === this._syntaxStyle ? copy.copy : this._syntaxStyle
+    code.fg = this._fg
+    code.bg = this._bg
+    code.conceal = this._concealCode
+    // While streaming, code waits for its highlight, so it never draws unconcealed or plain first.
+    code.drawUnstyledText = (block.flags & md.OT_MD_BLOCK_MATH) !== 0 || !this._streaming
+    code.streaming = this._streaming
+    code.content = this.leafText(index)
+    code._setStreamsDeltas((block.flags & md.OT_MD_BLOCK_CLOSED) === 0)
+  }
+
+  /** What a changed block changes besides its own renderable: text the host writes, the table or list around it. */
+  private afterChange(index: number, refresh: Refresh, layout: boolean): void {
+    const block = this._doc.blocks[index]!
+    const shown = this._shown[index]!
+    if (block.kind === md.OT_MD_TABLE) refresh.tables.add(index)
+    if (block.kind === md.OT_MD_TABLE_ROW || block.kind === md.OT_MD_TABLE_CELL) refresh.tables.add(this.tableOf(index))
+    if (block.kind === md.OT_MD_TABLE_CELL) shown.cell = undefined
+    if (layout && block.kind === md.OT_MD_LIST) refresh.lists.add(index)
+    if (layout && block.kind === md.OT_MD_ITEM) refresh.items.add(index)
+    // A new block in an item can make its list loose.
+    const parent = block.parent === undefined ? undefined : this._doc.blocks[block.parent]!
+    if (layout && parent?.kind === md.OT_MD_ITEM) refresh.items.add(block.parent!)
+    const text = isProse(block.kind) || block.kind === md.OT_MD_HTML
+    if (!text || this.isHidden(index) || !(shown.default instanceof TextRenderable)) return
+    if (block.kind === md.OT_MD_HTML || this.hostWrites(block)) {
+      this.writeProse(index, false)
+    } else if (shown.written !== undefined) {
+      // The doc writes the text again: hand the node back, so it never writes over the host's text.
+      this.bind(index, shown.default)
+    }
+  }
+
+  /**
+   * Writes a paragraph, heading or HTML block the host writes: the parser's output, through the inline hook when
+   * the doc marked it, with its click targets. An unchanged output is not written again unless `force`.
+   */
+  private writeProse(index: number, force: boolean): void {
+    const shown = this._shown[index]!
+    const text = shown.default
+    // Solid can set the content before the style; the style's arrival lists these leaves again.
+    if (!(text instanceof TextRenderable) || !this._syntaxStyle) return
+    const leaf = this._doc.readLeaf(index)
+    const hooked = this._inlineHook && (this._doc.blocks[index]!.flags & md.OT_MD_BLOCK_HOOKED) !== 0
+    const source = hooked ? this._doc.readSource(index) : undefined
+    // The span flags too: a code span decided at the end of a line changes only its flag.
+    const written = JSON.stringify([leaf.chunks, [...leaf.spans], source])
+    if (!force && shown.written === written) return
+    shown.written = written
+    const spans = this.spans(leaf.chunks, leaf.spans)
+    const output = hooked ? this.hook(spans, source!, false) : spans
+    const ranges: Targets = []
+    let end = 0
+    const chunks = output.map(({ text, fg, bg, attributes, link, target }) => {
+      const start = end
+      end += textEncoder.encode(text).length
+      if (target !== undefined) ranges.push([start, end, target])
+      return { __isChunk: true as const, text, fg, bg, attributes, link }
+    })
+    text.content = new StyledText(chunks)
+    shown.targets = ranges.length > 0 ? ranges : undefined
+  }
+
+  private spans(chunks: TextChunk[], flags: Uint32Array): MarkdownInlineSpan[] {
+    return chunks.map(({ text, fg, bg, attributes, link }, index) => {
+      const span: MarkdownInlineSpan = {
+        text,
+        fg,
+        bg,
+        attributes,
+        link,
+        code: (flags[index]! & md.OT_MD_SPAN_CODE) !== 0,
+      }
+      if (flags[index]! & md.OT_MD_SPAN_MATH) span.math = text
+      return span
+    })
+  }
+
+  private hook(spans: MarkdownInlineSpan[], source: string, tableCell: boolean): MarkdownInlineSpan[] {
+    const context = { source, conceal: this._conceal, syntaxStyle: this._syntaxStyle, tableCell }
+    return this._inlineHook!(spans, context)
+  }
+
+  private tableOf(index: number): number {
+    let at = index
+    while (this._doc.blocks[at]!.kind !== md.OT_MD_TABLE) at = this._doc.blocks[at]!.parent!
+    return at
+  }
+
+  /** The blocks that are children of block `index`, in order. */
+  private childrenOf(index: number): number[] {
+    const children: number[] = []
+    const blocks = this._doc.blocks
+    for (let at = index + 1; at < blocks.length; at++) {
+      const parent = blocks[at]!.parent
+      if (parent === undefined || parent < index) break
+      if (parent === index) children.push(at)
+    }
+    return children
+  }
+
+  /**
+   * Fills a table from its rows and cells: a header row in the heading style, then the body, as wide as the header,
+   * each column aligned as its delimiter row says.
+   */
+  private fillTable(index: number): void {
+    const table = this._shown[index]?.default
+    if (!(table instanceof TextTableRenderable) || !this._syntaxStyle) return
+    const columns = this._doc.blocks[index]!.number
+    const previous = table.content
+    const rows = this.childrenOf(index)
+    // The header row has every column.
+    table.columnAlignments = this.childrenOf(rows[0]!).map((cell) => {
+      const flags = this._doc.blocks[cell]!.flags
+      if (!(flags & md.OT_MD_BLOCK_ALIGN_RIGHT)) return "left"
+      return flags & md.OT_MD_BLOCK_ALIGN_LEFT ? "center" : "right"
+    })
+    const content: TextTableContent = rows.map((row, r) => {
+      const header = (this._doc.blocks[row]!.flags & md.OT_MD_BLOCK_HEADER) !== 0
+      const cells = this.childrenOf(row).map((cell, c) => {
+        const shown = this._shown[cell]
+        if (shown?.cell) return shown.cell
+        // A cell read again with what it showed keeps that content, so the table sees it unchanged.
+        const read = this.readCell(cell, header)
+        const before = previous[r]?.[c]
+        const chunks = before && sameChunks(before, read) ? before : read
+        // A cell this call has not shown yet is kept when it is.
+        if (shown) shown.cell = chunks
+        return chunks
+      })
+      while (cells.length < columns) cells.push([{ __isChunk: true, text: " " }])
+      return cells
+    })
+    table.content = content
+  }
+
+  /** A cell's content: the parser's output, in the heading style in a header row, through the hook. */
+  private readCell(cell: number, header: boolean): TextChunk[] {
+    const heading = header ? (this.getStyle("markup.heading") ?? this.getStyle("default")) : undefined
+    const headingAttributes = heading ? createTextAttributes(heading) : 0
+    const leaf = this._doc.readLeaf(cell)
+    let spans = this.spans(leaf.chunks, leaf.spans).map((span) => {
+      if (!heading) return span
+      // An inline ~~strike~~ stays in a header unless the heading style sets strikethrough itself.
+      const strike = heading.strikethrough === undefined ? (span.attributes ?? 0) & TextAttributes.STRIKETHROUGH : 0
+      return { ...span, fg: heading.fg ?? span.fg, bg: heading.bg ?? span.bg, attributes: headingAttributes | strike }
+    })
+    // The hook sees a header cell's content in the header style, as Rust's does.
+    if (this._inlineHook && (this._doc.blocks[cell]!.flags & md.OT_MD_BLOCK_HOOKED) !== 0) {
+      spans = this.hook(spans, this._doc.readSource(cell), true)
+    }
+    const chunks: TextChunk[] = spans.map(({ text, fg, bg, attributes, link }) => ({
       __isChunk: true,
       text,
-      fg: style?.fg,
-      bg: style?.bg,
-      attributes: style
-        ? createTextAttributes({
-            bold: style.bold,
-            italic: style.italic,
-            underline: style.underline,
-            dim: style.dim,
-          })
-        : 0,
+      fg,
+      bg,
+      attributes,
       link,
-    }
-  }
-
-  private createDefaultChunk(text: string): TextChunk {
-    return this.createChunk(text, "default")
-  }
-
-  private createInitialStyledText(token: MarkedToken): StyledText | undefined {
-    if (!this._streaming) return undefined
-
-    const chunks: TextChunk[] = []
-    if ("tokens" in token && Array.isArray(token.tokens)) {
-      this.renderInlineContent(token.tokens, chunks)
-    }
-
-    if (chunks.length === 0 && "text" in token && typeof token.text === "string") {
-      this.renderInlineContent(Lexer.lexInline(token.text), chunks)
-    }
-
-    return chunks.length > 0 ? new StyledText(chunks) : undefined
-  }
-
-  private renderInlineContent(tokens: Token[], chunks: TextChunk[]): void {
-    for (const token of tokens) {
-      this.renderInlineToken(token as MarkedToken, chunks)
-    }
-  }
-
-  private renderInlineToken(token: MarkedToken, chunks: TextChunk[]): void {
-    switch (token.type) {
-      case "text":
-        chunks.push(this.createDefaultChunk(token.text))
-        break
-
-      case "escape":
-        chunks.push(this.createDefaultChunk(token.text))
-        break
-
-      case "codespan":
-        if (this._conceal) {
-          chunks.push(this.createChunk(token.text, "markup.raw"))
-        } else {
-          chunks.push(this.createChunk("`", "markup.raw"))
-          chunks.push(this.createChunk(token.text, "markup.raw"))
-          chunks.push(this.createChunk("`", "markup.raw"))
-        }
-        break
-
-      case "strong":
-        if (!this._conceal) {
-          chunks.push(this.createChunk("**", "markup.strong"))
-        }
-        for (const child of token.tokens) {
-          this.renderInlineTokenWithStyle(child as MarkedToken, chunks, "markup.strong")
-        }
-        if (!this._conceal) {
-          chunks.push(this.createChunk("**", "markup.strong"))
-        }
-        break
-
-      case "em":
-        if (!this._conceal) {
-          chunks.push(this.createChunk("*", "markup.italic"))
-        }
-        for (const child of token.tokens) {
-          this.renderInlineTokenWithStyle(child as MarkedToken, chunks, "markup.italic")
-        }
-        if (!this._conceal) {
-          chunks.push(this.createChunk("*", "markup.italic"))
-        }
-        break
-
-      case "del":
-        if (!this._conceal) {
-          chunks.push(this.createChunk("~~", "markup.strikethrough"))
-        }
-        for (const child of token.tokens) {
-          this.renderInlineTokenWithStyle(child as MarkedToken, chunks, "markup.strikethrough")
-        }
-        if (!this._conceal) {
-          chunks.push(this.createChunk("~~", "markup.strikethrough"))
-        }
-        break
-
-      case "link": {
-        const linkHref = { url: token.href }
-        if (this._conceal) {
-          for (const child of token.tokens) {
-            this.renderInlineTokenWithStyle(child as MarkedToken, chunks, "markup.link.label", linkHref)
-          }
-          chunks.push(this.createChunk(" (", "markup.link", linkHref))
-          chunks.push(this.createChunk(token.href, "markup.link.url", linkHref))
-          chunks.push(this.createChunk(")", "markup.link", linkHref))
-        } else {
-          chunks.push(this.createChunk("[", "markup.link", linkHref))
-          for (const child of token.tokens) {
-            this.renderInlineTokenWithStyle(child as MarkedToken, chunks, "markup.link.label", linkHref)
-          }
-          chunks.push(this.createChunk("](", "markup.link", linkHref))
-          chunks.push(this.createChunk(token.href, "markup.link.url", linkHref))
-          chunks.push(this.createChunk(")", "markup.link", linkHref))
-        }
-        break
-      }
-
-      case "image": {
-        const imageHref = { url: token.href }
-        if (this._conceal) {
-          chunks.push(this.createChunk(token.text || "image", "markup.link.label", imageHref))
-        } else {
-          chunks.push(this.createChunk("![", "markup.link", imageHref))
-          chunks.push(this.createChunk(token.text || "", "markup.link.label", imageHref))
-          chunks.push(this.createChunk("](", "markup.link", imageHref))
-          chunks.push(this.createChunk(token.href, "markup.link.url", imageHref))
-          chunks.push(this.createChunk(")", "markup.link", imageHref))
-        }
-        break
-      }
-
-      case "br":
-        chunks.push(this.createDefaultChunk("\n"))
-        break
-
-      default:
-        if ("tokens" in token && Array.isArray(token.tokens)) {
-          this.renderInlineContent(token.tokens, chunks)
-        } else if ("text" in token && typeof token.text === "string") {
-          chunks.push(this.createDefaultChunk(token.text))
-        }
-        break
-    }
-  }
-
-  private renderInlineTokenWithStyle(
-    token: MarkedToken,
-    chunks: TextChunk[],
-    styleGroup: string,
-    link?: { url: string },
-  ): void {
-    switch (token.type) {
-      case "text":
-        chunks.push(this.createChunk(token.text, styleGroup, link))
-        break
-
-      case "escape":
-        chunks.push(this.createChunk(token.text, styleGroup, link))
-        break
-
-      case "codespan":
-        if (this._conceal) {
-          chunks.push(this.createChunk(token.text, "markup.raw", link))
-        } else {
-          chunks.push(this.createChunk("`", "markup.raw", link))
-          chunks.push(this.createChunk(token.text, "markup.raw", link))
-          chunks.push(this.createChunk("`", "markup.raw", link))
-        }
-        break
-
-      default:
-        this.renderInlineToken(token, chunks)
-        break
-    }
-  }
-
-  private applyMargins(renderable: Renderable, marginTop: number, marginBottom: number): void {
-    renderable.marginTop = marginTop
-    renderable.marginBottom = marginBottom
-  }
-
-  private createMarkdownCodeRenderable(
-    content: string,
-    id: string,
-    marginBottom: number = 0,
-    onChunks: OnChunksCallback = this._linkifyMarkdownChunks,
-    baseHighlight?: string,
-    initialStyledText?: StyledText,
-  ): CodeRenderable {
-    return new CodeRenderable(this.ctx, {
-      id,
-      content,
-      filetype: "markdown",
-      syntaxStyle: this._syntaxStyle,
-      fg: this._fg,
-      bg: this._bg,
-      conceal: this._conceal,
-      drawUnstyledText: initialStyledText !== undefined,
-      streaming: true,
-      initialStyledText,
-      baseHighlight,
-      onChunks,
-      treeSitterClient: this._treeSitterClient,
-      width: "100%",
-      marginBottom,
-    })
-  }
-
-  private getBlockquoteContent(token: MarkedToken): string {
-    return "text" in token && typeof token.text === "string" && token.text ? token.text : " "
-  }
-
-  private getBlockquoteBorderColor(): ColorInput {
-    return this.getStyle("conceal")?.fg ?? this.getStyle("default")?.fg ?? this._fg ?? "#FFFFFF"
-  }
-
-  private createBlockquoteRenderable(token: MarkedToken, id: string, marginBottom: number = 0): BoxRenderable {
-    const renderable = new BoxRenderable(this.ctx, {
-      id,
-      width: "100%",
-      border: ["left"],
-      borderColor: this.getBlockquoteBorderColor(),
-      paddingLeft: 1,
-      flexShrink: 0,
-      marginBottom,
-    })
-
-    renderable.add(
-      this.createMarkdownCodeRenderable(
-        this.getBlockquoteContent(token),
-        `${id}-content`,
-        0,
-        this._linkifyMarkdownChunks,
-        "markup.quote",
-      ),
-    )
-
-    return renderable
-  }
-
-  private createListRenderable(token: Tokens.List, id: string, marginBottom: number = 0): BoxRenderable {
-    const list = new BoxRenderable(this.ctx, {
-      id,
-      width: "100%",
-      flexDirection: "column",
-      flexShrink: 0,
-      marginBottom,
-    })
-
-    for (const item of this.getListItemInputs(token, id)) {
-      list.add(this.createListItemRenderable(item))
-    }
-
-    return list
-  }
-
-  private getListItemInputs(token: Tokens.List, id: string): ListItemRenderInput[] {
-    const items = token.items ?? []
-    const start = token.start === "" || token.start === undefined || token.start === null ? 1 : Number(token.start)
-    const markerWidth = Math.max(1, ...items.map((_, index) => (token.ordered ? `${start + index}.` : "-").length))
-
-    return items.map((item, index) => ({
-      item,
-      marker: token.ordered ? `${start + index}.` : "-",
-      markerWidth,
-      id: `${id}-item-${index}`,
     }))
+    return chunks.length > 0 ? chunks : [{ __isChunk: true as const, text: " " }]
   }
 
-  private applyListRenderable(
-    renderable: Renderable,
-    token: Tokens.List,
-    previousToken: Tokens.List | undefined,
-    id: string,
-    marginBottom: number = 0,
-  ): boolean {
-    if (!(renderable instanceof BoxRenderable)) return false
-
-    renderable.marginBottom = marginBottom
-
-    const inputs = this.getListItemInputs(token, id)
-    const previousItems = previousToken?.items ?? []
-    const rows = renderable.getChildren()
-
-    for (let index = 0; index < inputs.length; index += 1) {
-      const input = inputs[index]
-      const existing = rows[index]
-
-      if (existing instanceof BoxRenderable && this.applyListItemRenderable(existing, input, previousItems[index])) {
-        continue
+  /**
+   * A list's gaps and its items' markers: numbers align on their right, and the list is loose when items are. With
+   * `listed`, only those items changed: they are counted and marked, and the rest is written only when the gap or the
+   * marker width changes.
+   */
+  private updateList(index: number, listed?: number[]): void {
+    const list = this._shown[index]
+    if (!list || !(list.default instanceof BoxRenderable) || this.isHidden(index)) return
+    const block = this._doc.blocks[index]!
+    const recount = listed === undefined || list.count === undefined
+    let items = recount ? this.childrenOf(index) : listed
+    let count = recount ? 0 : list.count!
+    if (recount) list.loose = false
+    for (const item of items) {
+      const shown = this._shown[item]!
+      if (recount || shown.ordinal === undefined) shown.ordinal = count++
+      list.loose ||= this.isLoose(item)
+    }
+    list.count = count
+    // The engine decides tightness when the list closes; until then a blank line in or after an item makes it loose.
+    const tight = (block.flags & md.OT_MD_BLOCK_OPEN) !== 0 ? !list.loose : (block.flags & md.OT_MD_BLOCK_TIGHT) !== 0
+    const gap = tight ? 0 : 1
+    const ordered = (block.flags & md.OT_MD_BLOCK_ORDERED) !== 0
+    const width = ordered ? `${block.number + Math.max(0, count - 1)}`.length + 1 : 1
+    if (gap !== list.gap || width !== list.width) {
+      list.gap = gap
+      list.width = width
+      list.default.rowGap = gap
+      if (listed) items = this.childrenOf(index)
+    }
+    const base = this.baseStyle(index)
+    const style = this.getStyle("markup.list")
+    const box = this._conceal ? this._taskMarkers : { unchecked: "[ ]", checked: "[x]" }
+    for (const item of items) {
+      const shown = this._shown[item]!
+      if (!shown.marker || !(shown.container instanceof BoxRenderable)) continue
+      const flags = this._doc.blocks[item]!.flags
+      const checked = (flags & md.OT_MD_BLOCK_CHECKED) !== 0
+      const task = (flags & md.OT_MD_BLOCK_TASK) === 0 ? "" : ` ${checked ? box.checked : box.unchecked}`
+      const label = (ordered ? `${block.number + shown.ordinal!}.`.padStart(width) : "-") + task + " "
+      const chunk = {
+        __isChunk: true as const,
+        text: label,
+        fg: style?.fg ?? base.fg,
+        bg: style?.bg ?? base.bg,
+        attributes: style ? createTextAttributes(style) : base.attributes,
       }
-
-      existing?.destroyRecursively()
-      renderable.add(this.createListItemRenderable(input), index)
-    }
-
-    for (let index = rows.length - 1; index >= inputs.length; index -= 1) {
-      rows[index]?.destroyRecursively()
-    }
-
-    return true
-  }
-
-  private createListItemRenderable(input: ListItemRenderInput): BoxRenderable {
-    const row = new BoxRenderable(this.ctx, {
-      id: input.id,
-      width: "100%",
-      flexDirection: "row",
-      flexShrink: 0,
-      marginBottom: /\n[ \t]*\n$/.test(input.item.raw) ? 1 : 0,
-    })
-    row.add(
-      new TextRenderable(this.ctx, {
-        id: `${input.id}-marker`,
-        content: new StyledText([this.createChunk(input.marker.padStart(input.markerWidth) + " ", "markup.list")]),
-        width: input.markerWidth + 1,
-        flexShrink: 0,
-      }),
-    )
-
-    const content = new BoxRenderable(this.ctx, {
-      id: `${input.id}-content`,
-      flexDirection: "column",
-      flexGrow: 1,
-      flexShrink: 1,
-    })
-    row.add(content)
-
-    let pendingMarginTop = 0
-    for (let index = 0; index < input.item.tokens.length; index += 1) {
-      const child = input.item.tokens[index] as MarkedToken | undefined
-      if (!child) continue
-      if (child.type === "checkbox") continue
-      if (child.type === "space") {
-        pendingMarginTop = Math.max(pendingMarginTop, 1)
-        continue
-      }
-      const renderable = this.createListChildRenderable(child, `${input.id}-child-${index}`)
-      if (!renderable) continue
-      renderable.marginTop = child.type === "list" ? 0 : pendingMarginTop
-      pendingMarginTop = 0
-      content.add(renderable)
-    }
-
-    return row
-  }
-
-  private applyListItemRenderable(
-    row: BoxRenderable,
-    input: ListItemRenderInput,
-    previousItem: Tokens.ListItem | undefined,
-  ): boolean {
-    this.applyListItemMarker(row, input)
-
-    const content = row.getChildren()[1]
-    if (!(content instanceof BoxRenderable)) return false
-
-    if (previousItem && previousItem.raw === input.item.raw) {
-      return true
-    }
-
-    return this.applyListItemChildren(content, input.item, previousItem, input.id)
-  }
-
-  private applyListItemChildren(
-    content: BoxRenderable,
-    item: Tokens.ListItem,
-    previousItem: Tokens.ListItem | undefined,
-    id: string,
-  ): boolean {
-    const previousTokens = previousItem ? this.getRenderableListItemTokens(previousItem) : []
-    const children = content.getChildren()
-    let childIndex = 0
-    let pendingMarginTop = 0
-
-    for (let tokenIndex = 0; tokenIndex < item.tokens.length; tokenIndex += 1) {
-      const token = item.tokens[tokenIndex] as MarkedToken | undefined
-      if (!token) continue
-      if (token.type === "checkbox") continue
-      if (token.type === "space") {
-        pendingMarginTop = Math.max(pendingMarginTop, 1)
-        continue
-      }
-
-      const existing = children[childIndex]
-      const childId = `${id}-child-${tokenIndex}`
-
-      const marginTop = token.type === "list" ? 0 : pendingMarginTop
-      pendingMarginTop = 0
-
-      if (!existing) {
-        const renderable = this.createListChildRenderable(token, childId)
-        if (!renderable) return false
-        renderable.marginTop = marginTop
-        content.add(renderable, childIndex)
-        childIndex += 1
-        continue
-      }
-
-      if (!this.applyListChildRenderable(existing, token, previousTokens[childIndex], childId)) {
-        return false
-      }
-      existing.marginTop = marginTop
-      childIndex += 1
-    }
-
-    this.destroyListItemChildrenAfter(content, childIndex)
-    return true
-  }
-
-  private getRenderableListItemTokens(item: Tokens.ListItem): MarkedToken[] {
-    const tokens: MarkedToken[] = []
-
-    for (const token of item.tokens as MarkedToken[]) {
-      if (token.type === "checkbox" || token.type === "space") continue
-      tokens.push(token)
-    }
-
-    return tokens
-  }
-
-  private applyListChildRenderable(
-    renderable: Renderable,
-    token: MarkedToken,
-    previousToken: MarkedToken | undefined,
-    id: string,
-  ): boolean {
-    if ((token.type === "text" || token.type === "paragraph") && renderable instanceof CodeRenderable) {
-      this.applyMarkdownCodeRenderable(renderable, this.normalizeScrollbackMarkdownBlockRaw(token.raw), 0)
-      return true
-    }
-
-    if (token.type === "list" && renderable instanceof BoxRenderable) {
-      return this.applyListRenderable(renderable, token as Tokens.List, previousToken as Tokens.List | undefined, id)
-    }
-
-    if (token.type === "code" && renderable instanceof CodeRenderable) {
-      this.applyCodeBlockRenderable(renderable, token as Tokens.Code, 0)
-      return true
-    }
-
-    return previousToken?.raw === token.raw
-  }
-
-  private destroyListItemChildrenAfter(content: BoxRenderable, index: number): void {
-    const children = content.getChildren()
-    for (let i = children.length - 1; i >= index; i -= 1) {
-      children[i]?.destroyRecursively()
+      // A marker whose text and style are unchanged is not written again.
+      const [shownChunk, ...rest] = shown.marker.chunks
+      const same =
+        rest.length === 0 &&
+        shownChunk?.text === chunk.text &&
+        colorsEqual(shownChunk.fg, chunk.fg) &&
+        colorsEqual(shownChunk.bg, chunk.bg) &&
+        shownChunk.attributes === chunk.attributes
+      if (!same) shown.marker.content = new StyledText([chunk])
+      if (shown.gap !== gap) shown.container.rowGap = shown.gap = gap
     }
   }
 
-  private applyListItemMarker(row: BoxRenderable, input: ListItemRenderInput): void {
-    const marker = row.getChildren()[0]
-    if (!(marker instanceof TextRenderable)) return
-    const marginBottom = /\n[ \t]*\n$/.test(input.item.raw) ? 1 : 0
-    const markerWidth = input.markerWidth + 1
-    const markerText = input.marker.padStart(input.markerWidth) + " "
-
-    if (row.marginBottom !== marginBottom) row.marginBottom = marginBottom
-    if (marker.width !== markerWidth) marker.width = markerWidth
-    if (marker.chunks[0]?.text !== markerText) {
-      marker.content = new StyledText([this.createChunk(markerText, "markup.list")])
-    }
-  }
-
-  private createListChildRenderable(token: MarkedToken, id: string): Renderable | null {
-    if (token.type === "text" || token.type === "paragraph") {
-      return this.createMarkdownCodeRenderable(
-        this.normalizeScrollbackMarkdownBlockRaw(token.raw),
-        id,
-        0,
-        this._linkifyMarkdownChunks,
-        undefined,
-        this.createInitialStyledText(token),
-      )
-    }
-    if (token.type === "list") return this.createListRenderable(token as Tokens.List, id)
-    if (token.type === "code") return this.createCodeRenderable(token as Tokens.Code, id)
-    if (token.type === "blockquote") return this.createBlockquoteRenderable(token, id)
-    if (token.type === "hr") return this.createHorizontalRuleRenderable(id)
-    if (token.type === "table") return this.createTableBlock(token as Tokens.Table, id).renderable
-    return token.raw
-      ? this.createMarkdownCodeRenderable(
-          token.raw,
-          id,
-          0,
-          this._linkifyMarkdownChunks,
-          undefined,
-          this.createInitialStyledText(token),
-        )
-      : null
-  }
-
-  private createHorizontalRuleRenderable(id: string, marginBottom: number = 0): BoxRenderable {
-    return new BoxRenderable(this.ctx, {
-      id,
-      width: "100%",
-      height: 1,
-      border: ["top"],
-      borderColor: this.getStyle("conceal")?.fg ?? this._fg ?? "#888888",
-      flexShrink: 0,
-      marginBottom,
+  /** Whether an item has a blank line after it or between two of its blocks. */
+  private isLoose(item: number): boolean {
+    if ((this._doc.blocks[item]!.flags & md.OT_MD_BLOCK_BLANK_AFTER) !== 0) return true
+    const children = this.childrenOf(item)
+    return children.slice(1).some((child, n) => {
+      const gap = this.sourceText(this._doc.blocks[children[n]!]!.sourceEnd, this._doc.blocks[child]!.sourceStart)
+      return (gap.match(/\r\n|\r|\n/g)?.length ?? 0) > 1
     })
   }
 
-  private createCodeRenderable(token: Tokens.Code, id: string, marginBottom: number = 0): Renderable {
-    return new CodeRenderable(this.ctx, {
-      id,
-      content: token.text,
-      filetype: infoStringToFiletype(token.lang ?? ""),
-      syntaxStyle: this._syntaxStyle,
-      fg: this._fg,
-      bg: this._bg,
-      conceal: this._concealCode,
-      drawUnstyledText: !this._streaming,
-      streaming: this._streaming,
-      treeSitterClient: this._treeSitterClient,
-      width: "100%",
-      marginBottom,
+  /** The style of text in block `index` that no part of it styles: the text style, under each quote around it. */
+  private baseStyle(index: number | undefined): { fg?: RGBA; bg?: RGBA; attributes: number } {
+    const style = this.getStyle("default")
+    const base = {
+      fg: this._fg ?? style?.fg,
+      bg: this._bg ?? style?.bg,
+      attributes: style ? createTextAttributes(style) : 0,
+    }
+    const quote = this.getStyle("markup.quote")
+    for (let at = index; at !== undefined; at = this._doc.blocks[at]!.parent) {
+      if (this._doc.blocks[at]!.kind !== md.OT_MD_QUOTE || !quote) continue
+      base.fg = quote.fg ?? base.fg
+      base.bg = quote.bg ?? base.bg
+      base.attributes |= createTextAttributes(quote)
+    }
+    return base
+  }
+
+  private styleText(index: number, text: TextRenderable): void {
+    const base = this.baseStyle(this._doc.blocks[index]!.parent)
+    text.fg = base.fg
+    text.bg = base.bg
+    text.attributes = base.attributes
+  }
+
+  private getStyle(group: string) {
+    // Solid can apply props before syntaxStyle.
+    return this._syntaxStyle?.getStyle(group)
+  }
+
+  /**
+   * Styles every renderable again for new colors, a new theme or new table options, and asks the renderers again,
+   * since they read the style; nothing is parsed again.
+   */
+  private restyle(skip: ReadonlySet<number> = new Set()): void {
+    const refresh: Refresh = { tables: new Set(), lists: new Set(), items: new Set() }
+    this._shown.forEach((shown, index) => {
+      const block = this._doc.blocks[index]!
+      if (this.isHidden(index)) return
+      if (this.rendersCustom(block) && !skip.has(index)) this.show(index, shown.renderable, refresh)
+      const renderable = shown.default
+      if (!renderable) return
+      if (renderable instanceof TextRenderable) this.styleText(index, renderable)
+      else if (renderable instanceof CodeRenderable) this.setCode(index, renderable)
+      else if (renderable instanceof TextTableRenderable) {
+        this.applyTableRenderableOptions(renderable, this.resolveTableRenderableOptions())
+        for (let at = index + 1, end = this.subtreeEnd(index); at < end; at++) this._shown[at]!.cell = undefined
+        refresh.tables.add(index)
+      } else if (block.kind === md.OT_MD_LIST) refresh.lists.add(index)
+      else if (block.kind === md.OT_MD_RULE && renderable instanceof BoxRenderable) {
+        renderable.borderColor = this.getStyle("conceal")?.fg ?? this._fg ?? "#888888"
+      } else if (block.kind === md.OT_MD_QUOTE && renderable instanceof BoxRenderable) {
+        renderable.borderColor = this.getStyle("conceal")?.fg ?? this.getStyle("default")?.fg ?? this._fg ?? "#FFFFFF"
+      }
     })
+    this.refresh(refresh)
   }
 
-  private applyMarkdownCodeRenderable(
-    renderable: CodeRenderable,
-    content: string,
-    marginBottom: number,
-    baseHighlight?: string,
-    initialStyledText?: StyledText,
-  ): void {
-    renderable.initialStyledText = initialStyledText
-    renderable.filetype = "markdown"
-    renderable.syntaxStyle = this._syntaxStyle
-    renderable.fg = this._fg
-    renderable.bg = this._bg
-    renderable.conceal = this._conceal
-    renderable.drawUnstyledText = initialStyledText !== undefined
-    renderable.streaming = true
-    renderable.baseHighlight = baseHighlight
-    renderable.content = content
-    renderable.marginBottom = marginBottom
-  }
-
-  private applyBlockquoteRenderable(renderable: Renderable, token: MarkedToken, marginBottom: number): void {
-    if (!(renderable instanceof BoxRenderable)) return
-
-    renderable.borderColor = this.getBlockquoteBorderColor()
-    renderable.marginBottom = marginBottom
-
-    const child = renderable.getChildren()[0]
-    if (child instanceof CodeRenderable) {
-      this.applyMarkdownCodeRenderable(child, this.getBlockquoteContent(token), 0, "markup.quote")
-      return
-    }
-
-    for (const existing of renderable.getChildren()) {
-      existing.destroyRecursively()
-    }
-    renderable.add(
-      this.createMarkdownCodeRenderable(
-        this.getBlockquoteContent(token),
-        `${renderable.id}-content`,
-        0,
-        this._linkifyMarkdownChunks,
-        "markup.quote",
-      ),
-    )
-  }
-
-  private applyCodeBlockRenderable(renderable: Renderable, token: Tokens.Code, marginBottom: number): void {
-    if (!(renderable instanceof CodeRenderable)) return
-
-    renderable.filetype = infoStringToFiletype(token.lang ?? "")
-    renderable.syntaxStyle = this._syntaxStyle
-    renderable.fg = this._fg
-    renderable.bg = this._bg
-    renderable.conceal = this._concealCode
-    renderable.drawUnstyledText = !this._streaming
-    renderable.streaming = this._streaming
-    renderable.content = token.text
-    renderable.marginBottom = marginBottom
-  }
-
-  private shouldRenderSeparately(token: MarkedToken): boolean {
-    return token.type === "code" || token.type === "table" || token.type === "blockquote" || token.type === "hr"
-  }
-
-  private getInterBlockMargin(token: MarkedToken, nextToken: MarkedToken | undefined): number {
-    if (!nextToken) return 0
-    if (this.shouldRenderSeparately(token)) return 1
-    if (!this.shouldRenderSeparately(nextToken)) return 0
-    return TRAILING_MARKDOWN_BLOCK_NEWLINES_RE.test(token.raw) ? 0 : 1
-  }
-
-  private applyInterBlockMargin(state: BlockState, token: MarkedToken, nextToken: MarkedToken | undefined): void {
-    if (state.tracksInterBlockMargin === false) return
-    state.renderable.marginBottom = this.getInterBlockMargin(token, nextToken)
-  }
-
-  private createMarkdownBlockToken(raw: string): MarkedToken {
-    return {
-      type: "paragraph",
-      raw,
-      text: raw,
-      tokens: [],
-    } as MarkedToken
-  }
-
-  private normalizeMarkdownBlockRaw(raw: string): string {
-    return raw.replace(TRAILING_MARKDOWN_BLOCK_BREAKS_RE, "\n")
-  }
-
-  private normalizeScrollbackMarkdownBlockRaw(raw: string): string {
-    return raw.replace(TRAILING_MARKDOWN_BLOCK_NEWLINES_RE, "")
-  }
-
-  private isCodeBlockOnlyRenderer(): boolean {
-    return (this._renderNode as MarkdownRenderNode | undefined)?.codeBlockOnly === true
-  }
-
-  private buildRenderableTokens(tokens: MarkedToken[]): MarkedToken[] {
-    if (this._renderNode && !this.isCodeBlockOnlyRenderer()) {
-      return tokens.filter((token) => token.type !== "space")
-    }
-
-    const renderTokens: MarkedToken[] = []
-    let markdownRaw = ""
-
-    const flushMarkdownRaw = (): void => {
-      if (markdownRaw.length === 0) return
-      const normalizedRaw = this.normalizeMarkdownBlockRaw(markdownRaw)
-      if (normalizedRaw.length > 0) {
-        renderTokens.push(this.createMarkdownBlockToken(normalizedRaw))
-      }
-      markdownRaw = ""
-    }
-
-    for (let i = 0; i < tokens.length; i += 1) {
-      const token = tokens[i]
-
-      if (token.type === "space") {
-        if (markdownRaw.length === 0) {
-          continue
-        }
-
-        let nextIndex = i + 1
-        while (nextIndex < tokens.length && tokens[nextIndex].type === "space") {
-          nextIndex += 1
-        }
-
-        const nextToken = tokens[nextIndex]
-        if (nextToken && !this.shouldRenderSeparately(nextToken)) {
-          markdownRaw += token.raw
-        }
-        continue
-      }
-
-      if (this.shouldRenderSeparately(token)) {
-        flushMarkdownRaw()
-        renderTokens.push(token)
-        continue
-      }
-
-      markdownRaw += token.raw
-    }
-
-    flushMarkdownRaw()
-
-    return renderTokens
-  }
-
-  private buildTopLevelRenderBlocks(tokens: MarkedToken[]): MarkdownRenderBlock[] {
-    const blocks: MarkdownRenderBlock[] = []
-    let gapBefore = ""
-
-    for (let i = 0; i < tokens.length; i += 1) {
-      const token = tokens[i]
-      if (token.type === "space") {
-        gapBefore += token.raw
-        continue
-      }
-
-      const prev = blocks[blocks.length - 1]
-      const marginTop = prev && this.shouldAddTopLevelMargin(prev.token, token, gapBefore) ? 1 : 0
-
-      blocks.push({
-        token,
-        sourceTokenEnd: i + 1,
-        marginTop,
-      })
-      gapBefore = ""
-    }
-
-    return blocks
-  }
-
-  private shouldAddTopLevelMargin(prev: MarkedToken, current: MarkedToken, gapBefore: string): boolean {
-    if (this.isSeparatedTopLevelBlock(prev) || this.isSeparatedTopLevelBlock(current)) return true
-    if (prev.type !== "paragraph" || current.type !== "paragraph") return false
-    return TRAILING_MARKDOWN_BLOCK_BREAKS_RE.test(prev.raw + gapBefore)
-  }
-
-  private isSeparatedTopLevelBlock(token: MarkedToken): boolean {
-    return token.type === "heading" || token.type === "list" || this.shouldRenderSeparately(token)
-  }
-
-  private getTableRowsToRender(table: Tokens.Table): Tokens.TableCell[][] {
-    return table.rows
-  }
-
-  private hashString(value: string, seed: number): number {
-    let hash = seed >>> 0
-    for (let i = 0; i < value.length; i += 1) {
-      hash ^= value.charCodeAt(i)
-      hash = Math.imul(hash, 16777619)
-    }
-    return hash >>> 0
-  }
-
-  private hashTableToken(token: MarkedToken, seed: number, depth: number = 0): number {
-    let hash = this.hashString(token.type, seed)
-
-    if ("raw" in token && typeof token.raw === "string") {
-      return this.hashString(token.raw, hash)
-    }
-
-    if ("text" in token && typeof token.text === "string") {
-      hash = this.hashString(token.text, hash)
-    }
-
-    if (depth < 2 && "tokens" in token && Array.isArray(token.tokens)) {
-      for (const child of token.tokens) {
-        hash = this.hashTableToken(child as MarkedToken, hash, depth + 1)
+  /** Builds every block's renderable again (a new renderer), keeping the doc. */
+  private rebuild(): void {
+    for (const shown of this._shown) {
+      for (const renderable of [shown.renderable, shown.default]) {
+        if (renderable && !renderable.isDestroyed) renderable.destroyRecursively()
       }
     }
-
-    return hash >>> 0
+    const blocks = this._doc.blocks
+    this._shown = []
+    this.apply({ removedFrom: undefined, changed: blocks.slice() })
+    this.requestRender()
   }
 
-  private getTableCellKey(cell: Tokens.TableCell | undefined, isHeader: boolean): number {
-    const seed = isHeader ? 2902232141 : 1371922141
-    if (!cell) {
-      return seed
-    }
-
-    if (typeof cell.text === "string") {
-      return this.hashString(cell.text, seed)
-    }
-
-    if (Array.isArray(cell.tokens) && cell.tokens.length > 0) {
-      let hash = seed ^ cell.tokens.length
-      for (const token of cell.tokens) {
-        hash = this.hashTableToken(token as MarkedToken, hash)
-      }
-      return hash >>> 0
-    }
-
-    return (seed ^ 2654435769) >>> 0
-  }
-
-  private createTableDataCellChunks(cell: Tokens.TableCell | undefined): TextChunk[] {
-    const chunks: TextChunk[] = []
-    if (cell) {
-      this.renderInlineContent(cell.tokens, chunks)
-    }
-    return chunks.length > 0 ? chunks : [this.createDefaultChunk(" ")]
-  }
-
-  private createTableHeaderCellChunks(cell: Tokens.TableCell): TextChunk[] {
-    const chunks: TextChunk[] = []
-    this.renderInlineContent(cell.tokens, chunks)
-
-    const baseChunks = chunks.length > 0 ? chunks : [this.createDefaultChunk(" ")]
-    const headingStyle = this.getStyle("markup.heading") || this.getStyle("default")
-    if (!headingStyle) {
-      return baseChunks
-    }
-
-    const headingAttributes = createTextAttributes({
-      bold: headingStyle.bold,
-      italic: headingStyle.italic,
-      underline: headingStyle.underline,
-      dim: headingStyle.dim,
-    })
-
-    return baseChunks.map((chunk) => ({
-      ...chunk,
-      fg: headingStyle.fg ?? chunk.fg,
-      bg: headingStyle.bg ?? chunk.bg,
-      attributes: headingAttributes,
-    }))
-  }
-
-  private buildTableContentCache(
-    table: Tokens.Table,
-    previous?: TableContentCache,
-    forceRegenerate: boolean = false,
-  ): { cache: TableContentCache | null; changed: boolean } {
-    const colCount = table.header.length
-    const rowsToRender = this.getTableRowsToRender(table)
-    if (colCount === 0 || rowsToRender.length === 0) {
-      return { cache: null, changed: previous !== undefined }
-    }
-
-    const content: TextTableContent = []
-    const cellKeys: Uint32Array[] = []
-    const totalRows = rowsToRender.length + 1
-
-    let changed = forceRegenerate || !previous
-
-    for (let rowIndex = 0; rowIndex < totalRows; rowIndex += 1) {
-      const rowContent: TextTableCellContent[] = []
-      const rowKeys = new Uint32Array(colCount)
-
-      for (let colIndex = 0; colIndex < colCount; colIndex += 1) {
-        const isHeader = rowIndex === 0
-        const cell = isHeader ? table.header[colIndex] : rowsToRender[rowIndex - 1]?.[colIndex]
-        const cellKey = this.getTableCellKey(cell, isHeader)
-        rowKeys[colIndex] = cellKey
-
-        const previousCellKey = previous?.cellKeys[rowIndex]?.[colIndex]
-        const previousCellContent = previous?.content[rowIndex]?.[colIndex]
-
-        if (!forceRegenerate && previousCellKey === cellKey && Array.isArray(previousCellContent)) {
-          rowContent.push(previousCellContent)
-          continue
-        }
-
-        changed = true
-        rowContent.push(
-          isHeader ? this.createTableHeaderCellChunks(table.header[colIndex]) : this.createTableDataCellChunks(cell),
-        )
-      }
-
-      content.push(rowContent)
-      cellKeys.push(rowKeys)
-    }
-
-    if (previous && !changed) {
-      if (previous.content.length !== content.length) {
-        changed = true
-      } else {
-        for (let rowIndex = 0; rowIndex < content.length; rowIndex += 1) {
-          if ((previous.content[rowIndex]?.length ?? 0) !== content[rowIndex].length) {
-            changed = true
-            break
-          }
-        }
-      }
-    }
-
-    return {
-      cache: {
-        content,
-        cellKeys,
+  /** A read-only view of block `index` for renderers. */
+  private view(index: number): MarkdownBlock {
+    const block = this._doc.blocks[index]!
+    const kind = kindNames[block.kind]!
+    const self = this
+    const view: Record<string, unknown> = {
+      index,
+      kind,
+      get raw() {
+        return self.sourceText(block.sourceStart, block.sourceEnd)
       },
-      changed,
+      get text() {
+        return block.kind === md.OT_MD_PARAGRAPH ||
+          block.kind === md.OT_MD_HEADING ||
+          block.kind === md.OT_MD_CODE ||
+          block.kind === md.OT_MD_TABLE_CELL
+          ? self.leafText(index)
+          : ""
+      },
+      get children() {
+        return self.childrenOf(index).map((child) => self.view(child))
+      },
     }
+    if (block.kind === md.OT_MD_HEADING) view.level = block.number
+    if (block.kind === md.OT_MD_LIST) {
+      view.ordered = (block.flags & md.OT_MD_BLOCK_ORDERED) !== 0
+      view.start = block.number
+    }
+    if (block.kind === md.OT_MD_ITEM && (block.flags & md.OT_MD_BLOCK_TASK) !== 0) {
+      view.checked = (block.flags & md.OT_MD_BLOCK_CHECKED) !== 0
+    }
+    if (block.kind === md.OT_MD_CODE) {
+      const info = this.sourceText(block.infoStart, block.infoEnd)
+      view.type = "code"
+      view.info = info
+      view.lang = (block.flags & md.OT_MD_BLOCK_MATH) !== 0 ? "math" : (info.split(/\s/)[0] ?? "")
+      view.closed = (block.flags & md.OT_MD_BLOCK_CLOSED) !== 0
+    }
+    return view as unknown as MarkdownBlock
   }
 
-  private resolveTableStyle(options: MarkdownTableOptions | undefined = this._tableOptions): MarkdownTableStyle {
-    if (options?.style === "columns") {
-      return "columns"
-    }
-
-    if (options?.style === "grid") {
-      return "grid"
-    }
-
-    return this._internalBlockMode === "top-level" ? "columns" : "grid"
+  private leafText(index: number): string {
+    return this._doc
+      .readLeaf(index)
+      .chunks.map((chunk) => chunk.text)
+      .join("")
   }
 
-  private usesBorderlessColumnSpacing(options: MarkdownTableOptions | undefined = this._tableOptions): boolean {
-    const style = this.resolveTableStyle(options)
-    const borders = options?.borders ?? style === "grid"
+  private sourceText(start: number, end: number): string {
+    return this._doc.source(start, end)
+  }
 
-    return style === "columns" && !borders
+  private resolveTableStyle(): MarkdownTableStyle {
+    return this._tableOptions?.style ?? "grid"
   }
 
   private resolveTableRenderableOptions(): ResolvedTableRenderableOptions {
@@ -1335,12 +1449,13 @@ export class MarkdownRenderable extends Renderable {
       cellPadding: this._tableOptions?.cellPadding ?? 0,
       cellPaddingX: this._tableOptions?.cellPaddingX ?? this._tableOptions?.cellPadding ?? 0,
       cellPaddingY: this._tableOptions?.cellPaddingY ?? this._tableOptions?.cellPadding ?? 0,
-      columnGap: this.usesBorderlessColumnSpacing() ? 2 : 0,
+      columnGap: style === "columns" && !borders ? 2 : 0,
       border: borders,
       outerBorder: this._tableOptions?.outerBorder ?? borders,
       showBorders: borders,
       borderStyle: this._tableOptions?.borderStyle ?? "single",
       borderColor: this._tableOptions?.borderColor ?? this.getStyle("conceal")?.fg ?? "#888888",
+      fg: this._fg,
       selectable: this._tableOptions?.selectable ?? true,
     }
   }
@@ -1360,785 +1475,40 @@ export class MarkdownRenderable extends Renderable {
     tableRenderable.showBorders = options.showBorders
     tableRenderable.borderStyle = options.borderStyle
     tableRenderable.borderColor = options.borderColor
+    tableRenderable.fg = options.fg
     tableRenderable.selectable = options.selectable
   }
 
-  private applyTableOptionsToBlocks(): void {
-    const options = this.resolveTableRenderableOptions()
-    let updated = false
-
-    for (const state of this._blockStates) {
-      if (state.renderable instanceof TextTableRenderable) {
-        this.applyTableRenderableOptions(state.renderable, options)
-        updated = true
-      }
-    }
-
-    if (updated) {
-      this.requestRender()
-    }
+  // Style changes restyle before layout, so the new style paints in the same frame.
+  private markStyleDirty(): void {
+    this._styleDirty = true
+    this._ctx.nativeScene.lifecyclePasses.refresh(this)
   }
 
-  private createTextTableRenderable(
-    content: TextTableContent,
-    id: string,
-    marginBottom: number = 0,
-  ): TextTableRenderable {
-    const options = this.resolveTableRenderableOptions()
-    return new TextTableRenderable(this.ctx, {
-      id,
-      content,
-      width: "100%",
-      marginBottom,
-      columnWidthMode: options.columnWidthMode,
-      columnFitter: options.columnFitter,
-      wrapMode: options.wrapMode,
-      cellPadding: options.cellPadding,
-      cellPaddingX: options.cellPaddingX,
-      cellPaddingY: options.cellPaddingY,
-      columnGap: options.columnGap,
-      border: options.border,
-      outerBorder: options.outerBorder,
-      showBorders: options.showBorders,
-      borderStyle: options.borderStyle,
-      borderColor: options.borderColor,
-      selectable: options.selectable,
-    })
-  }
-
-  private createTableBlock(
-    table: Tokens.Table,
-    id: string,
-    marginBottom: number = 0,
-    previousCache?: TableContentCache,
-    forceRegenerate: boolean = false,
-  ): { renderable: Renderable; tableContentCache?: TableContentCache } {
-    const { cache } = this.buildTableContentCache(table, previousCache, forceRegenerate)
-
-    if (!cache) {
-      return {
-        renderable: this.createMarkdownCodeRenderable(table.raw, id, marginBottom),
-      }
-    }
-
-    return {
-      renderable: this.createTextTableRenderable(cache.content, id, marginBottom),
-      tableContentCache: cache,
-    }
-  }
-
-  private getStableBlockCount(blocks: MarkdownRenderBlock[], stableTokenCount: number): number {
-    if (this._internalBlockMode !== "top-level") {
-      return 0
-    }
-
-    let stableBlockCount = 0
-    for (const block of blocks) {
-      if (block.sourceTokenEnd <= stableTokenCount) {
-        stableBlockCount += 1
-        continue
-      }
-
-      break
-    }
-
-    return stableBlockCount
-  }
-
-  private syncTopLevelBlockState(
-    state: BlockState,
-    block: MarkdownRenderBlock,
-    tableContentCache: TableContentCache | undefined = state.tableContentCache,
-  ): void {
-    state.token = block.token
-    state.tokenRaw = block.token.raw
-    state.marginTop = block.marginTop
-    state.tableContentCache = tableContentCache
-  }
-
-  private getTopLevelBlockRaw(token: MarkedToken): string | undefined {
-    if (!token.raw) {
-      return undefined
-    }
-
-    return this.shouldRenderSeparately(token) ? token.raw : this.normalizeScrollbackMarkdownBlockRaw(token.raw)
-  }
-
-  private createTopLevelDefaultRenderable(
-    block: MarkdownRenderBlock,
-    index: number,
-  ): { renderable: Renderable | undefined; tableContentCache?: TableContentCache; canUpdateInPlace: boolean } {
-    const { token, marginTop } = block
-    const id = `${this.id}-block-${index}`
-
-    if (token.type === "code") {
-      const renderable = this.createCodeRenderable(token, id)
-      renderable.marginTop = marginTop
-      return { renderable, canUpdateInPlace: true }
-    }
-
-    if (token.type === "table") {
-      const next = this.createTableBlock(token, id)
-      next.renderable.marginTop = marginTop
-      return { ...next, canUpdateInPlace: true }
-    }
-
-    if (token.type === "blockquote") {
-      const renderable = this.createBlockquoteRenderable(token, id)
-      renderable.marginTop = marginTop
-      return { renderable, canUpdateInPlace: true }
-    }
-
-    if (token.type === "list") {
-      const renderable = this.createListRenderable(token, id)
-      renderable.marginTop = marginTop
-      return { renderable, canUpdateInPlace: true }
-    }
-
-    if (token.type === "hr") {
-      const renderable = this.createHorizontalRuleRenderable(id)
-      renderable.marginTop = marginTop
-      return { renderable, canUpdateInPlace: true }
-    }
-
-    const markdownRaw = this.getTopLevelBlockRaw(token)
-    if (!markdownRaw) {
-      return { renderable: undefined, canUpdateInPlace: true }
-    }
-
-    const renderable = this.createMarkdownCodeRenderable(
-      markdownRaw,
-      id,
-      0,
-      this._linkifyMarkdownChunks,
-      undefined,
-      this.createInitialStyledText(token),
-    )
-    renderable.marginTop = marginTop
-    return { renderable, canUpdateInPlace: true }
-  }
-
-  private createTopLevelRenderable(
-    block: MarkdownRenderBlock,
-    index: number,
-  ): { renderable: Renderable | undefined; tableContentCache?: TableContentCache; canUpdateInPlace: boolean } {
-    if (!this._renderNode) {
-      return this.createTopLevelDefaultRenderable(block, index)
-    }
-
-    const custom = this.createTopLevelCustomRenderable(block, index)
-    if (!custom.renderable) return this.createTopLevelDefaultRenderable(block, index)
-
-    const marginTop =
-      typeof custom.renderable.marginTop === "number"
-        ? Math.max(custom.renderable.marginTop, block.marginTop)
-        : block.marginTop
-    this.applyMargins(custom.renderable, marginTop, 0)
-
-    return {
-      renderable: custom.renderable,
-      tableContentCache: custom.tableContentCache,
-      canUpdateInPlace: custom.canUpdateInPlace,
-    }
-  }
-
-  private createDefaultRenderable(token: MarkedToken, index: number, nextToken?: MarkedToken): Renderable | null {
-    const id = `${this.id}-block-${index}`
-    const marginBottom = this.getInterBlockMargin(token, nextToken)
-
-    if (token.type === "code") {
-      return this.createCodeRenderable(token, id, marginBottom)
-    }
-
-    if (token.type === "blockquote") {
-      return this.createBlockquoteRenderable(token, id, marginBottom)
-    }
-
-    if (token.type === "list") {
-      return this.createListRenderable(token as Tokens.List, id, marginBottom)
-    }
-
-    if (token.type === "hr") {
-      return this.createHorizontalRuleRenderable(id, marginBottom)
-    }
-
-    if (token.type === "table") {
-      return this.createTableBlock(token, id, marginBottom).renderable
-    }
-
-    if (token.type === "space") {
-      return null
-    }
-
-    if (!token.raw) {
-      return null
-    }
-
-    return this.createMarkdownCodeRenderable(
-      token.raw,
-      id,
-      marginBottom,
-      this._linkifyMarkdownChunks,
-      undefined,
-      this.createInitialStyledText(token),
-    )
-  }
-
-  private createCustomRenderable(
-    token: MarkedToken,
-    index: number,
-    nextToken: MarkedToken | undefined,
-  ): CustomRenderableResult {
-    const custom = this.renderCustomNode(token, () => {
-      return { renderable: this.createDefaultRenderable(token, index, nextToken) }
-    })
-    if (!custom.renderable) {
-      return { tracksInterBlockMargin: true, canUpdateInPlace: true }
-    }
-
-    const canUpdateInPlace = custom.renderable === custom.defaultResult?.renderable
-
-    return {
-      renderable: custom.renderable,
-      tracksInterBlockMargin: canUpdateInPlace,
-      canUpdateInPlace,
-    }
-  }
-
-  private createTopLevelCustomRenderable(block: MarkdownRenderBlock, index: number): CustomRenderableResult {
-    const custom = this.renderCustomNode(block.token, () => {
-      return this.createTopLevelDefaultRenderable(block, index)
-    })
-    if (!custom.renderable) {
-      return { tracksInterBlockMargin: true, canUpdateInPlace: true }
-    }
-
-    const canUpdateInPlace = custom.renderable === custom.defaultResult?.renderable
-
-    return {
-      renderable: custom.renderable,
-      tableContentCache: canUpdateInPlace ? custom.defaultResult?.tableContentCache : undefined,
-      tracksInterBlockMargin: canUpdateInPlace,
-      canUpdateInPlace,
-    }
-  }
-
-  private renderCustomNode(token: MarkedToken, createDefault: () => CustomRenderDefaultResult): RenderNodeResult {
-    if (!this._renderNode) return {}
-
-    let defaultResult: CustomRenderDefaultResult | undefined
-    const custom = this._renderNode(token, {
-      syntaxStyle: this._syntaxStyle,
-      conceal: this._conceal,
-      concealCode: this._concealCode,
-      treeSitterClient: this._treeSitterClient,
-      defaultRender: () => {
-        defaultResult = createDefault()
-        return defaultResult.renderable ?? null
-      },
-    })
-
-    this.destroyUnusedDefaultRenderable(defaultResult?.renderable, custom ?? undefined)
-
-    return custom ? { renderable: custom, defaultResult } : {}
-  }
-
-  private destroyUnusedDefaultRenderable(renderable: Renderable | null | undefined, usedRenderable?: Renderable): void {
-    if (!renderable || renderable === usedRenderable || renderable.parent) return
-    renderable.destroyRecursively()
-  }
-
-  private updateBlockRenderable(
-    state: BlockState,
-    token: MarkedToken,
-    index: number,
-    nextToken: MarkedToken | undefined,
-    forceListRefresh: boolean = false,
-  ): void {
-    const marginBottom = this.getInterBlockMargin(token, nextToken)
-
-    if (token.type === "code") {
-      this.applyCodeBlockRenderable(state.renderable, token as Tokens.Code, marginBottom)
-      return
-    }
-
-    if (token.type === "blockquote") {
-      this.applyBlockquoteRenderable(state.renderable, token, marginBottom)
-      return
-    }
-
-    if (token.type === "list") {
-      if (
-        !this.applyListRenderable(
-          state.renderable,
-          token as Tokens.List,
-          forceListRefresh ? undefined : (state.token as Tokens.List),
-          `${this.id}-block-${index}`,
-          marginBottom,
-        )
-      ) {
-        state.renderable.destroyRecursively()
-        state.renderable = this.createListRenderable(token as Tokens.List, `${this.id}-block-${index}`, marginBottom)
-        this.add(state.renderable, index)
-      }
-      return
-    }
-
-    if (token.type === "hr") {
-      state.renderable.marginBottom = marginBottom
-      return
-    }
-
-    if (token.type === "table") {
-      const tableToken = token as Tokens.Table
-      const { cache, changed } = this.buildTableContentCache(tableToken, state.tableContentCache)
-
-      if (!cache) {
-        if (state.renderable instanceof CodeRenderable) {
-          this.applyMarkdownCodeRenderable(state.renderable, tableToken.raw, marginBottom)
-          state.tableContentCache = undefined
-          return
-        }
-
-        state.renderable.destroyRecursively()
-        const fallbackRenderable = this.createMarkdownCodeRenderable(
-          tableToken.raw,
-          `${this.id}-block-${index}`,
-          marginBottom,
-        )
-        this.add(fallbackRenderable, index)
-        state.renderable = fallbackRenderable
-        state.tableContentCache = undefined
-        return
-      }
-
-      if (state.renderable instanceof TextTableRenderable) {
-        if (changed) {
-          state.renderable.content = cache.content
-        }
-        this.applyTableRenderableOptions(state.renderable, this.resolveTableRenderableOptions())
-        state.renderable.marginBottom = marginBottom
-        state.tableContentCache = cache
-        return
-      }
-
-      state.renderable.destroyRecursively()
-      const tableRenderable = this.createTextTableRenderable(cache.content, `${this.id}-block-${index}`, marginBottom)
-      this.add(tableRenderable, index)
-      state.renderable = tableRenderable
-      state.tableContentCache = cache
-      return
-    }
-
-    if (state.renderable instanceof CodeRenderable) {
-      this.applyMarkdownCodeRenderable(
-        state.renderable,
-        this.getTopLevelBlockRaw(token) ?? token.raw,
-        marginBottom,
-        undefined,
-        this.createInitialStyledText(token),
-      )
-      return
-    }
-
-    state.renderable.destroyRecursively()
-    const markdownRenderable = this.createMarkdownCodeRenderable(
-      this.getTopLevelBlockRaw(token) ?? token.raw,
-      `${this.id}-block-${index}`,
-      marginBottom,
-      this._linkifyMarkdownChunks,
-      undefined,
-      this.createInitialStyledText(token),
-    )
-    this.add(markdownRenderable, index)
-    state.renderable = markdownRenderable
-  }
-
-  private updateTopLevelBlocks(tokens: MarkedToken[], forceTableRefresh: boolean): void {
-    const blocks = this.buildTopLevelRenderBlocks(tokens)
-    this._stableBlockCount = this.getStableBlockCount(blocks, this._parseState?.stableTokenCount ?? 0)
-
-    let blockIndex = 0
-    for (let i = 0; i < blocks.length; i += 1) {
-      const block = blocks[i]
-      const existing = this._blockStates[blockIndex]
-
-      if (existing && existing.token === block.token && !forceTableRefresh) {
-        if (existing.marginTop !== block.marginTop) {
-          this.applyMargins(existing.renderable, block.marginTop, 0)
-        }
-        this.syncTopLevelBlockState(existing, block)
-        blockIndex++
-        continue
-      }
-
-      if (
-        existing &&
-        existing.tokenRaw === block.token.raw &&
-        existing.token.type === block.token.type &&
-        !forceTableRefresh
-      ) {
-        if (existing.marginTop !== block.marginTop) {
-          this.applyMargins(existing.renderable, block.marginTop, 0)
-        }
-        this.syncTopLevelBlockState(existing, block)
-        blockIndex++
-        continue
-      }
-
-      if (
-        existing &&
-        !forceTableRefresh &&
-        existing.canUpdateInPlace &&
-        existing.token.type === block.token.type &&
-        this.canUpdateBlockRenderable(existing.renderable, block.token)
-      ) {
-        if (this._renderNode) {
-          const custom = this.createTopLevelCustomRenderable(block, blockIndex)
-          if (custom.renderable && !custom.canUpdateInPlace) {
-            const marginTop =
-              typeof custom.renderable.marginTop === "number"
-                ? Math.max(custom.renderable.marginTop, block.marginTop)
-                : block.marginTop
-            this.applyMargins(custom.renderable, marginTop, 0)
-            if (custom.renderable !== existing.renderable) {
-              existing.renderable.destroyRecursively()
-              this.add(custom.renderable, blockIndex)
-            }
-            this._blockStates[blockIndex] = {
-              token: block.token,
-              tokenRaw: block.token.raw,
-              marginTop: block.marginTop,
-              renderable: custom.renderable,
-              tableContentCache: custom.tableContentCache,
-              canUpdateInPlace: custom.canUpdateInPlace,
-            }
-            blockIndex++
-            continue
-          }
-          this.destroyUnusedDefaultRenderable(custom.renderable)
-        }
-
-        this.updateBlockRenderable(existing, block.token, blockIndex, blocks[i + 1]?.token)
-        existing.renderable.marginBottom = 0
-        if (existing.marginTop !== block.marginTop) {
-          this.applyMargins(existing.renderable, block.marginTop, 0)
-        }
-        this.syncTopLevelBlockState(existing, block)
-        blockIndex++
-        continue
-      }
-
-      if (existing) {
-        existing.renderable.destroyRecursively()
-      }
-
-      const next = this.createTopLevelRenderable(block, blockIndex)
-      if (next.renderable) {
-        this.add(next.renderable, blockIndex)
-        this._blockStates[blockIndex] = {
-          token: block.token,
-          tokenRaw: block.token.raw,
-          marginTop: block.marginTop,
-          renderable: next.renderable,
-          tableContentCache: next.tableContentCache,
-          canUpdateInPlace: next.canUpdateInPlace,
-        }
-      }
-      blockIndex++
-    }
-
-    while (this._blockStates.length > blockIndex) {
-      const removed = this._blockStates.pop()!
-      removed.renderable.destroyRecursively()
-    }
-  }
-
-  private canUpdateBlockRenderable(renderable: Renderable, token: MarkedToken): boolean {
-    if (token.type === "code") return renderable instanceof CodeRenderable
-
-    if (token.type === "table") return renderable instanceof TextTableRenderable
-    if (token.type === "blockquote") return renderable instanceof BoxRenderable
-    if (token.type === "list") return renderable instanceof BoxRenderable
-    if (token.type === "hr") return renderable instanceof BoxRenderable
-    return renderable instanceof CodeRenderable
-  }
-
-  private updateBlocks(forceTableRefresh: boolean = false): void {
-    if (this.isDestroyed) return
-    if (!this._content) {
-      this.clearBlockStates()
-      this._parseState = null
-      this._stableBlockCount = 0
-      return
-    }
-
-    const trailingUnstable = this._streaming ? 2 : 0
-    this._parseState = parseMarkdownIncremental(this._content, this._parseState, trailingUnstable)
-
-    const tokens = this._parseState.tokens
-
-    if (tokens.length === 0 && this._content.length > 0) {
-      this.clearBlockStates()
-      this._stableBlockCount = 0
-      const fallback = this.createMarkdownCodeRenderable(this._content, `${this.id}-fallback`)
-      this.add(fallback)
-      this._blockStates = [
-        {
-          token: { type: "text", raw: this._content, text: this._content } as MarkedToken,
-          tokenRaw: this._content,
-          marginTop: 0,
-          renderable: fallback,
-          tracksInterBlockMargin: true,
-          canUpdateInPlace: true,
-        },
-      ]
-      return
-    }
-
-    if (this._internalBlockMode === "top-level") {
-      this.updateTopLevelBlocks(tokens, forceTableRefresh)
-      return
-    }
-
-    this._stableBlockCount = 0
-    const blockTokens = this.buildRenderableTokens(tokens)
-    let blockIndex = 0
-    for (let i = 0; i < blockTokens.length; i++) {
-      const token = blockTokens[i]
-      const nextToken = blockTokens[i + 1]
-      const existing = this._blockStates[blockIndex]
-
-      const shouldForceRefresh = forceTableRefresh
-
-      if (existing && existing.token === token) {
-        if (shouldForceRefresh) {
-          this.updateBlockRenderable(existing, token, blockIndex, nextToken)
-          existing.tokenRaw = token.raw
-        } else {
-          this.applyInterBlockMargin(existing, token, nextToken)
-        }
-        blockIndex++
-        continue
-      }
-
-      if (existing && existing.tokenRaw === token.raw && existing.token.type === token.type) {
-        existing.token = token
-        if (shouldForceRefresh) {
-          this.updateBlockRenderable(existing, token, blockIndex, nextToken)
-          existing.tokenRaw = token.raw
-        } else {
-          this.applyInterBlockMargin(existing, token, nextToken)
-        }
-        blockIndex++
-        continue
-      }
-
-      if (existing && existing.canUpdateInPlace && existing.token.type === token.type) {
-        const custom = this.createCustomRenderable(token, blockIndex, nextToken)
-        if (custom.renderable && !custom.canUpdateInPlace) {
-          if (custom.renderable !== existing.renderable) {
-            existing.renderable.destroyRecursively()
-            this.add(custom.renderable, blockIndex)
-          }
-          this._blockStates[blockIndex] = {
-            token,
-            tokenRaw: token.raw,
-            renderable: custom.renderable,
-            tracksInterBlockMargin: custom.tracksInterBlockMargin,
-            canUpdateInPlace: custom.canUpdateInPlace,
-          }
-          blockIndex++
-          continue
-        }
-        this.destroyUnusedDefaultRenderable(custom.renderable)
-
-        this.updateBlockRenderable(existing, token, blockIndex, nextToken)
-        existing.token = token
-        existing.tokenRaw = token.raw
-        existing.tracksInterBlockMargin = true
-        blockIndex++
-        continue
-      }
-
-      if (existing) {
-        existing.renderable.destroyRecursively()
-      }
-
-      let renderable: Renderable | undefined
-      let tableContentCache: TableContentCache | undefined
-      let tracksInterBlockMargin = true
-      let canUpdateInPlace = true
-
-      const custom = this.createCustomRenderable(token, blockIndex, nextToken)
-      if (custom.renderable) {
-        renderable = custom.renderable
-        tracksInterBlockMargin = custom.tracksInterBlockMargin
-        canUpdateInPlace = custom.canUpdateInPlace
-      }
-
-      if (!renderable) {
-        if (token.type === "table") {
-          const tableBlock = this.createTableBlock(
-            token,
-            `${this.id}-block-${blockIndex}`,
-            this.getInterBlockMargin(token, nextToken),
-          )
-          renderable = tableBlock.renderable
-          tableContentCache = tableBlock.tableContentCache
-        } else {
-          renderable = this.createDefaultRenderable(token, blockIndex, nextToken) ?? undefined
-        }
-      }
-
-      if (token.type === "table" && !tableContentCache && renderable instanceof TextTableRenderable) {
-        const { cache } = this.buildTableContentCache(token as Tokens.Table)
-        tableContentCache = cache ?? undefined
-      }
-
-      if (renderable) {
-        this.add(renderable, blockIndex)
-        this._blockStates[blockIndex] = {
-          token,
-          tokenRaw: token.raw,
-          renderable,
-          tableContentCache,
-          tracksInterBlockMargin,
-          canUpdateInPlace,
-        }
-      }
-      blockIndex++
-    }
-
-    while (this._blockStates.length > blockIndex) {
-      const removed = this._blockStates.pop()!
-      removed.renderable.destroyRecursively()
-    }
-  }
-
-  private clearBlockStates(): void {
-    for (const state of this._blockStates) {
-      state.renderable.destroyRecursively()
-    }
-    this._blockStates = []
-    this._stableBlockCount = 0
-  }
-
-  /**
-   * Re-render existing blocks without rebuilding the parse state or block structure.
-   * Used when only style/conceal changes - much faster than full rebuild.
-   */
-  private rerenderBlocks(): void {
-    if (this._internalBlockMode === "top-level") {
-      this.updateBlocks(true)
-      return
-    }
-
-    for (let i = 0; i < this._blockStates.length; i++) {
-      const state = this._blockStates[i]
-      const marginBottom = this.getInterBlockMargin(state.token, this._blockStates[i + 1]?.token)
-
-      if (state.token.type === "code") {
-        this.applyCodeBlockRenderable(state.renderable, state.token as Tokens.Code, marginBottom)
-        continue
-      }
-
-      if (state.token.type === "blockquote") {
-        this.applyBlockquoteRenderable(state.renderable, state.token, marginBottom)
-        continue
-      }
-
-      if (state.token.type === "list") {
-        this.updateBlockRenderable(state, state.token, i, this._blockStates[i + 1]?.token, true)
-        continue
-      }
-
-      if (state.token.type === "hr") {
-        state.renderable.marginBottom = marginBottom
-        continue
-      }
-
-      if (state.token.type === "table") {
-        const tableToken = state.token as Tokens.Table
-        const { cache } = this.buildTableContentCache(tableToken, state.tableContentCache, true)
-
-        if (!cache) {
-          if (state.renderable instanceof CodeRenderable) {
-            this.applyMarkdownCodeRenderable(state.renderable, tableToken.raw, marginBottom)
-          } else {
-            state.renderable.destroyRecursively()
-            const fallbackRenderable = this.createMarkdownCodeRenderable(
-              tableToken.raw,
-              `${this.id}-block-${i}`,
-              marginBottom,
-            )
-            this.add(fallbackRenderable, i)
-            state.renderable = fallbackRenderable
-          }
-          state.tableContentCache = undefined
-          continue
-        }
-
-        if (state.renderable instanceof TextTableRenderable) {
-          state.renderable.content = cache.content
-          this.applyTableRenderableOptions(state.renderable, this.resolveTableRenderableOptions())
-          state.renderable.marginBottom = marginBottom
-          state.tableContentCache = cache
-          continue
-        }
-
-        state.renderable.destroyRecursively()
-        const tableRenderable = this.createTextTableRenderable(cache.content, `${this.id}-block-${i}`, marginBottom)
-        this.add(tableRenderable, i)
-        state.renderable = tableRenderable
-        state.tableContentCache = cache
-        continue
-      }
-
-      if (state.renderable instanceof CodeRenderable) {
-        this.applyMarkdownCodeRenderable(
-          state.renderable,
-          this.getTopLevelBlockRaw(state.token) ?? state.token.raw,
-          marginBottom,
-          undefined,
-          this.createInitialStyledText(state.token),
-        )
-        continue
-      }
-
-      state.renderable.destroyRecursively()
-      const markdownRenderable = this.createMarkdownCodeRenderable(
-        this.getTopLevelBlockRaw(state.token) ?? state.token.raw,
-        `${this.id}-block-${i}`,
-        marginBottom,
-        this._linkifyMarkdownChunks,
-        undefined,
-        this.createInitialStyledText(state.token),
-      )
-      this.add(markdownRenderable, i)
-      state.renderable = markdownRenderable
-    }
-  }
-
-  public clearCache(): void {
-    this._parseState = null
-    this.clearBlockStates()
-    this.updateBlocks()
-    this.requestRender()
-  }
-
-  public refreshStyles(): void {
+  private rerenderDirtyStyles(): void {
+    if (!this._styleDirty) return
     this._styleDirty = false
-    this.rerenderBlocks()
-    this.requestRender()
+    this._ctx.nativeScene.lifecyclePasses.refresh(this)
+    this.restyle()
   }
 
-  protected renderSelf(buffer: OptimizedBuffer, deltaTime: number): void {
-    // Check if style/conceal changed - re-render blocks before rendering
-    if (this._styleDirty) {
-      this._styleDirty = false
-      this.rerenderBlocks()
+  override _needsLifecyclePass(): boolean {
+    if (this.onLifecyclePass !== this.applyStyleChanges) return super._needsLifecyclePass()
+    return this._styleDirty
+  }
+
+  protected destroySelf(): void {
+    const subscription = MarkdownRenderable._capabilitySubscriptions.get(this.ctx)
+    if (subscription) {
+      subscription.renderables.delete(this)
+      if (subscription.renderables.size === 0) {
+        this.ctx.off("capabilities", subscription.listener)
+        MarkdownRenderable._capabilitySubscriptions.delete(this.ctx)
+      }
     }
-    super.renderSelf(buffer, deltaTime)
+    // Bound text keeps what the doc wrote last.
+    this._doc?.destroy()
+    this._styleCopy?.copy.destroy()
+    super.destroySelf()
   }
 }

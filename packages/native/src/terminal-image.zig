@@ -1,7 +1,94 @@
 const std = @import("std");
+const gp = @import("grapheme.zig");
 const native_image = @import("image.zig");
+const base64Encode = @import("utils.zig").base64Encode;
+const tmuxDcsStart = @import("ansi.zig").ANSI.tmuxDcsStart;
+/// A Kitty graphics APC inside tmux passthrough, whose ESC tmux needs doubled.
+const tmux_apc_start = tmuxDcsStart ++ "\x1b\x1b_G";
 
 pub const KittyPixelFormat = enum { auto, rgb, rgba };
+pub const KittyEncoding = enum(u32) { raw, zlib, png, file };
+// Bound optional preparation independently of the image decoder's limits.
+pub const KITTY_PREPARE_BYTES_MAX = 64 * 1024 * 1024;
+
+pub fn kittyPayloadSize(image: *native_image.Image) !usize {
+    if (image.encoded_png) |png| return png.len;
+    const count = try std.math.mul(usize, image.width(), image.height());
+    return std.math.mul(usize, count, if (image.metadata.has_alpha == 0) 3 else 4);
+}
+
+pub fn writeKittyPayload(writer: anytype, image: *native_image.Image) !void {
+    if (image.encoded_png) |png| return writer.writeAll(png);
+    const pixels = try image.ensurePixels();
+    const count = try std.math.mul(usize, image.width(), image.height());
+    if (pixels.len != try std.math.mul(usize, count, 4)) return error.InvalidImageData;
+    if (image.metadata.has_alpha != 0) return writer.writeAll(pixels);
+    var rgb: [3072]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < count) {
+        const n: usize = @min(count - offset, rgb.len / 3);
+        for (0..n) |i| @memcpy(rgb[i * 3 ..][0..3], pixels[(offset + i) * 4 ..][0..3]);
+        try writer.writeAll(rgb[0 .. n * 3]);
+        offset += n;
+    }
+}
+
+fn compressKittyPayload(allocator: std.mem.Allocator, image: *native_image.Image, output: *std.Io.Writer) !void {
+    const flate = std.compress.flate;
+    const compressor = try allocator.create(flate.Compress);
+    defer allocator.destroy(compressor);
+    const window = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(window);
+    compressor.* = try flate.Compress.init(output, window, .zlib, .fastest);
+    try writeKittyPayload(&compressor.writer, image);
+    try compressor.finish();
+}
+
+pub fn writeKittyTransmitEncoded(
+    allocator: std.mem.Allocator,
+    writer: anytype,
+    image: *native_image.Image,
+    id: u32,
+    tmux: bool,
+    compress: bool,
+) !KittyEncoding {
+    const fallback: KittyEncoding = if (image.encoded_png != null) .png else .raw;
+    if (compress and fallback == .raw) compressed: {
+        const size = try kittyPayloadSize(image);
+        if (size <= 8 or size > KITTY_PREPARE_BYTES_MAX) break :compressed;
+        // A fixed writer stops expansion before any compressed bytes reach stdout.
+        const bytes = allocator.alloc(u8, size) catch break :compressed;
+        defer allocator.free(bytes);
+        var output: std.Io.Writer = .fixed(bytes);
+        compressKittyPayload(allocator, image, &output) catch break :compressed;
+        const base64 = std.base64.standard.Encoder;
+        if (base64.calcSize(output.buffered().len) + ",o=z".len >= base64.calcSize(size)) break :compressed;
+        var offset: usize = 0;
+        const payload = output.buffered();
+        while (offset < payload.len) {
+            const end = @min(offset + 3072, payload.len);
+            if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
+            if (offset == 0) {
+                try writer.print("a=t,f={d},s={d},v={d},i={d},o=z,m={d},q=2;", .{
+                    @as(u32, if (image.metadata.has_alpha == 0) 24 else 32),
+                    image.width(),
+                    image.height(),
+                    id,
+                    @intFromBool(end < payload.len),
+                });
+            } else {
+                try writer.print("m={d},q=2;", .{@intFromBool(end < payload.len)});
+            }
+            var encoded: [4096]u8 = undefined;
+            try writer.writeAll(base64Encode(&encoded, payload[offset..end]));
+            if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
+            offset = end;
+        }
+        return .zlib;
+    }
+    try writeKittyTransmit(writer, image, id, tmux);
+    return fallback;
+}
 
 pub fn writeKittyTransmit(writer: anytype, image: *native_image.Image, id: u32, tmux: bool) !void {
     return writeKittyTransmitFormat(writer, image, id, tmux, .auto);
@@ -18,14 +105,14 @@ pub fn writeKittyTransmitFormat(writer: anytype, image: *native_image.Image, id:
             while (offset < png.len) {
                 const end = @min(offset + raw_chunk, png.len);
                 const more = end < png.len;
-                if (tmux) try writer.writeAll("\x1bPtmux;\x1b\x1b_G") else try writer.writeAll("\x1b_G");
+                if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
                 if (first) {
                     try writer.print("a=t,f=100,i={d},m={d},q=2;", .{ id, @intFromBool(more) });
                 } else {
                     try writer.print("m={d},q=2;", .{@intFromBool(more)});
                 }
                 var encoded: [4096]u8 = undefined;
-                const payload = std.base64.standard.Encoder.encode(encoded[0..std.base64.standard.Encoder.calcSize(end - offset)], png[offset..end]);
+                const payload = base64Encode(encoded[0..std.base64.standard.Encoder.calcSize(end - offset)], png[offset..end]);
                 try writer.writeAll(payload);
                 if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
                 offset = end;
@@ -54,7 +141,7 @@ pub fn writeKittyTransmitFormat(writer: anytype, image: *native_image.Image, id:
                 @memcpy(raw[index * 3 ..][0..3], pixels[source..][0..3]);
             }
             const more = rgb_offset + chunk_len < rgb_len;
-            if (tmux) try writer.writeAll("\x1bPtmux;\x1b\x1b_G") else try writer.writeAll("\x1b_G");
+            if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
             if (first) {
                 try writer.print("a=t,f=24,s={d},v={d},i={d},m={d},q=2;", .{ image.width(), image.height(), id, @intFromBool(more) });
             } else {
@@ -62,7 +149,7 @@ pub fn writeKittyTransmitFormat(writer: anytype, image: *native_image.Image, id:
             }
             var encoded: [4096]u8 = undefined;
             const encoded_len = std.base64.standard.Encoder.calcSize(chunk_len);
-            const payload = std.base64.standard.Encoder.encode(encoded[0..encoded_len], raw[0..chunk_len]);
+            const payload = base64Encode(encoded[0..encoded_len], raw[0..chunk_len]);
             try writer.writeAll(payload);
             if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
             rgb_offset += chunk_len;
@@ -75,19 +162,38 @@ pub fn writeKittyTransmitFormat(writer: anytype, image: *native_image.Image, id:
     while (offset < rgba_len) {
         const end = @min(offset + raw_chunk, rgba_len);
         const more = end < rgba_len;
-        if (tmux) try writer.writeAll("\x1bPtmux;\x1b\x1b_G") else try writer.writeAll("\x1b_G");
+        if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
         if (first) {
             try writer.print("a=t,f=32,s={d},v={d},i={d},m={d},q=2;", .{ image.width(), image.height(), id, @intFromBool(more) });
         } else {
             try writer.print("m={d},q=2;", .{@intFromBool(more)});
         }
         var encoded: [4096]u8 = undefined;
-        const payload = std.base64.standard.Encoder.encode(encoded[0..std.base64.standard.Encoder.calcSize(end - offset)], pixels[offset..end]);
+        const payload = base64Encode(encoded[0..std.base64.standard.Encoder.calcSize(end - offset)], pixels[offset..end]);
         try writer.writeAll(payload);
         if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
         offset = end;
         first = false;
     }
+}
+
+// Kitty draws z < INT32_MIN/2 under cells with a non-default background.
+// Themed terminals paint those backgrounds, which hides an image in that
+// band. Stay in [INT32_MIN/2, 0): above cell backgrounds, under glyphs.
+// Overwritten reservation cells are excluded by the renderer; z only
+// orders a placement against text and cell backgrounds.
+pub fn kittyPlacementZ(placement_id: u32) i32 {
+    // Every legal placement id keeps the sum inside that band.
+    comptime {
+        const below_bg: i32 = std.math.minInt(i32) / 2;
+        const max_z = below_bg + @as(i32, gp.IMAGE_ID_MASK);
+        std.debug.assert(max_z < 0);
+        std.debug.assert(max_z >= below_bg);
+    }
+    std.debug.assert(placement_id <= gp.IMAGE_ID_MASK);
+    const z = @as(i32, std.math.minInt(i32) / 2) + @as(i32, @intCast(placement_id));
+    std.debug.assert(z < 0);
+    return z;
 }
 
 pub fn writeKittyPlacement(
@@ -106,7 +212,7 @@ pub fn writeKittyPlacement(
     tmux: bool,
 ) !void {
     try writer.print("\x1b[{d};{d}H", .{ y + 1, x + 1 });
-    if (tmux) try writer.writeAll("\x1bPtmux;\x1b\x1b_G") else try writer.writeAll("\x1b_G");
+    if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
     try writer.print("a=p,i={d},p={d},c={d},r={d},x={d},y={d},w={d},h={d},C=1,z={d},q=2", .{
         id, placement_id, width, height, source_x, source_y, source_width, source_height, z,
     });
@@ -122,13 +228,13 @@ pub fn writeKittyPlacementAtCursor(
     z: i32,
     tmux: bool,
 ) !void {
-    if (tmux) try writer.writeAll("\x1bPtmux;\x1b\x1b_G") else try writer.writeAll("\x1b_G");
+    if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
     try writer.print("a=p,i={d},p={d},c={d},r={d},C=1,z={d},q=2", .{ id, placement_id, width, height, z });
     if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
 }
 
 pub fn writeKittyDelete(writer: anytype, id: u32, placement_id: ?u32, free_image: bool, tmux: bool) !void {
-    if (tmux) try writer.writeAll("\x1bPtmux;\x1b\x1b_G") else try writer.writeAll("\x1b_G");
+    if (tmux) try writer.writeAll(tmux_apc_start) else try writer.writeAll("\x1b_G");
     try writer.print("a=d,d={c},i={d}", .{ if (free_image) @as(u8, 'I') else @as(u8, 'i'), id });
     if (placement_id) |p| try writer.print(",p={d}", .{p});
     try writer.writeAll(",q=2");
@@ -277,7 +383,7 @@ pub fn quantizeSixel(allocator: std.mem.Allocator, image: *native_image.Image, m
         bin.square += (2 * @as(u64, r) * r + 4 * @as(u64, g) * g + 3 * @as(u64, b) * b + 4) >> 3;
     }
     for (1..SIXEL_HISTOGRAM_SIDE) |r| {
-        var area = [_]SixelMoment{.{}} ** SIXEL_HISTOGRAM_SIDE;
+        var area: [SIXEL_HISTOGRAM_SIDE]SixelMoment = @splat(.{});
         for (1..SIXEL_HISTOGRAM_SIDE) |g| {
             var line: SixelMoment = .{};
             for (1..SIXEL_HISTOGRAM_SIDE) |b| {
@@ -296,7 +402,7 @@ pub fn quantizeSixel(allocator: std.mem.Allocator, image: *native_image.Image, m
         return result;
     }
     var boxes: [255]SixelBox = undefined;
-    var variances = [_]f64{0} ** 255;
+    var variances: [255]f64 = @splat(0);
     boxes[0] = .{};
     variances[0] = boxVariance(moments, boxes[0]);
     var box_count: usize = 1;
@@ -347,7 +453,7 @@ pub fn quantizeSixel(allocator: std.mem.Allocator, image: *native_image.Image, m
         boxes[destination] = box;
         box_counts[destination] = count;
     }
-    var tags = [_]u8{0} ** (32 * 32 * 32);
+    var tags: [32 * 32 * 32]u8 = @splat(0);
     for (boxes[0..box_count], 0..) |box, palette_index| {
         const stats = volumeStats(moments, box);
         result.palette[palette_index] = .{
@@ -449,8 +555,8 @@ pub fn writeSixelIndexedPayload(
     defer allocator.free(masks);
     var buffered = BufferedWriter(@TypeOf(writer)){ .writer = writer };
     const output = &buffered;
-    var generations = [_]u32{0} ** 256;
-    var last_nonzero = [_]usize{0} ** 256;
+    var generations: [256]u32 = @splat(0);
+    var last_nonzero: [256]usize = @splat(0);
     try output.writeAll("0;1;0q\"1;1;");
     try writeUnsigned(output, width);
     try output.writeByte(';');
@@ -514,7 +620,7 @@ pub fn writeSixelIndexedPayload(
 }
 
 pub fn writeSixelFramedPayload(writer: anytype, payload: []const u8, tmux: bool) !void {
-    if (tmux) try writer.writeAll("\x1bPtmux;\x1b\x1bP") else try writer.writeAll("\x1bP");
+    if (tmux) try writer.writeAll(tmuxDcsStart ++ "\x1b\x1bP") else try writer.writeAll("\x1bP");
     try writer.writeAll(payload);
     if (tmux) try writer.writeAll("\x1b\x1b\\\x1b\\") else try writer.writeAll("\x1b\\");
 }

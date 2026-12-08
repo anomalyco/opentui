@@ -1,10 +1,21 @@
 import type { RootRenderable } from "@opentui/core"
-import React from "react"
 import ReactReconciler from "react-reconciler"
 import { ConcurrentRoot } from "react-reconciler/constants.js"
 import { hostConfig } from "./host-config.js"
 
-export const reconciler = ReactReconciler(hostConfig)
+// In development, react-reconciler 0.33 records performance measures and never clears them. It records none if
+// console.timeStamp is missing when the reconciler is created. Delete this function with 0.34, which clears them.
+function createReconciler() {
+  const { timeStamp } = console
+  console.timeStamp = undefined!
+  try {
+    return ReactReconciler(hostConfig)
+  } finally {
+    console.timeStamp = timeStamp
+  }
+}
+
+export const reconciler = createReconciler()
 
 if (process.env["DEV"] === "true") {
   try {
@@ -31,8 +42,8 @@ $ bun add react-devtools-core@7 -d
 // @ts-expect-error the types for `react-reconciler` are not up to date with the library.
 reconciler.injectIntoDevTools()
 
-export function _render(element: React.ReactNode, root: RootRenderable) {
-  const container = reconciler.createContainer(
+export function createContainer(root: RootRenderable) {
+  return reconciler.createContainer(
     root,
     ConcurrentRoot,
     null,
@@ -44,8 +55,4 @@ export function _render(element: React.ReactNode, root: RootRenderable) {
     console.error,
     () => {},
   )
-
-  reconciler.updateContainer(element, container, null, () => {})
-
-  return container
 }

@@ -3,6 +3,9 @@ title: Interaction, focus, and selection
 description: Handle mouse input, renderable focus, terminal focus reports, and text selection
 ---
 
+{/* docs-lint-disable mdx-esm-import */}
+import MousePointerPreview from "../../../components/MousePointerPreview.astro"
+
 # Interaction, focus, and selection
 
 OpenTUI routes mouse input through rendered cell bounds. It tracks one focused renderable and one global text selection per renderer.
@@ -63,13 +66,29 @@ renderer.root.add(box)
 
 ## Hit order and propagation
 
-Each rendered node writes its bounds to a native hit grid. Later writes replace earlier writes in overlapping cells.
+Mouse hit testing uses the hit list: the bounds of each visible node, in paint order, which native code records while it paints a frame. A hit test returns the last node in paint order whose bounds cover the cell.
 
-Children render after their parent. Siblings render in ascending `zIndex` order, so a higher `zIndex` receives an overlapping hit.
+Children paint after their parent. Siblings paint in ascending `zIndex` order, so the sibling with the higher `zIndex` gets the hit in overlapping cells.
 
-The hit grid obeys clipping from `overflow: "hidden"` and `"scroll"`. A layout change can emit `out` and `over` without physical pointer movement.
+The hit list uses the same clipping as `overflow: "hidden"` and `"scroll"`. Native code records it only when mouse input is on. During a drag capture, the lookup for drag, `over`, and `drop` events skips the captured renderable. After each rendered frame, OpenTUI checks the hit target under the last pointer position again, unless a drag capture is active. Thus, a layout change can emit `out` and `over` without pointer movement.
 
 Mouse events start at the hit target and bubble through `parent` links. `event.stopPropagation()` prevents later ancestors from receiving that event.
+
+In this overlapping pair, the front box receives both mouse downs. The first bubbles to `parent`. For the second, the
+front box's handler calls `stopPropagation()`.
+
+```text terminal=interaction-hit-bubbling
+┌─parent─────────────────────────────┐
+│                                    │
+│ ┌─back z=0─────────────┐           │
+│ │        ┌─front z=1─────────────┐ │
+│ └────────│                       │ │
+│          └───────────────────────┘ │
+└────────────────────────────────────┘
+target: front
+bubble: front -> parent
+stopped: front
+```
 
 `event.preventDefault()` has only defined renderer defaults. On left-button `down`, it prevents automatic focus and the post-dispatch selection clear.
 
@@ -79,11 +98,54 @@ It does not stop propagation. It also does not undo a new selection that already
 
 `over` and `out` report changes to the top hit target. They are not browser enter and leave events, and they bubble like other mouse events.
 
-After a left-button drag starts on a renderable, OpenTUI captures later drag events to that source. No public pointer-capture API exists.
+The renderable that received the left-button press owns the drag, even when the first motion report is already outside it. OpenTUI captures the drag events to that source. If no renderable owns the press (the press hit nothing, started or extended a text selection that was cleared before the first motion report, or its renderable was destroyed), the renderable under the pointer becomes the source. No public pointer-capture API exists.
 
-On release, the source receives `drag-end` and `up`. The renderable under the pointer receives `drop` with `event.source`, then its normal `up` event.
+On release, the source receives `drag-end` and `up`. The renderable under the pointer receives `drop` with `event.source`, then its normal `up` event. When the renderable under the pointer is the source or one of its descendants, no `drop` and no second `up` are sent, so an ancestor's `onMouseDrop` does not fire for that release. While the drag lasts, the source itself is left out of that lookup, so a release over its own cells reaches the renderable beneath it. A left press while a drag is held means the release was lost: before the press is dispatched, the source receives `drag-end` and `up` at the last drag position, as on a release there, and no `drop` is sent.
 
 Right-button and middle-button drags follow hit testing without this capture. A selectable-text drag follows the selection path instead.
+
+## Mouse pointer styles
+
+`renderer.setMousePointer()` changes the mouse pointer style in the terminal pane. The style applies to the renderer,
+not to an individual renderable. Use `onMouseOver` to set the style. Use `onMouseOut` to restore `"default"`.
+
+```typescript
+import { BoxRenderable, createCliRenderer, type MousePointerStyle } from "@opentui/core"
+
+const renderer = await createCliRenderer()
+
+function setPointer(style: MousePointerStyle) {
+  renderer.setMousePointer(style)
+  renderer.requestRender()
+}
+
+const button = new BoxRenderable(renderer, {
+  width: 12,
+  height: 3,
+  border: true,
+  onMouseOver: () => setPointer("pointer"),
+  onMouseOut: () => setPointer("default"),
+})
+
+renderer.root.add(button)
+```
+
+A demand-driven renderer writes the new style during its next frame. If the handler does not change a renderable
+property, call `requestRender()` to request the next frame.
+
+`MousePointerStyle` accepts the following CSS cursor values. Move your pointer over a value to preview the pointer from
+your browser and operating system. Your terminal can show a different pointer.
+
+{/* docs-lint-disable mdx-component-node */}
+
+<MousePointerPreview />
+
+OpenTUI sends each value with [OSC 22](https://sw.kovidgoyal.net/kitty/pointer-shapes/), but it does not detect OSC 22
+support. A terminal can ignore an unsupported value or use the nearest available style. `"none"` hides the pointer if
+the terminal supports this value.
+
+The style changes only the pointer appearance. It does not change hit testing or mouse event delivery. Keep visible
+focus states and keyboard alternatives for every pointer interaction. `renderer.destroy()` resets the terminal pointer.
 
 ## Renderable focus
 
@@ -94,6 +156,20 @@ Input, Textarea, Select, TabSelect, ScrollBox, and ScrollBar are focusable by de
 Each renderer tracks at most one focused renderable. Focusing another renderable blurs the previous one.
 
 Use `focus()` and `blur()` for explicit control. Listen for `RenderableEvents.FOCUSED` and `RenderableEvents.BLURRED` on the instance.
+
+Focusing an input does not clear a selection in another renderable:
+
+```typescript
+input.focus()
+input.value = "deploy --check"
+```
+
+```text terminal=interaction-selection-focus surface
+Select text, then focus input
+
+Command
+deploy --check
+```
 
 By default, a left-button down focuses the nearest focusable target or ancestor. Set renderer `autoFocus: false` to disable this behavior.
 
@@ -156,6 +232,10 @@ A normal left-button down that does not start or extend selection clears it. A m
 
 You can also call `renderer.clearSelection()`.
 
+A renderable without its own `selectionBg` or `selectionFg` uses the renderer's: set them with the `selectionBg` and
+`selectionFg` options of `createCliRenderer()` or with `renderer.setSelectionColors(bg, fg)`, which also recolours an
+active selection; `undefined` restores the inverted cells.
+
 Use these public values:
 
 - `renderer.hasSelection` reports whether a global selection object exists.
@@ -173,6 +253,16 @@ Each text buffer converts the global cell rectangle to local coordinates. `TextB
 These offsets form a half-open range from the start of that text buffer. They count terminal display width, and each line break adds one unit.
 
 The offsets are not UTF-16 indexes. Selection boundaries snap around complete grapheme clusters, including a cluster that spans multiple cells.
+
+A drag can span lines. Here, the selected text includes the line break after `app`, and the local range ends after `Test`.
+
+```text terminal=interaction-drag-selection surface
+Build the app
+Test the input
+
+Selected: "the app\nTest"
+Range: [6, 18)
+```
 
 Read [Text and terminal cells](/docs/core-concepts/text-and-cells) before you combine selection offsets with JavaScript string methods.
 

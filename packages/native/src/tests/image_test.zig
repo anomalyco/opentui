@@ -1,8 +1,86 @@
 const std = @import("std");
 const image = @import("../image.zig");
+const utils = @import("../utils.zig");
 
 fn makeImage(pixels: []const u8, width: u32, height: u32) !*image.Image {
     return image.createFromRgba(std.testing.allocator, pixels, width, height, width * 4);
+}
+
+test "reusable RGBA updates keep the allocation and reject pinned or invalid writes" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const first = [_]u8{ 1, 2, 3, 255, 4, 5, 6, 255 };
+    const second = [_]u8{ 7, 8, 9, 128, 0, 0, 0, 0, 10, 11, 12, 255 };
+    const value = try image.createFromRgba(failing.allocator(), &first, 1, 2, 4);
+    defer value.deinit();
+    failing.fail_index = failing.alloc_index;
+    const pointer = value.pixels.ptr;
+    const metadata = value.info();
+
+    value.retain();
+    try std.testing.expectError(error.Busy, image.updatePixels(value, &second, .{ .stride = 8 }));
+    try std.testing.expectError(error.InvalidArgument, image.updatePixels(value, &second, .{ .stride = 3 }));
+    try std.testing.expectError(error.InvalidArgument, image.updatePixels(value, second[0..11], .{ .stride = 8 }));
+    try std.testing.expectEqualSlices(u8, &first, value.pixels);
+    try std.testing.expectEqual(metadata, value.info());
+    value.deinit();
+
+    try image.updatePixels(value, &second, .{ .stride = 8 });
+    try std.testing.expectEqual(pointer, value.pixels.ptr);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 7, 8, 9, 128, 10, 11, 12, 255 }, value.pixels);
+    try std.testing.expectEqual(@as(u32, 1), value.metadata.has_alpha);
+    try image.updatePixels(value, &first, .{ .stride = 4 });
+    try std.testing.expectEqual(@as(u32, 0), value.metadata.has_alpha);
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "reusable pixel updates invalidate PNG encoding without changing cloned snapshots" {
+    const value = try makeImage(&.{ 255, 0, 0, 255 }, 1, 1);
+    defer value.deinit();
+    _ = try value.ensureEncodedPng();
+    const snapshot = try value.clone();
+    defer snapshot.deinit();
+
+    try image.updatePixels(value, &.{ 255, 0, 0, 128 }, .{ .stride = 4, .format = .bgra8 });
+    try std.testing.expect(value.encoded_png == null);
+    const decoded = try image.decode(std.testing.allocator, try value.ensureEncodedPng(), .{});
+    defer decoded.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 128 }, try decoded.ensurePixels());
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, snapshot.pixels);
+    try std.testing.expect(snapshot.encoded_png != null);
+    try std.testing.expectError(error.InvalidArgument, image.updatePixels(decoded, &.{ 1, 2, 3, 4 }, .{ .stride = 4 }));
+}
+
+test "reusable pixel updates convert strided 65x3 BGRA without allocating" {
+    const width = 65;
+    const height = 3;
+    const stride = width * 4 + 7;
+    var source: [1 + stride * (height - 1) + width * 4]u8 = @splat(0);
+    var expected: [width * height * 4]u8 = undefined;
+    for (0..height) |y| {
+        for (0..width) |x| {
+            const pixel: u8 = @intCast(y * width + x);
+            source[1 + y * stride + x * 4 ..][0..4].* = .{ pixel, pixel ^ 0x55, 255 - pixel, 255 };
+            expected[(y * width + x) * 4 ..][0..4].* = .{ 255 - pixel, pixel ^ 0x55, pixel, 255 };
+        }
+    }
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const value = try image.createFromPixels(failing.allocator(), source[1..], width, height, .{
+        .stride = stride,
+        .format = .bgra8,
+    });
+    defer value.deinit();
+    failing.fail_index = failing.alloc_index;
+    const pointer = value.pixels.ptr;
+    source[source.len - 1] = 128;
+
+    for ([_]image.PixelAlpha{ .straight, .@"opaque" }) |alpha| {
+        expected[expected.len - 1] = if (alpha == .straight) 128 else 255;
+        try image.updatePixels(value, source[1..], .{ .stride = stride, .format = .bgra8, .alpha = alpha });
+        try std.testing.expectEqual(pointer, value.pixels.ptr);
+        try std.testing.expectEqualSlices(u8, &expected, value.pixels);
+        try std.testing.expectEqual(@intFromBool(alpha == .straight), value.info().has_alpha);
+    }
+    try std.testing.expect(!failing.has_induced_failure);
 }
 
 fn decodeBase64(encoded: []const u8) ![]u8 {
@@ -236,7 +314,7 @@ test "GIF probe and first frame decode preserve logical canvas transparency" {
     defer std.testing.allocator.free(gif);
     var info: image.Info = .{};
     try std.testing.expectEqual(image.Status.ok, image.probe(gif, .{}, &info));
-    try std.testing.expectEqual(@as(u32, @intFromEnum(image.Format.gif)), info.format);
+    try std.testing.expectEqual(@as(u32, @backingInt(image.Format.gif)), info.format);
     try std.testing.expectEqual(@as(u32, 2), info.width);
     try std.testing.expectEqual(@as(u32, 2), info.height);
     try std.testing.expectEqual(@as(u32, 1), info.has_alpha);
@@ -286,7 +364,7 @@ test "baseline and progressive JPEG decode to opaque RGBA" {
         defer std.testing.allocator.free(jpeg);
         var info: image.Info = .{};
         try std.testing.expectEqual(image.Status.ok, image.probe(jpeg, .{}, &info));
-        try std.testing.expectEqual(@as(u32, @intFromEnum(image.Format.jpeg)), info.format);
+        try std.testing.expectEqual(@as(u32, @backingInt(image.Format.jpeg)), info.format);
         try std.testing.expectEqual(@as(u32, 3), info.width);
         try std.testing.expectEqual(@as(u32, 2), info.height);
         try std.testing.expectEqual(@as(u32, 0), info.has_alpha);
@@ -429,14 +507,14 @@ test "lossy lossless and alpha WebP decode to canonical RGBA" {
             .width = 3,
             .height = 2,
             .has_alpha = 0,
-            .pixels = &([_]u8{ 255, 1, 0, 255 } ** 6),
+            .pixels = utils.repeat(u8, &.{ 255, 1, 0, 255 }, 6),
         },
         .{
             .encoded = "UklGRhwAAABXRUJQVlA4TA8AAAAvAkAAAAcQ/Y/+ByKi/wEA",
             .width = 3,
             .height = 2,
             .has_alpha = 0,
-            .pixels = &([_]u8{ 255, 0, 0, 255 } ** 6),
+            .pixels = utils.repeat(u8, &.{ 255, 0, 0, 255 }, 6),
         },
         .{
             .encoded = "UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAEA8Q8x/zH4wViOh/CAA=",
@@ -454,7 +532,7 @@ test "lossy lossless and alpha WebP decode to canonical RGBA" {
         defer std.testing.allocator.free(webp);
         var info: image.Info = .{};
         try std.testing.expectEqual(image.Status.ok, image.probe(webp, .{}, &info));
-        try std.testing.expectEqual(@as(u32, @intFromEnum(image.Format.webp)), info.format);
+        try std.testing.expectEqual(@as(u32, @backingInt(image.Format.webp)), info.format);
         try std.testing.expectEqual(fixture.width, info.width);
         try std.testing.expectEqual(fixture.height, info.height);
         try std.testing.expectEqual(fixture.has_alpha, info.has_alpha);
@@ -501,9 +579,113 @@ test "image creation records actual transparency" {
 }
 
 test "image creation rejects invalid stride and short input" {
-    const pixels = [_]u8{0} ** 16;
+    const pixels: [16]u8 = @splat(0);
     try std.testing.expectError(error.InvalidArgument, image.createFromRgba(std.testing.allocator, &pixels, 2, 2, 7));
     try std.testing.expectError(error.InvalidArgument, image.createFromRgba(std.testing.allocator, pixels[0..15], 2, 2, 8));
+}
+
+test "pixel import converts strided RGBA and BGRA into owned straight RGBA" {
+    const allocator = std.testing.allocator;
+    const expected = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 7, 11, 23, 254 };
+    for ([_]image.PixelFormat{ .rgba8, .bgra8 }) |format| {
+        for ([_]image.PixelAlpha{ .straight, .@"opaque" }) |alpha| {
+            var source: [24]u8 = @splat(99);
+            for (0..4) |index| {
+                const src = index * 4;
+                const dst = 1 + (index / 2) * 11 + (index % 2) * 4;
+                source[dst..][0..4].* = .{
+                    expected[src + @as(usize, if (format == .bgra8) 2 else 0)],
+                    expected[src + 1],
+                    expected[src + @as(usize, if (format == .bgra8) 0 else 2)],
+                    expected[src + 3],
+                };
+            }
+            // The view starts unaligned and omits the final row's padding.
+            const value = try image.createFromPixels(allocator, source[1..20], 2, 2, .{
+                .stride = 11,
+                .format = format,
+                .alpha = alpha,
+            });
+            defer value.deinit();
+            @memset(&source, 0);
+            var output = expected;
+            if (alpha == .@"opaque") {
+                for (0..4) |index| output[index * 4 + 3] = 255;
+            }
+            try std.testing.expectEqualSlices(u8, &output, value.pixels);
+            try std.testing.expectEqual(image.Info{
+                .width = 2,
+                .height = 2,
+                .source_width = 2,
+                .source_height = 2,
+                .format = @backingInt(image.Format.raw_rgba),
+                .color_status = @backingInt(image.ColorStatus.explicit_srgb),
+                .has_alpha = @intFromBool(alpha == .straight),
+            }, value.info());
+        }
+    }
+}
+
+test "pixel import ignores padding when detecting transparency" {
+    const pixels = [_]u8{ 1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255 };
+    const value = try image.createFromPixels(std.testing.allocator, &pixels, 1, 2, .{ .stride = 8 });
+    defer value.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 255, 4, 5, 6, 255 }, value.pixels);
+    try std.testing.expectEqual(@as(u32, 0), value.info().has_alpha);
+}
+
+test "pixel import handles vector boundaries and transparency in the final pixel" {
+    for ([_]u32{ 3, 4, 5, 8 }) |width| {
+        const len = width * 4;
+        var pixels: [8 * 4]u8 = @splat(255);
+        for ([_]image.PixelFormat{ .rgba8, .bgra8 }) |format| {
+            for ([_]image.PixelAlpha{ .straight, .@"opaque" }) |alpha| {
+                for ([_]u8{ 255, 0, 128, 254 }) |last_alpha| {
+                    pixels[len - 4 ..][0..4].* = .{ 1, 2, 3, last_alpha };
+                    const value = try image.createFromPixels(std.testing.allocator, pixels[0..len], width, 1, .{
+                        .stride = len + 3,
+                        .format = format,
+                        .alpha = alpha,
+                    });
+                    defer value.deinit();
+                    const expected_alpha: u8 = if (alpha == .@"opaque") 255 else last_alpha;
+                    const expected: [4]u8 = if (format == .bgra8)
+                        .{ 3, 2, 1, expected_alpha }
+                    else
+                        .{ 1, 2, 3, expected_alpha };
+                    try std.testing.expectEqualSlices(u8, &expected, value.pixels[len - 4 ..]);
+                    try std.testing.expectEqual(@intFromBool(expected_alpha != 255), value.info().has_alpha);
+                }
+            }
+        }
+    }
+}
+
+test "pixel import rejects invalid geometry and short input before allocation" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const allocator = failing.allocator();
+    const pixels: [20]u8 = @splat(0);
+    for ([_]struct { width: u32, height: u32, stride: u32, len: usize, err: anyerror }{
+        .{ .width = 0, .height = 1, .stride = 4, .len = 4, .err = error.DimensionLimit },
+        .{ .width = 1, .height = 0, .stride = 4, .len = 4, .err = error.DimensionLimit },
+        .{ .width = std.math.maxInt(u32), .height = 1, .stride = 4, .len = 4, .err = error.InvalidArgument },
+        .{ .width = 1, .height = std.math.maxInt(u32), .stride = std.math.maxInt(u32), .len = 4, .err = error.InvalidArgument },
+        .{ .width = 2, .height = 2, .stride = 7, .len = 20, .err = error.InvalidArgument },
+        .{ .width = 2, .height = 2, .stride = 12, .len = 19, .err = error.InvalidArgument },
+        .{ .width = 1, .height = 1, .stride = 4, .len = 0, .err = error.InvalidArgument },
+    }) |case| {
+        try std.testing.expectError(case.err, image.createFromPixels(
+            allocator,
+            pixels[0..case.len],
+            case.width,
+            case.height,
+            .{ .stride = case.stride },
+        ));
+    }
+    const wide = try std.testing.allocator.alloc(u8, 16_385 * 4);
+    defer std.testing.allocator.free(wide);
+    try std.testing.expectError(error.DimensionLimit, image.createFromPixels(allocator, wide, 16_385, 1, .{ .stride = 16_385 * 4 }));
+    try std.testing.expect(!failing.has_induced_failure);
 }
 
 test "ensureEncodedPng round-trips opaque pixels through the RGB path" {
@@ -633,7 +815,7 @@ test "copyPixels supports RGBA, BGRA, and padded rows" {
         9, 10, 11, 12, 13, 14, 15, 16,
     }, 2, 2);
     defer source.deinit();
-    var rgba = [_]u8{99} ** 24;
+    var rgba: [24]u8 = @splat(99);
     try std.testing.expectEqual(image.Status.ok, image.copyPixels(source, &rgba, 12, false));
     try std.testing.expectEqualSlices(u8, &[_]u8{
         1, 2,  3,  4,  5,  6,  7,  8,  99, 99, 99, 99,
@@ -660,14 +842,18 @@ test "source-over composite uses linear light and correct alpha" {
 }
 
 test "composite clips negative offsets and supports source mode" {
-    const base = try makeImage(&([_]u8{ 0, 0, 0, 255 } ** 4), 2, 2);
+    const base = try makeImage(utils.repeat(u8, &.{ 0, 0, 0, 255 }, 4), 2, 2);
     defer base.deinit();
-    const overlay = try makeImage(&([_]u8{ 255, 0, 0, 255 } ** 4), 2, 2);
+    const overlay = try makeImage(utils.repeat(u8, &.{ 255, 0, 0, 255 }, 4), 2, 2);
     defer overlay.deinit();
     const output = try image.composite(std.testing.allocator, base, overlay, -1, -1, .source, 128);
     defer output.deinit();
     try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0, 128 }, output.pixels[0..4]);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 255 }, output.pixels[4..8]);
+    // The overlay starts 2^31 pixels left of the base, past the overlay's own width.
+    const far = try image.composite(std.testing.allocator, base, overlay, std.math.minInt(i32), 0, .source, 128);
+    defer far.deinit();
+    try std.testing.expectEqualSlices(u8, base.pixels, far.pixels);
 }
 
 test "resize performs alpha-aware sRGB reduction" {

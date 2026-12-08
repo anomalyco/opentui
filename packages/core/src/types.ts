@@ -1,25 +1,31 @@
 import type { RGBA } from "./lib/RGBA.js"
+import type { Clock } from "./lib/clock.js"
 import type { EventEmitter } from "events"
 import type { Selection } from "./lib/selection.js"
 import type { Renderable } from "./Renderable.js"
 import type { InternalKeyHandler, KeyHandler } from "./lib/KeyHandler.js"
 import type { EditBufferRenderable } from "./renderables/EditBufferRenderable.js"
+import type { NativeScene } from "./NativeScene.js"
+import { nativeConstants } from "./native-abi.generated.js"
+
+// Widened so the public attribute fields stay `number`.
+const attributeBits: { readonly [K in keyof typeof nativeConstants]: number } = nativeConstants
 
 export const TextAttributes = {
   NONE: 0,
-  BOLD: 1 << 0, // 1
-  DIM: 1 << 1, // 2
-  ITALIC: 1 << 2, // 4
-  UNDERLINE: 1 << 3, // 8
-  BLINK: 1 << 4, // 16
-  INVERSE: 1 << 5, // 32
-  HIDDEN: 1 << 6, // 64
-  STRIKETHROUGH: 1 << 7, // 128
+  BOLD: attributeBits.OT_ATTR_BOLD,
+  DIM: attributeBits.OT_ATTR_DIM,
+  ITALIC: attributeBits.OT_ATTR_ITALIC,
+  UNDERLINE: attributeBits.OT_ATTR_UNDERLINE,
+  BLINK: attributeBits.OT_ATTR_BLINK,
+  INVERSE: attributeBits.OT_ATTR_INVERSE,
+  HIDDEN: attributeBits.OT_ATTR_HIDDEN,
+  STRIKETHROUGH: attributeBits.OT_ATTR_STRIKETHROUGH,
 }
 
 // Constants for attribute bit packing
-export const ATTRIBUTE_BASE_BITS = 8
-export const ATTRIBUTE_BASE_MASK = 0xff
+export const ATTRIBUTE_BASE_BITS = nativeConstants.OT_ATTR_LINK_SHIFT
+export const ATTRIBUTE_BASE_MASK = nativeConstants.OT_ATTR_BASE_MASK
 
 /**
  * Extract the base 8 bits of attributes from a u32 attribute value.
@@ -44,7 +50,43 @@ export type SelectionOccupancy = "cell" | "boundary"
  * each endpoint through native selectWord / selectLine. */
 export type SelectionBehavior = "cell" | "word" | "line"
 
-export type MousePointerStyle = "default" | "pointer" | "text" | "crosshair" | "move" | "not-allowed"
+export type MousePointerStyle =
+  | "auto"
+  | "default"
+  | "none"
+  | "context-menu"
+  | "help"
+  | "pointer"
+  | "progress"
+  | "wait"
+  | "cell"
+  | "crosshair"
+  | "text"
+  | "vertical-text"
+  | "alias"
+  | "copy"
+  | "move"
+  | "no-drop"
+  | "not-allowed"
+  | "grab"
+  | "grabbing"
+  | "all-scroll"
+  | "col-resize"
+  | "row-resize"
+  | "n-resize"
+  | "e-resize"
+  | "s-resize"
+  | "w-resize"
+  | "ne-resize"
+  | "nw-resize"
+  | "se-resize"
+  | "sw-resize"
+  | "ew-resize"
+  | "ns-resize"
+  | "nesw-resize"
+  | "nwse-resize"
+  | "zoom-in"
+  | "zoom-out"
 
 export interface CursorStyleOptions {
   style?: CursorStyle
@@ -97,9 +139,44 @@ export interface TerminalCapabilities {
   notifications: boolean
   explicit_cursor_positioning: boolean
   remote: boolean
+  /** The terminal answered the OSC 7501 program status query. */
+  program_status: boolean
   multiplexer: TerminalMultiplexer
   image_protocol?: ImageRenderProtocol
   terminal: TerminalInfo
+}
+
+export type ProgramStatusKind = "permission" | "question" | "auth"
+
+interface ProgramStatusRecord {
+  /** Record path such as `build/test`. Omit it to address the root record. */
+  id?: string
+  /** Stable program identifier such as `cargo` or `terraform`. */
+  app?: string
+  /** Short label for the record. */
+  title?: string
+  /** One line that says what the record is doing, waiting for, or finished. */
+  message?: string
+}
+
+/**
+ * One OSC 7501 Program Status Protocol report. Each report replaces its record:
+ * a field missing from the report is missing from the record afterwards.
+ * `clear` removes the addressed record and every record beneath it.
+ */
+export type ProgramStatus =
+  | (ProgramStatusRecord & { state: "idle" | "done" | "error" })
+  | (ProgramStatusRecord & { state: "working"; progress?: number })
+  | (ProgramStatusRecord & { state: "blocked"; kind?: ProgramStatusKind; progress?: number })
+  | { state: "clear"; id?: string }
+
+/**
+ * One OSC 7577 Program Resume Protocol report: the command that brings the program back after the terminal restarts.
+ * The first element of `argv` is a bare command name or an absolute path. `cwd`, when given, is an absolute path.
+ */
+export interface ProgramResume {
+  argv: readonly string[]
+  cwd?: string
 }
 
 export interface RendererEvents {
@@ -114,11 +191,17 @@ export interface RendererEvents {
   theme_mode: (mode: ThemeMode) => void
 }
 
+/** `deltaTime` is the time since this subscriber's previous tick, `ticks` the due times the frame covers (1 unless
+ * frames stalled), and `time` the frame's clock time. A tick may run up to its tolerance before its due time. */
+export type AnimationTickCallback = (deltaTime: number, ticks: number, time: number) => void
+
+export interface AnimationTickOptions {
+  /** How early a tick may run to share a frame, in ms, below the interval. Default: half the interval. */
+  tolerance?: number
+}
+
 export interface RenderContext extends EventEmitter {
-  addToHitGrid: (x: number, y: number, width: number, height: number, id: number) => void
-  pushHitGridScissorRect: (x: number, y: number, width: number, height: number) => void
-  popHitGridScissorRect: () => void
-  clearHitGridScissorRects: () => void
+  readonly nativeScene: NativeScene
   width: number
   height: number
   terminalWidth?: number
@@ -126,7 +209,11 @@ export interface RenderContext extends EventEmitter {
   resolution?: { width: number; height: number } | null
   /** Monotonic, bumped once per `loop()` iteration. Lets renderables dedupe per-frame work. */
   frameId: number
+  /** Schedules renderable timers; a test renderer can take a `ManualClock`. */
+  clock: Clock
   requestRender: () => void
+  requestAnimationFrame: (callback: FrameRequestCallback) => number
+  cancelAnimationFrame: (handle: number) => void
   setCursorPosition: (x: number, y: number, visible: boolean) => void
   setCursorStyle: (options: CursorStyleOptions) => void
   setCursorColor: (color: RGBA) => void
@@ -135,6 +222,11 @@ export interface RenderContext extends EventEmitter {
   capabilities: TerminalCapabilities | null
   requestLive: () => void
   dropLive: () => void
+  onAnimationTick: (fps: number, callback: AnimationTickCallback, options?: AnimationTickOptions) => () => void
+  /** Selection highlight for renderables that set no `selectionBg` of their own. */
+  readonly selectionBg?: RGBA
+  /** Selected text colour for renderables that set no `selectionFg` of their own. */
+  readonly selectionFg?: RGBA
   hasSelection: boolean
   getSelection: () => Selection | null
   requestSelectionUpdate: () => void
@@ -190,6 +282,8 @@ export interface LineInfo {
 
 export interface LineInfoProvider {
   get lineInfo(): LineInfo
+  // Optional bounded read in visual-row coordinates, preserving lineInfo source remapping.
+  getLineSources?(startLine: number, lineCount: number): number[]
   get lineCount(): number
   get virtualLineCount(): number
   get scrollY(): number
