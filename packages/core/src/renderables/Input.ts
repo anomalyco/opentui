@@ -15,10 +15,14 @@ const defaultInputKeyBindings: InputKeyBinding[] = [
   { name: "linefeed", action: "submit" },
 ]
 
-/** Cuts `text` to at most `max` UTF-16 code units, leaving out a character that does not fit whole. */
+const graphemes = new Intl.Segmenter()
+
+/** Cuts `text` to at most `max` UTF-16 code units, leaving out a grapheme cluster that does not fit whole. */
 function fit(text: string, max: number): string {
-  const cut = text.substring(0, max)
-  return (text.codePointAt(cut.length - 1) ?? 0) > 0xffff ? cut.slice(0, -1) : cut
+  for (const { index, segment } of graphemes.segment(text)) {
+    if (index + segment.length > max) return text.slice(0, index)
+  }
+  return text
 }
 
 export interface InputRenderableOptions extends Omit<
