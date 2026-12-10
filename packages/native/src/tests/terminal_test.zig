@@ -1472,8 +1472,7 @@ test "writeClipboard - generates basic OSC52 sequence" {
     try term.writeClipboard(&writer, .clipboard, "hello");
 
     const output = writer.getWritten();
-    // Should be: ESC]52;c;aGVsbG8=ESC\
-    try testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x1b\\", output);
+    try testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x07", output);
 }
 
 test "writeClipboard - maps every selection target to its OSC 52 byte" {
@@ -1481,10 +1480,10 @@ test "writeClipboard - maps every selection target to its OSC 52 byte" {
         target: Terminal.ClipboardTarget,
         expected: []const u8,
     }{
-        .{ .target = .clipboard, .expected = "\x1b]52;c;eA==\x1b\\" },
-        .{ .target = .primary, .expected = "\x1b]52;p;eA==\x1b\\" },
-        .{ .target = .select, .expected = "\x1b]52;s;eA==\x1b\\" },
-        .{ .target = .secondary, .expected = "\x1b]52;q;eA==\x1b\\" },
+        .{ .target = .clipboard, .expected = "\x1b]52;c;eA==\x07" },
+        .{ .target = .primary, .expected = "\x1b]52;p;eA==\x07" },
+        .{ .target = .select, .expected = "\x1b]52;s;eA==\x07" },
+        .{ .target = .secondary, .expected = "\x1b]52;q;eA==\x07" },
     };
 
     for (cases) |case| {
@@ -1614,7 +1613,7 @@ test "writeClipboard - emits optimistically when XTGETTCAP state is unknown" {
     defer writer.deinit();
     try term.writeClipboard(&writer, .clipboard, "test");
 
-    try testing.expectEqualStrings("\x1b]52;c;dGVzdA==\x1b\\", writer.getWritten());
+    try testing.expectEqualStrings("\x1b]52;c;dGVzdA==\x07", writer.getWritten());
 }
 
 test "writeClipboard - writes large payload without a fixed buffer limit" {
@@ -1633,9 +1632,9 @@ test "writeClipboard - writes large payload without a fixed buffer limit" {
     try term.writeClipboard(&writer, .clipboard, payload);
 
     const encoded_len = std.base64.standard.Encoder.calcSize(payload.len);
-    try testing.expectEqual(encoded_len + 9, writer.getWritten().len);
+    try testing.expectEqual(encoded_len + 8, writer.getWritten().len);
     try testing.expect(std.mem.startsWith(u8, writer.getWritten(), "\x1b]52;c;"));
-    try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x1b\\"));
+    try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x07"));
 }
 
 test "writeClipboard - writes large payload through tmux passthrough" {
@@ -1656,9 +1655,9 @@ test "writeClipboard - writes large payload through tmux passthrough" {
 
     const output = writer.getWritten();
     const encoded_len = std.base64.standard.Encoder.calcSize(payload.len);
-    try testing.expectEqual(encoded_len + 20, output.len);
+    try testing.expectEqual(encoded_len + 18, output.len);
     try testing.expect(std.mem.startsWith(u8, output, "\x1bPtmux;\x1b\x1b]52;c;"));
-    try testing.expect(std.mem.endsWith(u8, output, "\x1b\x1b\\\x1b\\"));
+    try testing.expect(std.mem.endsWith(u8, output, "\x07\x1b\\"));
 }
 
 test "writeClipboard - chunks large payload through GNU Screen passthrough" {
@@ -1701,7 +1700,7 @@ test "writeClipboard - base64 encodes raw UTF-8 bytes" {
     defer writer.deinit();
     try term.writeClipboard(&writer, .clipboard, "世界 café 🚀");
 
-    try testing.expectEqualStrings("\x1b]52;c;5LiW55WMIGNhZsOpIPCfmoA=\x1b\\", writer.getWritten());
+    try testing.expectEqualStrings("\x1b]52;c;5LiW55WMIGNhZsOpIPCfmoA=\x07", writer.getWritten());
 }
 
 test "writeClipboard - handles base64 padding and encoding chunk boundaries" {
@@ -1723,8 +1722,8 @@ test "writeClipboard - handles base64 padding and encoding chunk boundaries" {
         writer.reset();
         try term.writeClipboard(&writer, .clipboard, case.raw);
         try testing.expectEqualStrings("\x1b]52;c;", writer.getWritten()[0..7]);
-        try testing.expectEqualStrings(case.encoded, writer.getWritten()[7 .. writer.getWritten().len - 2]);
-        try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x1b\\"));
+        try testing.expectEqualStrings(case.encoded, writer.getWritten()[7 .. writer.getWritten().len - 1]);
+        try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x07"));
     }
 
     const payload: [3 * 1024 + 1]u8 = @splat('A');
@@ -1735,7 +1734,7 @@ test "writeClipboard - handles base64 padding and encoding chunk boundaries" {
 
     writer.reset();
     try term.writeClipboard(&writer, .clipboard, &payload);
-    try testing.expectEqualSlices(u8, expected, writer.getWritten()[7 .. writer.getWritten().len - 2]);
+    try testing.expectEqualSlices(u8, expected, writer.getWritten()[7 .. writer.getWritten().len - 1]);
 }
 
 test "clipboardSequenceSize - matches plain, tmux, and Screen output" {
@@ -1801,8 +1800,8 @@ test "writeClipboard - Screen framing crosses the 252-byte boundary" {
 // With STY and TMUX both set, a local session checks TMUX first; a remote one counts it as screen (D71a).
 test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query, also behind ssh" {
     const screen = "\x1bP\x1b]52;c;dGVzdA==\x07\x1b\\";
-    const tmux = "\x1bPtmux;\x1b\x1b]52;c;dGVzdA==\x1b\x1b\\\x1b\\";
-    const plain = "\x1b]52;c;dGVzdA==\x1b\\";
+    const tmux = "\x1bPtmux;\x1b\x1b]52;c;dGVzdA==\x07\x1b\\";
+    const plain = "\x1b]52;c;dGVzdA==\x07";
     const Row = struct { env: []const u8, reply: []const u8 = "", mux: Terminal.Multiplexer, osc52: bool, width: utf8.WidthMethod, graphics: bool, sixel: bool = false, clipboard: []const u8 };
     const rows = [_]Row{
         .{ .env = "STY=1.pts-0.box", .mux = .screen, .osc52 = true, .width = .wcwidth, .graphics = false, .clipboard = screen },
@@ -1841,9 +1840,10 @@ test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query,
         writer.reset();
         try term.writeClipboard(&writer, .clipboard, "test");
         try testing.expectEqualStrings(row.clipboard, writer.getWritten());
-        // A notification takes the clipboard's framing and terminator, also past one screen chunk. Screen
-        // forwards only the low byte of a code point (U+4E07 as BEL, U+4E1B as ESC, U+039C as ST, U+0134
-        // as '4'; a C locale ends its DCS at the 9C in U+00DC), so there non-ASCII text becomes spaces.
+        // A notification takes the clipboard's framing, also past one screen chunk, but ends with ST outside
+        // screen (doubled like any ESC in tmux). Screen forwards only the low byte of a code point (U+4E07 as
+        // BEL, U+4E1B as ESC, U+039C as ST, U+0134 as '4'; a C locale ends its DCS at the 9C in U+00DC), so
+        // there non-ASCII text becomes spaces.
         term.caps.notifications = true;
         for ([_]struct { Terminal.NotificationProtocol, []const u8, []const u8, ?[]const u8 }{
             .{ .osc99, "test", "99;i=opentui-1:p=body:e=1:d=1;dGVzdA==", null },
@@ -1857,7 +1857,10 @@ test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query,
             writer.reset();
             try testing.expect(try term.writeNotification(testing.allocator, &writer, case[1], null));
             const sent = if (row.mux == .screen) case[3] orelse case[2] else case[2];
-            const notification = try std.mem.replaceOwned(u8, testing.allocator, row.clipboard, "52;c;dGVzdA==", sent);
+            const end = if (row.mux == .screen) "\x07" else if (row.mux == .tmux) "\x1b\x1b\\" else "\x1b\\";
+            const body = try std.mem.concat(testing.allocator, u8, &.{ sent, end });
+            defer testing.allocator.free(body);
+            const notification = try std.mem.replaceOwned(u8, testing.allocator, row.clipboard, "52;c;dGVzdA==\x07", body);
             defer testing.allocator.free(notification);
             try testing.expectEqualStrings(notification, writer.getWritten());
         }

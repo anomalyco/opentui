@@ -1538,9 +1538,9 @@ test "renderer - clipboard allocates one exact encoded sequence" {
     const output = try clipboardSequence(test_renderer.renderer, &payload);
     defer std.testing.allocator.free(output);
 
-    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 9, output.len);
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 8, output.len);
     try std.testing.expect(std.mem.startsWith(u8, output, "\x1b]52;c;QUFB"));
-    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x07"));
 }
 
 test "renderer - clipboard wraps OSC 52 in tmux DCS passthrough" {
@@ -1556,11 +1556,11 @@ test "renderer - clipboard wraps OSC 52 in tmux DCS passthrough" {
     const output = try clipboardSequence(test_renderer.renderer, &payload);
     defer std.testing.allocator.free(output);
 
-    // Envelope: "\x1bPtmux;" (7) + bare sequence (base64 + 9) with both inner
-    // ESC bytes doubled (+2) + "\x1b\\" (2) = base64 + 20.
-    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 20, output.len);
+    // Envelope: "\x1bPtmux;" (7) + bare sequence (base64 + 8) with its one inner
+    // ESC doubled (+1) + "\x1b\\" (2) = base64 + 18.
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 18, output.len);
     try std.testing.expect(std.mem.startsWith(u8, output, "\x1bPtmux;\x1b\x1b]52;c;QUFB"));
-    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x1b\x1b\\\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x07\x1b\\"));
 }
 
 test "renderer - clipboard chunks OSC 52 in screen DCS passthrough" {
