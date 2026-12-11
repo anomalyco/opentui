@@ -987,6 +987,146 @@ describe("TextTableRenderable", () => {
     expect(table.getSelectedText()).toBe("hab")
   })
 
+  test("double-click and triple-click select word and line strictly within the clicked cell", async () => {
+    const table = new TextTableRenderable(renderer, {
+      left: 0,
+      top: 0,
+      width: 36,
+      columnWidthMode: "content",
+      content: [
+        [cell("alpha beta gamma"), cell("first\nsecond line"), cell("other")],
+        [cell("wrapped one two three"), cell("delta"), cell("zeta")],
+      ],
+    })
+
+    renderer.root.add(table)
+    await renderOnce()
+
+    const frame = captureFrame()
+    const beta = findTextPoint(frame, "beta")
+    await mockMouse.doubleClick(beta.x + 1, beta.y)
+    await renderOnce()
+    expect(table.hasSelection()).toBe(true)
+    expect(table.getSelectedText()).toBe("beta")
+    expect(renderer.getSelection()?.getSelectedText()).toBe("beta")
+
+    await mockMouse.click(beta.x + 1, beta.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("alpha beta gamma")
+    expect(renderer.getSelection()?.getSelectedText()).toBe("alpha beta gamma")
+
+    const second = findTextPoint(frame, "second")
+    await mockMouse.click(second.x + 1, second.y)
+    await mockMouse.click(second.x + 1, second.y)
+    await mockMouse.click(second.x + 1, second.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("second line")
+
+    const wrapped = findTextPoint(frame, "two")
+    await mockMouse.click(wrapped.x, wrapped.y)
+    await mockMouse.click(wrapped.x, wrapped.y)
+    await mockMouse.click(wrapped.x, wrapped.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("wrapped one two three")
+  })
+
+  test("double-click drag expands by word inside a cell and across cells without touching neighbor cells", async () => {
+    const table = new TextTableRenderable(renderer, {
+      left: 0,
+      top: 0,
+      columnWidthMode: "content",
+      content: [
+        [cell("left"), cell("alpha beta gamma"), cell("one two"), cell("right")],
+        [cell("r2c0"), cell("r2c1"), cell("r2c2"), cell("r2c3")],
+      ],
+    })
+
+    renderer.root.add(table)
+    await renderOnce()
+
+    const frame = captureFrame()
+    const beta = findTextPoint(frame, "beta")
+    const gamma = findTextPoint(frame, "gamma")
+    await mockMouse.click(beta.x + 1, beta.y)
+    await mockMouse.drag(beta.x + 1, beta.y, gamma.x + 1, gamma.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("beta gamma")
+
+    const alpha = findTextPoint(frame, "alpha")
+    const one = findTextPoint(frame, "one")
+    await mockMouse.click(alpha.x + 1, alpha.y)
+    await mockMouse.drag(alpha.x + 1, alpha.y, one.x + 1, one.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("alpha beta gamma\tone")
+
+    // Triple-click drag across cells must not leak into untouched cells before start or after end.
+    await mockMouse.click(gamma.x + 1, gamma.y)
+    await mockMouse.click(gamma.x + 1, gamma.y)
+    await mockMouse.drag(gamma.x + 1, gamma.y, one.x + 1, one.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("alpha beta gamma\tone two")
+
+    // Reverse double-click drag across cells must also stay bounded to the swept cells.
+    const two = findTextPoint(frame, "two")
+    await mockMouse.click(two.x + 1, two.y)
+    await mockMouse.drag(two.x + 1, two.y, beta.x + 1, beta.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("beta gamma\tone two")
+
+    // Retracting a word drag onto the horizontal border or trailing whitespace must clear stale selection.
+    const r2c2 = findTextPoint(frame, "r2c2")
+    await mockMouse.click(one.x + 1, one.y)
+    await mockMouse.pressDown(one.x + 1, one.y)
+    await mockMouse.moveTo(r2c2.x + 1, r2c2.y)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("one two\nr2c2")
+    await mockMouse.moveTo(r2c2.x + 1, r2c2.y - 1)
+    await renderOnce()
+    expect(table.getSelectedText()).toBe("one two")
+    await mockMouse.release(r2c2.x + 1, r2c2.y - 1)
+
+    // Diagonal drag within a tall row keeps focus and intermediate cells selected.
+    const tall = new TextTableRenderable(renderer, {
+      left: 0,
+      top: 6,
+      columnWidthMode: "content",
+      content: [
+        [cell("x1\nx2"), cell("  mid  "), cell("z1\nz2")],
+        [cell("y1"), cell("very long column text"), cell("w1")],
+      ],
+    })
+    renderer.root.add(tall)
+    await renderOnce()
+
+    const tallFrame = captureFrame()
+    const x1 = findTextPoint(tallFrame, "x1")
+    const x2 = findTextPoint(tallFrame, "x2")
+    const z1 = findTextPoint(tallFrame, "z1")
+    await mockMouse.drag(z1.x, z1.y, x2.x, x2.y)
+    await renderOnce()
+    expect(tall.getSelectedText()).toContain("x")
+    expect(tall.getSelectedText()).toContain("z1\nz2")
+
+    // Triple-click drag across a fully-swept padded cell keeps its leading/trailing spaces intact.
+    await mockMouse.click(x1.x, x1.y)
+    await mockMouse.click(x1.x, x1.y)
+    await mockMouse.drag(x1.x, x1.y, z1.x, z1.y)
+    await renderOnce()
+    expect(tall.getSelectedText()).toBe("x1\nx2\t  mid  \tz1")
+
+    // Retracting a reverse word drag back into trailing column whitespace clears the neighbor cell.
+    await mockMouse.click(z1.x, z1.y)
+    await mockMouse.pressDown(z1.x, z1.y)
+    const mid = findTextPoint(tallFrame, "mid")
+    await mockMouse.moveTo(mid.x, mid.y)
+    await renderOnce()
+    expect(tall.getSelectedText()).toBe("mid  \tz1\nz2")
+    await mockMouse.moveTo(mid.x + 8, mid.y)
+    await renderOnce()
+    expect(tall.getSelectedText()).toBe("z1\nz2")
+    await mockMouse.release(mid.x + 8, mid.y)
+  })
+
   test("selects the full anchor cell once focus leaves that cell", async () => {
     const table = new TextTableRenderable(renderer, {
       left: 0,
