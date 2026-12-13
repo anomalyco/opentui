@@ -609,6 +609,12 @@ test "remote detection - auto mode ignores forwarded terminal identity after SSH
     try testing.expectEqual(utf8.WidthMethod.unicode, term.caps.unicode);
     try testing.expect(!term.caps.notifications);
     try testing.expectEqualStrings("", term.getTerminalName());
+
+    try testing.expect(!term.caps.hyperlinks);
+    try term.setHostEnvVar(testing.allocator, "FORCE_HYPERLINK", "1");
+    try testing.expect(term.caps.hyperlinks);
+    term.processCapabilityResponse("\x1bP>|tmux 3.8\x1b\\");
+    try testing.expect(term.caps.hyperlinks);
 }
 
 test "remote detection - TERM and COLORTERM set color depth in every remote mode" {

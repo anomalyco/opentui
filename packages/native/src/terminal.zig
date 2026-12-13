@@ -710,6 +710,9 @@ fn parseProgramStatusReply(self: *Terminal, response: []const u8) void {
 pub fn checkEnvironmentOverrides(self: *Terminal) void {
     defer self.caps.unicode = self.selectWidthMethod();
     defer self.caps.ansi256 = self.caps.ansi256 or self.caps.rgb;
+    defer if (self.hyperlinks_override) |enabled| {
+        self.caps.hyperlinks = enabled;
+    };
     if (self.isXtversionTmux()) {
         self.multiplexer = .tmux;
     } else if (self.isXtversionZellij()) {
@@ -763,6 +766,10 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
     // The explicit override, for screen with `truecolor on` or a terminal that answers no query.
     const force_truecolor = env_map.get("OPENTUI_FORCE_TRUECOLOR") orelse "";
     if (std.mem.eql(u8, force_truecolor, "1") or std.mem.eql(u8, force_truecolor, "true")) self.caps.rgb = true;
+    if (env_map.get("FORCE_HYPERLINK")) |value| {
+        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
+    }
+
     // A remote client's environment names only GNU screen, which answers no query: TERM forwarded by ssh, or STY.
     const remote_env = self.identityEnv() == null;
     if (!self.term_info.from_xtversion) {
@@ -926,13 +933,6 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
             self.caps.hyperlinks = true;
             self.host_env_hyperlinks = true;
         }
-    }
-
-    if (env_map.get("FORCE_HYPERLINK")) |value| {
-        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
-    }
-    if (self.hyperlinks_override) |enabled| {
-        self.caps.hyperlinks = enabled;
     }
 
     if (!self.caps.osc52 and !self.term_info.from_xtversion) {
