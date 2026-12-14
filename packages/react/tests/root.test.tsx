@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { createTestRenderer, ManualClock } from "@opentui/core/testing"
-import { act, memo, useEffect, useState } from "react"
+import { act, memo, startTransition, Suspense, use, useEffect, useState } from "react"
 import { useKeyboard } from "../src/hooks/use-keyboard.js"
 import { createRoot, flushSync, type Root } from "../src/reconciler/renderer.js"
 import { testRender } from "../src/test-utils.js"
@@ -103,4 +103,33 @@ test.each(["destroy", "dispose"] as const)("testRender %s logs no error", async 
   const rendered = await testRender(<text>static</text>, { width: 8, height: 1 })
   await (teardown === "destroy" ? rendered.renderer.destroy() : rendered.dispose())
   expect(errors).not.toHaveBeenCalled()
+})
+
+test("a transition keeps the previous page visible while the next page suspends", async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const next = Promise.withResolvers<string>()
+  let navigate!: (page: string | Promise<string>) => void
+  function Page() {
+    const [page, setPage] = useState<string | Promise<string>>("first")
+    navigate = setPage
+    return <text>{typeof page === "string" ? page : use(page)}</text>
+  }
+
+  await act(async () => {
+    root.render(
+      <Suspense fallback={<text>loading</text>}>
+        <Page />
+      </Suspense>,
+    )
+  })
+  await act(async () => startTransition(() => navigate("second")))
+  await setup.renderOnce()
+  expect(setup.captureCharFrame().trim()).toBe("second")
+  await act(async () => startTransition(() => navigate(next.promise)))
+  await setup.renderOnce()
+  expect(setup.captureCharFrame().trim()).toBe("second")
+  await act(async () => next.resolve("third"))
+  await setup.renderOnce()
+  expect(setup.captureCharFrame().trim()).toBe("third")
+  await act(async () => root.unmount())
 })
