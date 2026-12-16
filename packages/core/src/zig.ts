@@ -10,6 +10,7 @@ import {
 import { writeFile } from "./platform/runtime.js"
 import { isWorkerRuntime } from "./platform/worker.js"
 import { existsSync, writeFileSync } from "fs"
+import { resolve } from "node:path"
 import {
   ATTRIBUTE_BASE_MASK,
   type CursorStyle,
@@ -103,6 +104,13 @@ registerEnvVar({
 registerEnvVar({
   name: "OPENTUI_LIB_PATH",
   description: "Load the native library from this file instead of the platform package.",
+  type: "string",
+  default: "",
+})
+
+registerEnvVar({
+  name: "OPENTUI_VIDEO_LIB_PATH",
+  description: "Load an optional native video decoder library (such as libopentui-video) from this file.",
   type: "string",
   default: "",
 })
@@ -6338,6 +6346,14 @@ export class FFIRenderLib {
     }
   }
 
+  /** Registers a process-wide native video decoder vtable pointer, or clears it with null. */
+  public registerVideoDecoder(vtable: number | bigint | null): void {
+    nativeResult(
+      "ot_video_register_decoder",
+      this.opentui.symbols.ot_video_register_decoder(vtable === null ? null : toPointer(vtable)),
+    )
+  }
+
   public videoGetError(context: NativeContextHandle, node: SceneNodeHandle): string {
     const handle = encodeContextHandle(context, node)
     return this.getYogaHost().runMutation(() => {
@@ -9061,6 +9077,7 @@ export class FFIRenderLib {
     this.iccCacheClient = true
     try {
       this.setupLogging()
+      applyConfiguredVideoDecoder(this)
     } catch (error) {
       this.dispose()
       throw error
@@ -10512,6 +10529,91 @@ export class FFIRenderLib {
 let opentuiLibPath: string | undefined
 let opentuiLib: RenderLib | undefined
 let renderLibResolved = false
+
+let videoDecoderConfigured = false
+let registeredVideoDecoder: number | bigint | null = null
+const loadedVideoDecoders = new Map<string, { lib: { close(): void }; vtable: Pointer }>()
+const targetVideoLibPath = process.env.OPENTUI_VIDEO_LIB_PATH ? resolve(process.env.OPENTUI_VIDEO_LIB_PATH) : undefined
+
+function normalizeVideoDecoderPath(libPath: string): string {
+  if (!libPath) {
+    throw new Error("OpenTUI video decoder library path must not be empty")
+  }
+  return isBunfsPath(libPath) ? libPath.replace("../", "") : resolve(libPath)
+}
+
+function openVideoDecoder(libPath: string): { normalized: string; vtable: Pointer; owned?: { close(): void } } {
+  const normalized = normalizeVideoDecoderPath(libPath)
+  const cached = loadedVideoDecoders.get(normalized)
+  if (cached) return { normalized, vtable: cached.vtable }
+  if (!existsSync(normalized)) {
+    throw new Error(`OpenTUI video decoder library does not exist at ${JSON.stringify(normalized)}`)
+  }
+  const lib = dlopen(normalized, {
+    ot_video_decoder_vtable_get: { args: [], returns: "ptr" },
+  })
+  let vtable: Pointer | null | 0 | 0n | undefined
+  try {
+    vtable = lib.symbols.ot_video_decoder_vtable_get() as Pointer | null | 0 | 0n | undefined
+  } catch (error) {
+    lib.close()
+    throw error
+  }
+  if (vtable == null || vtable === 0 || vtable === 0n) {
+    lib.close()
+    throw new Error(`OpenTUI video decoder library at ${JSON.stringify(normalized)} returned a null vtable`)
+  }
+  return { normalized, vtable: vtable as Pointer, owned: lib }
+}
+
+function applyConfiguredVideoDecoder(lib: FFIRenderLib): void {
+  if (videoDecoderConfigured) {
+    lib.registerVideoDecoder(registeredVideoDecoder)
+    return
+  }
+  if (!targetVideoLibPath) return
+  try {
+    const opened = openVideoDecoder(targetVideoLibPath)
+    try {
+      lib.registerVideoDecoder(opened.vtable)
+    } catch (error) {
+      opened.owned?.close()
+      throw error
+    }
+    if (opened.owned) loadedVideoDecoders.set(opened.normalized, { lib: opened.owned, vtable: opened.vtable })
+  } catch (error) {
+    throw new Error(
+      `Failed to initialize OpenTUI video decoder (set by OPENTUI_VIDEO_LIB_PATH): ${error instanceof Error ? error.message : "Unknown error"}`,
+    )
+  }
+}
+
+/**
+ * Registers a process-wide native video decoder vtable pointer implementing `opentui-video.h`,
+ * or clears the active decoder when `null`. May be called before or after `setRenderLibPath()`.
+ */
+export function registerVideoDecoder(vtable: number | bigint | null): void {
+  if (opentuiLib instanceof FFIRenderLib) {
+    opentuiLib.registerVideoDecoder(vtable)
+  }
+  videoDecoderConfigured = true
+  registeredVideoDecoder = vtable
+}
+
+/**
+ * Loads a shared video decoder library exporting `ot_video_decoder_vtable_get` and registers it.
+ * Successfully registered libraries stay loaded for the lifetime of the process.
+ */
+export function loadVideoDecoder(libPath: string): void {
+  const opened = openVideoDecoder(libPath)
+  try {
+    registerVideoDecoder(opened.vtable)
+  } catch (error) {
+    opened.owned?.close()
+    throw error
+  }
+  if (opened.owned) loadedVideoDecoders.set(opened.normalized, { lib: opened.owned, vtable: opened.vtable })
+}
 
 export function setRenderLibPath(libPath: string) {
   if (opentuiLibPath !== libPath) {

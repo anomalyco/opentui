@@ -1,7 +1,10 @@
+import { existsSync } from "node:fs"
+import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { isDeepStrictEqual } from "node:util"
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { loadVideoDecoder, registerVideoDecoder } from "../zig.js"
 import { BoxRenderable } from "../renderables/Box.js"
 import { ScrollBoxRenderable } from "../renderables/ScrollBox.js"
 import { VideoRenderable, type VideoMetadata } from "../renderables/Video.js"
@@ -13,7 +16,41 @@ const SILENT = fileURLToPath(new URL("./fixtures/video/testsrc-160x90-24fps-2s-v
 const SWITCH = fileURLToPath(new URL("./fixtures/video/resolution-switch-160x90-to-6000x5000.mp4", import.meta.url))
 const MISSING = fileURLToPath(new URL("./fixtures/video/missing.mp4", import.meta.url))
 
+function findHostVideoDecoder(): string {
+  if (process.env.OPENTUI_VIDEO_LIB_PATH) return resolve(process.env.OPENTUI_VIDEO_LIB_PATH)
+  const { platform, arch } = process
+  const musl = platform === "linux" && process.env.OPENTUI_LIBC === "musl"
+  const file =
+    platform === "darwin"
+      ? "libopentui-video.dylib"
+      : platform === "win32"
+        ? "opentui-video.dll"
+        : "libopentui-video.so"
+  const variant = `${platform}-${arch}${musl ? "-musl" : ""}`
+  const zigArch = arch === "x64" ? "x86_64" : "aarch64"
+  const zigOs = platform === "darwin" ? "macos" : platform === "win32" ? "windows" : "linux"
+  const zigDir = `${zigArch}-${zigOs}${musl ? "-musl" : ""}`
+  // Walk up to packages/ so both src/tests and .node-test/src/tests find the built plugin.
+  let dir = resolve(FIXTURE, "..")
+  for (let i = 0; i < 8; i++) {
+    for (const candidate of [
+      resolve(dir, "video", "node_modules", "@opentui", `video-${variant}`, file),
+      resolve(dir, "native", "lib", zigDir, file),
+    ]) {
+      if (existsSync(candidate)) return candidate
+    }
+    dir = resolve(dir, "..")
+  }
+  throw new Error(`Could not locate ${file}; build packages/native first or set OPENTUI_VIDEO_LIB_PATH`)
+}
+
+let hostVideoDecoder = ""
+
 describe("VideoRenderable", () => {
+  beforeAll(() => {
+    hostVideoDecoder = findHostVideoDecoder()
+    loadVideoDecoder(hostVideoDecoder)
+  })
   let setup: TestRendererSetup
   let renderer: TestRenderer
 
@@ -36,6 +73,20 @@ describe("VideoRenderable", () => {
 
   afterEach(() => {
     renderer.destroy()
+  })
+
+  test("reports unavailable with package hint when no decoder is registered", async () => {
+    registerVideoDecoder(null)
+    try {
+      const errors: Error[] = []
+      const video = new VideoRenderable(renderer, { source: SILENT, onError: (error) => errors.push(error) })
+      await new Promise((done) => setTimeout(done, 10))
+      expect(video.ready).toBe(false)
+      expect(errors[0]?.message).toContain("unavailable")
+      expect(errors[0]?.message).toContain("@opentui/video")
+    } finally {
+      loadVideoDecoder(hostVideoDecoder)
+    }
   })
 
   test("opens metadata and paints the first frame natively while paused", async () => {

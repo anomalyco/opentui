@@ -167,6 +167,11 @@ describe("platform/runtime", () => {
       [{ OPENTUI_LIB_PATH: missing, EXPLICIT_LIB: packaged }, undefined, ["loaded"]],
       [{ OPENTUI_LIB_PATH: packaged, EXPLICIT_LIB: testFile }, undefined, ["render library: ", testFile]],
       [
+        { OPENTUI_LIB_PATH: packaged, OPENTUI_VIDEO_LIB_PATH: missing },
+        undefined,
+        ["OPENTUI_VIDEO_LIB_PATH", "does not exist"],
+      ],
+      [
         { OPENTUI_LIB_PATH: packaged, OPENTUI_LIBC: "foo" },
         undefined,
         [process.platform === "linux" ? "OPENTUI_LIBC must be" : "loaded"],
@@ -176,6 +181,7 @@ describe("platform/runtime", () => {
       const env = {
         ...process.env,
         OPENTUI_LIB_PATH: "",
+        OPENTUI_VIDEO_LIB_PATH: "",
         OTUI_ASSET_ROOT: "",
         OPENTUI_LIBC: "",
         EXPLICIT_LIB: "",

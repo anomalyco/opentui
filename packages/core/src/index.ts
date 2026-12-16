@@ -64,6 +64,8 @@ export {
   NativeSessionTerminalPhase,
   NativeStatus,
   NativeTextViewCommand,
+  loadVideoDecoder,
+  registerVideoDecoder,
   resolveRenderLib,
   setRenderLibPath,
 } from "./zig.js"
