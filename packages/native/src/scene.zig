@@ -3357,7 +3357,7 @@ pub const Scene = struct {
         if (hasBoxPaint(&paint_options)) {
             const border_color = if (paint_options.focusable and focused) paint_options.focusedBorderColor else paint_options.borderColor;
             const options = box.details orelse &BoxDetails{};
-            // Out of line, so boxes without overrides keep this path's code (D122).
+            // Out of line, so boxes without overrides keep this path's code.
             if (box.sides) |overrides| return paintSideBox(target, paint_options, layout, paint_options.focusable and focused, options, overrides);
             const chars = if (options.custom_border_chars) |*custom| custom else &borders[paint_options.borderStyle];
             try target.drawBoxChecked(@intFromFloat(layout.screenX), @intFromFloat(layout.screenY), @intFromFloat(layout.width), @intFromFloat(layout.height), chars, border_sides[paint_options.borderSides], border_color, paint_options.background, options.title_color orelse border_color, paint_options.shouldFill != 0, if (options.title.len != 0) options.title else null, @intCast(options.title_alignment), if (options.bottom_title.len != 0) options.bottom_title else null, @intCast(options.bottom_title_alignment));

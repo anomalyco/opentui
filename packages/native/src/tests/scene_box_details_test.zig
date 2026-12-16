@@ -90,8 +90,8 @@ test "Scene box sides join every pair of styles at each corner, and an absent si
         .{ .mask = 15 & ~c.OT_BORDER_LEFT, .sides = styled(1, 3, 3, 0), .corners = .{ '═', '╗', '━', '┛' } },
         .{ .mask = 15 & ~c.OT_BORDER_TOP, .sides = styled(1, 3, 3, 0), .corners = .{ '│', '┃', '┕', '┛' } },
         .{ .mask = c.OT_BORDER_TOP | c.OT_BORDER_LEFT, .sides = styled(3, 1, 1, 1), .corners = .{ '┏', '━', '║', ' ' } },
-        // Custom glyphs win over side styles.
-        .{ .mask = 15, .sides = styled(1, 3, 3, 0), .corners = .{ 'A', 'B', 'C', 'D' } },
+        // Custom glyphs win over side styles while side colors stay per side.
+        .{ .mask = 15, .sides = .{ .style_sides = c.OT_BORDER_ALL, .color_sides = c.OT_BORDER_TOP, .styles = .{ 0, 3, 3, 1 }, .colors = .{ @splat(0), @splat(0), @splat(0), ansi.rgbColor(255, 0, 0, 255) } }, .corners = .{ 'A', 'B', 'C', 'D' } },
     };
     for (rows, 0..) |row, index| {
         try owner.sceneSetPaint(fixture.box, .{ .borderSides = row.mask });
@@ -99,6 +99,11 @@ test "Scene box sides join every pair of styles at each corner, and an absent si
         if (index == rows.len - 1) try owner.sceneSetBoxDetails(fixture.box, .{ .custom_border_chars = custom });
         try repaint(owner, fixture.session, options.background, true, 0);
         try testing.expectEqual(row.corners, corners(target));
+        if (index == rows.len - 1) {
+            try testing.expectEqual(@as(u32, '|'), target.get(0, 1).?.char);
+            try testing.expectEqual(ansi.rgbColor(255, 0, 0, 255), target.get(0, 0).?.fg);
+            try testing.expectEqual((scene.Paint{}).borderColor, target.get(0, 1).?.fg);
+        }
     }
 }
 
@@ -147,18 +152,30 @@ test "Scene box sides blend a translucent side as a uniform box of its color doe
     const fixture = try setup(owner);
     const target = (try owner.raw().getSessionRenderer(fixture.session)).getNextBuffer();
     const translucent = ansi.rgbColor(200, 100, 50, 128);
+    const blue = ansi.rgbColor(0, 0, 255, 255);
+    const green = ansi.rgbColor(0, 255, 0, 255);
     const white = (scene.Paint{}).borderColor;
+    const clear = ansi.rgbColor(0, 0, 0, 0);
+    const backdrop = ansi.rgbColor(10, 20, 30, 255);
     for ([_]ansi.RGBA{ .{ 0, 0, 0, 0 }, .{ 20, 20, 20, 255 } }) |background| {
         try owner.sceneSetPaint(fixture.box, .{ .borderSides = 15, .borderColor = translucent, .background = background });
-        try repaint(owner, fixture.session, options.background, true, 0);
+        try repaint(owner, fixture.session, backdrop, true, 0);
         const left = target.get(0, 1).?;
         try owner.sceneSetPaint(fixture.box, .{ .borderSides = 15, .background = background });
-        try owner.sceneSetBoxSides(fixture.box, .{ .color_sides = c.OT_BORDER_LEFT, .colors = .{ translucent, @splat(0), @splat(0), @splat(0) } });
-        try repaint(owner, fixture.session, options.background, true, 0);
+        try owner.sceneSetBoxSides(fixture.box, .{ .color_sides = c.OT_BORDER_LEFT | c.OT_BORDER_BOTTOM | c.OT_BORDER_RIGHT, .colors = .{ translucent, blue, green, @splat(0) } });
+        try repaint(owner, fixture.session, backdrop, true, 0);
         try testing.expectEqual(left, target.get(0, 1).?);
         try testing.expectEqual(white, target.get(5, 0).?.fg);
+        try testing.expectEqual(blue, target.get(5, 2).?.fg);
+        try testing.expectEqual(green, target.get(11, 1).?.fg);
+        if (background[3] == 0) try testing.expectEqual(backdrop, target.get(5, 0).?.bg);
         try owner.sceneSetBoxSides(fixture.box, .{});
     }
+    // One opaque side still draws when the other sides and background are transparent.
+    try owner.sceneSetPaint(fixture.box, .{ .borderSides = 15, .borderColor = clear, .background = clear });
+    try owner.sceneSetBoxSides(fixture.box, .{ .color_sides = c.OT_BORDER_TOP, .colors = .{ @splat(0), @splat(0), @splat(0), blue } });
+    try repaint(owner, fixture.session, options.background, true, 0);
+    try testing.expectEqual(blue, target.get(5, 0).?.fg);
 }
 
 test "Scene box sides validate, survive details and mask changes, repaint live, and free when cleared" {
@@ -168,14 +185,20 @@ test "Scene box sides validate, survive details and mask changes, repaint live, 
     const red = ansi.rgbColor(255, 0, 0, 255);
     var invalid = [_]scene.BoxSides{
         .{ .style_sides = 16 },
+        .{ .style_sides = std.math.maxInt(u32) },
         .{ .color_sides = 16 },
         .{ .style_sides = c.OT_BORDER_TOP, .styles = .{ 0, 0, 0, 4 } },
+        .{ .style_sides = c.OT_BORDER_TOP, .styles = .{ 0, 0, 0, 5 } },
         .{ .styles = .{ 0, 0, 0, 1 } },
-        .{ .colors = .{ @splat(0), @splat(0), @splat(0), red } },
+        .{ .colors = .{ .{ 0, 0, 0, 1 }, @splat(0), @splat(0), @splat(0) } },
         .{ .color_sides = c.OT_BORDER_TOP, .colors = .{ @splat(0), @splat(0), @splat(0), .{ 256, 0, 0, 255 } } },
     };
     for (&invalid) |sides| try testing.expectError(error.InvalidOptions, owner.sceneSetBoxSides(fixture.box, sides));
+    const text_node = try owner.sceneCreateNode(fixture.session, c.OT_SCENE_TEXT, 3);
     try testing.expectError(error.WrongKind, owner.sceneSetBoxSides(fixture.root, styled(1, 1, 1, 1)));
+    try testing.expectError(error.WrongKind, owner.sceneSetBoxSides(text_node, .{}));
+    try owner.sceneSetBoxSides(fixture.box, .{ .color_sides = c.OT_BORDER_LEFT | c.OT_BORDER_RIGHT, .colors = .{ indexed, @splat(0), ansi.defaultColor(1, 2, 3, 255), @splat(0) } });
+    try owner.sceneSetBoxSides(fixture.box, .{});
     const node = (try owner.raw().getRenderable(fixture.box)).scene_node.?;
     try testing.expect(node.control.box.sides == null);
 
@@ -203,9 +226,14 @@ test "Scene box sides validate, survive details and mask changes, repaint live, 
     target = (try owner.raw().getSessionRenderer(fixture.session)).getNextBuffer();
     try testing.expectEqual(@as(u32, '┍'), target.get(0, 0).?.char);
     try testing.expectEqual(sides.colors[3], target.get(5, 0).?.fg);
+    _ = try present(owner, fixture.session, true);
+    while (try owner.readOutput(fixture.session, &bytes)) |ticket| try owner.completeOutput(fixture.session, ticket, .written);
 
-    // Clearing either record frees it and keeps the other.
+    // Clearing either record frees it, repaints live, and keeps the other.
     try owner.sceneSetBoxSides(fixture.box, .{});
+    try testing.expectEqual(@as(u32, 0), (try owner.sceneFrameStep(fixture.session, null, options)).kind);
+    target = (try owner.raw().getSessionRenderer(fixture.session)).getNextBuffer();
+    try testing.expectEqual(@as(u32, '┌'), target.get(0, 0).?.char);
     try testing.expect(node.control.box.sides == null);
     try testing.expectEqualStrings("x", node.control.box.details.?.title);
     try owner.sceneSetBoxSides(fixture.box, sides);
