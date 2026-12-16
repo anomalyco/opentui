@@ -691,6 +691,47 @@ fn double_and_triple_clicks_select_a_word_and_a_line_of_a_cell() {
 }
 
 #[test]
+fn a_word_drag_selects_what_a_plain_drag_between_the_outer_ends_of_its_words_selects() {
+    // Two 20-cell columns of one text: a point's column in its cell is its column in the text, or past its end.
+    let app = TestApp::new(43, 6);
+    let text = "alpha beta gamma";
+    let table = table(&app, &[&[text, text], &[text, text]]);
+    app.root().add(&table);
+    app.render();
+    // The word or run of spaces at a column, or the column alone past the text.
+    let span = |k: usize| {
+        let Some(&at) = text.as_bytes().get(k) else { return (k, k + 1) };
+        let same = |i: &usize| (text.as_bytes()[*i] == b' ') == (at == b' ');
+        ((0..k).rev().take_while(same).last().unwrap_or(k), (k..text.len()).take_while(same).last().unwrap_or(k) + 1)
+    };
+    let points: Vec<_> =
+        [1, 3].into_iter().flat_map(|y| (0..40).map(move |i| (1 + i + i / 20, y, usize::from(i % 20)))).collect();
+    let anchor = points[27];
+    let start = |&(x, _, k): &(u16, u16, usize), at: usize| x - k as u16 + at as u16;
+    let expected: Vec<_> = points
+        .iter()
+        .map(|point| {
+            let (outer, word) = (span(anchor.2), span(point.2));
+            let (from, to) = if (point.1, point.0) >= (anchor.1, anchor.0) {
+                (start(&anchor, outer.0), start(point, word.1 - 1))
+            } else {
+                (start(&anchor, outer.1 - 1), start(point, word.0))
+            };
+            app.advance(LATER);
+            app.drag((from, anchor.1), (to, point.1));
+            table.selected_text()
+        })
+        .collect();
+    app.advance(LATER);
+    app.click(anchor.0, anchor.1);
+    app.mouse(MouseEventKind::Down(MouseButton::Left), anchor.0, anchor.1);
+    for (&(x, y, _), expected) in points.iter().zip(&expected) {
+        app.mouse(MouseEventKind::Drag(MouseButton::Left), x, y);
+        assert_eq!(&table.selected_text(), expected, "word drag to ({x}, {y})");
+    }
+}
+
+#[test]
 fn a_selection_continues_from_text_into_a_table() {
     let app = TestApp::new(20, 7);
     let title = Text::new(&app, "Title");

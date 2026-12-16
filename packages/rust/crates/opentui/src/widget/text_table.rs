@@ -553,9 +553,9 @@ impl TextTableInner {
             }
             return;
         }
-        let anchor_cell = layout.cell_at(anchor.0, anchor.1);
+        let (anchor_cell, focus_cell) = (layout.cell_at(anchor.0, anchor.1), layout.cell_at(focus.0, focus.1));
         let anchor_column = anchor_cell.map(|(_, column)| column).or_else(|| layout.column_at(anchor.0));
-        let mode = if anchor_cell.is_some() && anchor_cell == layout.cell_at(focus.0, focus.1) {
+        let mode = if anchor_cell.is_some() && anchor_cell == focus_cell {
             SelectionMode::SingleCell
         } else if anchor_column.is_some() && layout.column_at(focus.0) == anchor_column {
             SelectionMode::ColumnLocked
@@ -589,9 +589,13 @@ impl TextTableInner {
                 if is_anchor && whole && self.press_pinned.get() && self.press_anchor.get().is_none() {
                     self.press_anchor.set(self.press_offset(&cell.view, options.selection_colors));
                 }
-                let extend = !(start || mode_changed || whole);
+                // Only the cell under the pointer expands by word or line: swept cells keep their whole text, and a
+                // cell that holds only a clamped end must not gain its first word. An extend keeps the old range when
+                // nothing expands.
+                let unit = if focus_cell == Some((row, column)) { selection.unit } else { SelectionUnit::Cell };
+                let extend = !(start || mode_changed || whole || unit != SelectionUnit::Cell);
                 let colors = options.selection_colors;
-                self.report(cell.view.select_local(from, to, extend, selection.unit, colors));
+                self.report(cell.view.select_local(from, to, extend, unit, colors));
             }
         }
     }
