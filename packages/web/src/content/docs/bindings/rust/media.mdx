@@ -120,7 +120,7 @@ That is why the example puts its quit key in `App::on_key_capture`, which runs b
 The mouse goes to the program while the program tracks it.
 Otherwise the mouse works on the view:
 
-- Dragging selects text, and double and triple clicks select words and lines.
+- Dragging selects text, and double and triple clicks select words and lines. A drag held above or below the terminal scrolls through the scrollback, and the selection keeps its start.
 - The wheel scrolls back through the output. At the live screen or the top of the history, the wheel scrolls the surrounding `ScrollBox` instead.
 - `TerminalView::viewport` returns where the view is in the scrollback.
 

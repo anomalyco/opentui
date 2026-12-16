@@ -1,7 +1,7 @@
 // Generated from packages/native/include/opentui.h and scripts/native-abi-pointers.ts.
 // Run `bun run generate:abi` in packages/core. Do not edit.
 // Inspect audit input: bun scripts/native-abi.ts --audit
-// ABI audit SHA-256: 76d24bca02c6ca8d3a3784912df799eec1e99c1601f7b1565bb2c54204e9e085
+// ABI audit SHA-256: 5efa944b0bb640d3a27b4707776efeac71436e8a9451bcc58f0bf1ad44ed54e3
 
 export const OT_CONTEXT_ABI_VERSION = 2
 export const OT_OK = 0
@@ -931,7 +931,7 @@ export const nativeSymbols = {
   ot_embedded_terminal_resize: { args: ["ptr", "buffer", "u32", "u32"], returns: "i32" },
   ot_embedded_terminal_set_default_colors: { args: ["ptr", "buffer", "ptr", "u32", "u32", "u32"], returns: "i32" },
   ot_embedded_terminal_command: { args: ["ptr", "buffer", "u32", "i32"], returns: "i32" },
-  ot_embedded_terminal_set_selection: { args: ["ptr", "buffer", "u32", "u32", "u32", "u32"], returns: "i32" },
+  ot_embedded_terminal_set_selection: { args: ["ptr", "buffer", "u32", "i32", "u32", "i32"], returns: "i32" },
   ot_embedded_terminal_get_selected_text: { args: ["ptr", "buffer", "ptr", "u32", "buffer"], returns: "i32" },
   ot_embedded_terminal_compose: { args: ["ptr", "buffer", "buffer", "ptr", "i32", "i32"], returns: "i32" },
   ot_embedded_terminal_cursor_get: { args: ["ptr", "buffer", "buffer"], returns: "i32" },

@@ -133,7 +133,7 @@ const onPaste = (event: PasteEvent) => {
 renderer.keyInput.on("paste", onPaste)
 ```
 
-`PasteEvent.bytes` preserves the terminal payload. Optional metadata contains `mimeType` and `kind`, where kind is `"text"`, `"binary"`, or `"unknown"`.
+`PasteEvent.bytes` preserves the terminal payload up to its first 4 MiB; the rest of a longer paste is dropped. Optional metadata contains `mimeType` and `kind`, where kind is `"text"`, `"binary"`, or `"unknown"`.
 
 `PasteEvent` supports the same `preventDefault()` and `stopPropagation()` flow as `KeyEvent`. Focused Input and Textarea components decode, sanitize, and insert paste bytes.
 

@@ -179,7 +179,7 @@ Focused components apply their own key bindings before editing or changing local
 
 ## Terminal focus reports
 
-The renderer emits `focus` and `blur` when the terminal sends window-focus reports. Capability detection controls whether those reports are available.
+The renderer emits `focus` and `blur` when the terminal sends window-focus reports. It turns the reports on in every terminal; one without them sends none.
 
 These events can pause application work when the terminal window loses focus. They do not change `currentFocusedRenderable`.
 
@@ -222,7 +222,8 @@ they can stop at different positions.
 Line selection excludes the line break. It trims leading and trailing ASCII spaces and tabs, unless the complete line
 contains only spaces and tabs.
 
-ASCII Font, TextTable, and Embedded Terminal keep their component-specific cell selection behavior.
+TextTable applies these gestures within the cell under the pointer. ASCII Font and Embedded Terminal keep their
+component-specific cell selection behavior.
 
 The active container expands to an ancestor when the pointer leaves its current subtree.
 

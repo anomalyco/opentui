@@ -1128,14 +1128,16 @@ export class TextTableRenderable extends Renderable {
         this._pressAnchor = null
         this._pressMoved = false
       }
-      // The press selects nothing, but its cell pins it: a width change moves the pin with its text.
+      // A press selects nothing, or the word or line under a double or triple click, and pins its cell: a width
+      // change moves the pin with its text.
       this._pressedCell = this.getCellAtLocalPosition(localSelection.anchorX, localSelection.anchorY)
       this._pressPinned = this._pressedCell !== null
       if (this._pressedCell) {
         const { rowIdx, colIdx } = this._pressedCell
         const x = localSelection.anchorX - ((this._layout.columnOffsets[colIdx] ?? 0) + 1 + this._cellPaddingX)
         const y = localSelection.anchorY - ((this._layout.rowOffsets[rowIdx] ?? 0) + 1 + this._cellPaddingY)
-        this._cells[rowIdx][colIdx].textBufferView.setLocalSelection(x, y, x, y, this._selectionBg, this._selectionFg)
+        const view = this._cells[rowIdx][colIdx].textBufferView
+        view.setLocalSelection(x, y, x, y, this._selectionBg, this._selectionFg, localSelection.behavior)
       }
       return
     }
@@ -1146,6 +1148,7 @@ export class TextTableRenderable extends Renderable {
     const firstRow = this.findRowForLocalY(minSelY)
     const lastRow = this.findRowForLocalY(maxSelY)
     const selection = this.resolveSelectionResolution(localSelection)
+    const focusCell = this.getCellAtLocalPosition(localSelection.focusX, localSelection.focusY)
     const modeChanged = this._lastSelectionMode !== selection.mode
     this._lastSelectionMode = selection.mode
     const lockToAnchorColumn = selection.mode === "column-locked" && selection.anchorColumn !== null
@@ -1195,7 +1198,10 @@ export class TextTableRenderable extends Renderable {
         if (isAnchorCell && forceSet && this._pressPinned && this._pressAnchor === null) {
           this._pressAnchor = this.pressOffset(cell.textBufferView)
         }
-        const shouldUseSet = isStart || modeChanged || forceSet
+        // Only the cell under the pointer expands by word or line: swept cells keep their whole text, and a cell that
+        // holds only a clamped end must not gain its first word. An update keeps the old range when nothing expands.
+        const behavior = focusCell?.rowIdx === rowIdx && focusCell.colIdx === colIdx ? localSelection.behavior : "cell"
+        const shouldUseSet = isStart || modeChanged || forceSet || behavior !== "cell"
 
         if (shouldUseSet) {
           cell.textBufferView.setLocalSelection(
@@ -1205,6 +1211,7 @@ export class TextTableRenderable extends Renderable {
             coords.focusY,
             this._selectionBg,
             this._selectionFg,
+            behavior,
           )
         } else {
           cell.textBufferView.updateLocalSelection(

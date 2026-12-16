@@ -345,7 +345,7 @@ fn a_remote_app_copies_and_reports_status_through_the_client_terminal() {
     });
     client.wait_for("ready");
     client.send(b"c");
-    client.wait_for("\x1b]52;c;aGk=\x1b\\");
+    client.wait_for("\x1b]52;c;aGk=\x07");
     client.wait_for("\x1b]7501;state=blocked:id=ses_1:kind=permission:app=opencode:title=Rml4\x1b\\");
     assert!(!String::from_utf8_lossy(&client.output).contains("\x1b]7577;"));
     // Remote apps cannot read the user's clipboard; the frame shows the outcome.

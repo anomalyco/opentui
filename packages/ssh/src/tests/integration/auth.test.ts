@@ -1,3 +1,4 @@
+import { once } from "node:events"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expect, test } from "bun:test"
@@ -164,6 +165,32 @@ test("keyboard-interactive bridges prompts and accepts a correct answer", async 
   const identity = await captureIdentity(auth, { username: "frank", tryKeyboard: true }, { kbAnswers: ["1234"] })
   expect(identity.method).toBe("keyboard-interactive")
   expect(identity.username).toBe("frank")
+})
+
+// Whatever a client sends before it is logged in, only its own connection can end.
+test("a key offer cut off at any byte ends at most its own connection", async () => {
+  const config = { auth: { publicKey: "any" }, startupBanner: false, hostKey: { pem: HOST_KEY }, onError() {} } as const
+  const { port } = await track(createServer(config).serve(() => {})).listen(0)
+  const login = { host: "127.0.0.1", port, username: "alice" }
+  const text = (value: string) => `\0\0\0${String.fromCharCode(value.length)}${value}`
+  // SSH_MSG_USERAUTH_REQUEST (RFC 4252), without a signature.
+  const request = `\x32${text("alice")}${text("ssh-connection")}${text("publickey")}`
+  const offer = Buffer.from(`${request}\0${text("ssh-ed25519")}${text("any key")}`)
+
+  for (let cut = 1; cut < offer.length; cut++) {
+    const conn = new Client().on("error", () => {})
+    await new Promise<void>((start) => conn.connect({ ...login, authHandler: () => start() }))
+    const { _protocol, _sock } = conn as any
+    const packet = _protocol._cipher.allocPacket(cut)
+    offer.copy(packet, 5, 0, cut)
+    _protocol._cipher.encrypt(packet)
+    await new Promise((closed) => _sock.once("close", closed))
+  }
+  const conn = new Client().on("error", () => {})
+  conn.connect({ ...login, privateKey: genKey().private, algorithms: { compress: ["zlib", "none"] } })
+  const [{ sc }] = await once(conn, "handshake")
+  expect(sc.compress).toBe("none")
+  await once(conn, "ready")
 })
 
 test("disconnecting during asynchronous authentication creates no session", async () => {

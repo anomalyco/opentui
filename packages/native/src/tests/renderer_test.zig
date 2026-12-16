@@ -575,6 +575,13 @@ test "renderer honors global image protocol override for auto placements" {
         terminal.caps.kitty_graphics = true;
         try std.testing.expectEqual(without_kitty, test_renderer.renderer.resolveImageProtocol(.auto));
     }
+
+    // In tmux a Kitty placement lands where the outer terminal's cursor was, so no request or setting gets Kitty.
+    terminal.multiplexer = .tmux;
+    for (std.enums.values(image.RenderProtocol)) |requested| for (std.enums.values(terminal_mod.ImageProtocol)) |configured| {
+        terminal.image_protocol = configured;
+        try std.testing.expect(test_renderer.renderer.resolveImageProtocol(requested) != .kitty);
+    };
 }
 
 test "renderer keeps unresolved Sixel fallback frames as no-ops" {
@@ -864,6 +871,29 @@ test "renderer updates text after a default-ignorable code point where Ghostty s
         defer std.testing.allocator.free(screen);
         try std.testing.expectEqualStrings(row[1], std.mem.trimEnd(u8, screen, " "));
     }
+}
+
+test "renderer keeps every glyph under a translucent fill on screen" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const text = "a界b😀c";
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 7, 1, &pools.graphemes, &pools.links);
+    defer test_renderer.deinit();
+    var terminal: ghostty_vt.vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 7, .rows = 1 });
+    defer terminal.deinit(std.testing.allocator);
+    var stream = terminal.vtStream();
+    defer stream.deinit();
+    // Wherever its edges cut narrow or wide glyphs, a fill with alpha below 255 dims the text and keeps all of it.
+    for (0..7) |x| for (1..8 - x) |width| for ([_]u8{ 1, 150, 254 }) |alpha| {
+        const next = test_renderer.renderer.getNextBuffer();
+        try next.drawText(text, 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
+        next.fillRect(@intCast(x), 0, @intCast(width), 1, ansi.rgbColor(0, 0, 255, alpha));
+        _ = test_renderer.render(false);
+        stream.nextSlice(test_renderer.memory.lastWrite());
+        const screen = try terminal.plainString(std.testing.allocator);
+        defer std.testing.allocator.free(screen);
+        try std.testing.expectEqualStrings(text, screen);
+    };
 }
 
 test "renderer closes each attributed run before the next run starts" {
@@ -1538,9 +1568,9 @@ test "renderer - clipboard allocates one exact encoded sequence" {
     const output = try clipboardSequence(test_renderer.renderer, &payload);
     defer std.testing.allocator.free(output);
 
-    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 9, output.len);
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 8, output.len);
     try std.testing.expect(std.mem.startsWith(u8, output, "\x1b]52;c;QUFB"));
-    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x07"));
 }
 
 test "renderer - clipboard wraps OSC 52 in tmux DCS passthrough" {
@@ -1556,11 +1586,11 @@ test "renderer - clipboard wraps OSC 52 in tmux DCS passthrough" {
     const output = try clipboardSequence(test_renderer.renderer, &payload);
     defer std.testing.allocator.free(output);
 
-    // Envelope: "\x1bPtmux;" (7) + bare sequence (base64 + 9) with both inner
-    // ESC bytes doubled (+2) + "\x1b\\" (2) = base64 + 20.
-    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 20, output.len);
+    // Envelope: "\x1bPtmux;" (7) + bare sequence (base64 + 8) with its one inner
+    // ESC doubled (+1) + "\x1b\\" (2) = base64 + 18.
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 18, output.len);
     try std.testing.expect(std.mem.startsWith(u8, output, "\x1bPtmux;\x1b\x1b]52;c;QUFB"));
-    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x1b\x1b\\\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x07\x1b\\"));
 }
 
 test "renderer - clipboard chunks OSC 52 in screen DCS passthrough" {

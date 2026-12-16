@@ -54,6 +54,8 @@ export interface NativeStdinParserOptions {
 
 const RECORD_CAPACITY = 64
 const PAYLOAD_CAPACITY = 16 * 1024
+// A paste keeps at most its first 4 MiB, as Rust's does: a paste whose end never comes cannot grow memory.
+const PASTE_BYTES_MAX = 4 * 1024 * 1024
 const RECORD = nativeLayouts.ot_input_event
 const FIELD = {
   kind: RECORD.fields.kind.offset,
@@ -149,6 +151,7 @@ export class NativeStdinParser {
   private deadlineNs: bigint | null = null
   private lastNs = 0n
   private paste: Uint8Array[] | null = null
+  private pasteBytes = 0
   // Input time stands still while suspended, so stale bytes drained on resume can still complete a unit.
   private suspended = false
   // A closed, failed, or destroyed Session parses nothing more; its input is dropped.
@@ -394,9 +397,14 @@ export class NativeStdinParser {
         return
       }
       case C.OT_INPUT_PASTE: {
-        if (flags & C.OT_INPUT_PASTE_START) this.paste = []
-        // The payload buffer is reused by the next feed.
-        if (text.length > 0) this.paste!.push(Uint8Array.from(text))
+        if (flags & C.OT_INPUT_PASTE_START) {
+          this.paste = []
+          this.pasteBytes = 0
+        }
+        // The payload buffer is reused by the next feed. Past the bound, the rest of the paste is dropped.
+        const kept = text.subarray(0, PASTE_BYTES_MAX - this.pasteBytes)
+        if (kept.length > 0) this.paste!.push(Uint8Array.from(kept))
+        this.pasteBytes += kept.length
         if (flags & C.OT_INPUT_PASTE_END) {
           const parts = this.paste!
           this.paste = null

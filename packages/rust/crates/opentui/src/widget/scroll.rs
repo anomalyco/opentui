@@ -15,7 +15,7 @@ const TOGGLES_PER_FRAME: u8 = 2;
 /// Core's auto-scroll while drag-selecting: how close to an edge it starts, in cells, and rows per second within
 /// one, two, and three cells of the edge.
 const AUTO_SCROLL_EDGE: f64 = 3.0;
-const AUTO_SCROLL_SPEEDS: [f64; 3] = [72.0, 36.0, 6.0];
+pub(super) const AUTO_SCROLL_SPEEDS: [f64; 3] = [72.0, 36.0, 6.0];
 
 /// Core's arrow buttons: a press scrolls half a view; holding it scrolls a fifth of a view every 200 ms after 500 ms.
 const ARROW_DELAY: Duration = Duration::from_millis(500);
@@ -199,7 +199,7 @@ pub(crate) struct ScrollInner {
     wheel: Cell<(f64, f64)>,
     auto_scroll: Cell<Option<(u16, u16)>>,
     arrow_timer: Cell<Option<TimerId>>,
-    /// The position per axis the program asked for, unclamped, and the frame count then. The next frame applies it
+    /// The position per axis the program asked for, at least 0, and the frame count then. The next frame applies it
     /// again, since it was clamped to limits from the frame before, which may predate content added since. Infinity
     /// stands for the end.
     requested: Cell<Option<(Targets, u64)>>,
@@ -216,7 +216,7 @@ struct Listeners {
     queued: Cell<bool>,
 }
 
-/// Unclamped positions a request aims for along x and y, or `None` for an axis it leaves alone.
+/// Positions of at least 0 a request aims for along x and y, or `None` for an axis it leaves alone.
 type Targets = (Option<f64>, Option<f64>);
 
 impl ScrollInner {
@@ -288,9 +288,9 @@ impl ScrollInner {
 
     /// Scrolls for the program, and again once the next frame's layout is known. A NaN position is ignored.
     ///
-    /// A relative move adds to the target of a request no frame has applied yet, as Core's does, so moves before a
-    /// frame add up and clamp once. A target at or past the end is the end, so moves past the end do not add up,
-    /// while moves past the start do. A zero move keeps that axis's target. `relative` is per axis, x then y.
+    /// A relative move adds to the target of a request no frame has applied yet, as Core's does. A target at or past
+    /// the end is the end and one before the start is the start, so moves past either edge do not add up. A zero move
+    /// keeps that axis's target. `relative` is per axis, x then y.
     fn request(&self, (x, y): (f64, f64), (relative_x, relative_y): (bool, bool), cause: ScrollCause) {
         if x.is_nan() || y.is_nan() {
             return;
@@ -307,7 +307,7 @@ impl ScrollInner {
             }
             let position = if relative { base + value } else { value };
             let end = position > 0.0 && position >= max && extent > 0.0;
-            (position, Some(if end { f64::INFINITY } else { position.round() }))
+            (position, Some(if end { f64::INFINITY } else { position.round().max(0.0) }))
         };
         let (x, target_x) = aim(x, relative_x, pending.0, offset_x, max_x, content.width);
         let (y, target_y) = aim(y, relative_y, pending.1, offset_y, max_y, content.height);
@@ -704,7 +704,7 @@ impl ScrollBox {
             .basis(Length::Auto)
             .min_width(zero)
             .min_height(zero)
-            .overflow(Overflow::Hidden);
+            .overflow(Overflow::Scroll);
         let content =
             View::new(app).align_self(Align::Start).shrink(0.0).min_width(full).max_width(full).min_height(full);
         let vertical = Slider::new(app).vertical().focusable(false).grow(1.0);
@@ -963,9 +963,9 @@ impl ScrollBox {
         self.clone()
     }
 
-    /// Scrolls by a distance, as [`Self::scroll_to`] does. Moves made before the next frame add up and clamp once,
-    /// as Core's do: two moves of 5 from the top of a range of 6 land at 6, and a move of 3 back lands at 3.
-    /// Moving at or past the end stops at the end, so a move back from there starts at the end.
+    /// Scrolls by a distance, as [`Self::scroll_to`] does. Moves made before the next frame add up, and each stops at
+    /// the start and the end, as Core's do: two moves of 5 from the top of a range of 6 land at 6, and a move of 3 back
+    /// lands at 3.
     pub fn scroll_by(&self, dx: f64, dy: f64) -> Self {
         self.0.request((dx, dy), (true, true), ScrollCause::Program);
         self.clone()

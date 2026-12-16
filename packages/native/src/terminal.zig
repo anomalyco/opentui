@@ -92,8 +92,9 @@ pub const Osc52Support = enum(u8) {
 const NOTIFICATION_QUERY_ID = "opentui-notifications";
 pub const SCREEN_PASSTHROUGH_CHUNK_SIZE = 252;
 pub const CLIPBOARD_PAYLOAD_SIZE_MAX = std.math.maxInt(u32);
-const OSC52_FRAMING_SIZE = "\x1b]52;c;".len + "\x1b\\".len;
-const SCREEN_OSC52_FRAMING_SIZE = "\x1b]52;c;".len + "\x07".len;
+// OSC 52 ends with BEL: Konsole before 22.04 misses ST past its 256-entry token buffer, Deepin Terminal 6.5
+// checks only BEL, and GNU screen ends its DCS at the first ST.
+const OSC52_FRAMING_SIZE = "\x1b]52;c;".len + "\x07".len;
 
 pub const MouseLevel = enum {
     none,
@@ -728,6 +729,8 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
 
     // Always just try to enable bracketed paste, even if it was reported as not supported
     self.caps.bracketed_paste = true;
+    // The same for focus reports: Konsole, Zellij, mosh and tmux before 3.6 send them but answer no DECRQM 1004.
+    self.caps.focus_tracking = true;
 
     if (self.opts.remote_mode == .remote) {
         self.remote = true;
@@ -790,6 +793,13 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
             }
         }
     }
+    // The explicit override configures the app, so it applies in a remote session too and wins over every heuristic.
+    if (env_map.get("FORCE_HYPERLINK")) |value| {
+        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
+    }
+    defer if (self.hyperlinks_override) |enabled| {
+        self.caps.hyperlinks = enabled;
+    };
     if (remote_env) return;
 
     if (env_map.get("TERM")) |term| {
@@ -924,13 +934,6 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
             self.caps.hyperlinks = true;
             self.host_env_hyperlinks = true;
         }
-    }
-
-    if (env_map.get("FORCE_HYPERLINK")) |value| {
-        self.hyperlinks_override = !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
-    }
-    if (self.hyperlinks_override) |enabled| {
-        self.caps.hyperlinks = enabled;
     }
 
     if (!self.caps.osc52 and !self.term_info.from_xtversion) {
@@ -1520,16 +1523,11 @@ pub fn processCapabilityResponse(self: *Terminal, response: []const u8) void {
     self.caps.unicode = self.selectWidthMethod();
     if (self.isInTmux()) {
         self.caps.explicit_cursor_positioning = true;
-        // tmux has reported pane focus changes since 1.8 but answers DECRQM
-        // for mode 1004 only since 3.6.
-        self.caps.focus_tracking = true;
 
         // Graphics replies inside tmux either have no pane ownership (Kitty
         // passthrough) or describe tmux itself rather than the passthrough
         // endpoint (DA/Sixel). Neither can select an outer image protocol.
-        self.kitty_graphics_queried = false;
         self.caps.kitty_graphics = false;
-        self.sixel_queried = false;
         self.caps.sixel = false;
     }
 }
@@ -1766,15 +1764,15 @@ pub fn clipboardSequenceSize(self: *Terminal, payload_len: usize) !usize {
     const sequence_len = try std.math.add(usize, encoded_len, OSC52_FRAMING_SIZE);
 
     if (self.isInTmux()) {
-        const wrapped_len = try std.math.add(usize, sequence_len, 2);
+        // tmux doubles the sequence's one ESC.
+        const wrapped_len = try std.math.add(usize, sequence_len, 1);
         return std.math.add(usize, wrapped_len, ansi.ANSI.tmuxDcsStart.len + ansi.ANSI.tmuxDcsEnd.len);
     }
 
     if (self.isInScreen()) {
-        const screen_sequence_len = try std.math.add(usize, encoded_len, SCREEN_OSC52_FRAMING_SIZE);
-        const chunk_count = @divFloor(screen_sequence_len - 1, SCREEN_PASSTHROUGH_CHUNK_SIZE) + 1;
+        const chunk_count = @divFloor(sequence_len - 1, SCREEN_PASSTHROUGH_CHUNK_SIZE) + 1;
         const envelopes_len = try std.math.mul(usize, chunk_count, ansi.ANSI.screenDcsStart.len + ansi.ANSI.screenDcsEnd.len);
-        return std.math.add(usize, screen_sequence_len, envelopes_len);
+        return std.math.add(usize, sequence_len, envelopes_len);
     }
 
     return sequence_len;
@@ -1793,7 +1791,7 @@ pub fn writeClipboard(self: *Terminal, tty: anytype, target: ClipboardTarget, te
     try writer.writeByte(target.toChar());
     try writer.writeByte(';');
     try writeClipboardBase64(&writer, text_utf8);
-    try writer.writeAll(oscEnd(self.multiplexer));
+    try writer.writeByte('\x07');
     try writer.finish();
 }
 

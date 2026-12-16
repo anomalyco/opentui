@@ -918,7 +918,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "opentui"
-version = "0.9.16"
+version = "0.9.18"
 dependencies = [
  "libc",
  "log",
@@ -931,12 +931,13 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "tree-sitter-zig",
+ "unicode-segmentation",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "opentui-ssh"
-version = "0.9.16"
+version = "0.9.18"
 dependencies = [
  "bytes",
  "opentui",
@@ -948,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "opentui-sys"
-version = "0.9.16"
+version = "0.9.18"
 
 [[package]]
 name = "p256"
@@ -1790,6 +1791,12 @@ name = "unicode-ident"
 version = "1.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "universal-hash"

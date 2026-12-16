@@ -1,6 +1,7 @@
 import { appendFileSync, writeFileSync } from "node:fs"
 import { Writable } from "node:stream"
 import { StringDecoder } from "node:string_decoder"
+import tty from "node:tty"
 import { ANSI } from "./ansi.js"
 import { destroyTimelineEngine } from "./animation/Timeline.js"
 import { Renderable, RootRenderable } from "./Renderable.js"
@@ -1012,6 +1013,20 @@ export enum MouseButton {
   WHEEL_DOWN = 5,
 }
 
+// A wrapper can pipe process stdout while stdin stays on the terminal (`op run` does to mask secrets). Stdout then has
+// no size, so the terminal's is read from fd 0, which works on Bun and Node alike.
+function terminalSize(stdout: NodeJS.WriteStream): Pick<NodeJS.WriteStream, "columns" | "rows"> {
+  if (stdout.columns || stdout !== process.stdout || !process.stdin.isTTY) return stdout
+  try {
+    const terminal = new tty.WriteStream(0)
+    terminal.destroy()
+    return { columns: terminal.columns, rows: terminal.rows }
+  } catch {
+    // After a hangup stdin still reports a TTY, but Node cannot open fd 0 as one (ERR_TTY_INIT_FAILED).
+    return stdout
+  }
+}
+
 const rendererTracker = singleton("RendererTracker", () => ({
   renderers: new Set<CliRenderer>(),
   streamOwners: new WeakMap<object, CliRenderer>(),
@@ -1032,8 +1047,9 @@ export async function createCliRenderer(config: CliRendererConfig = {}): Promise
   // Prefer real TTY dimensions, then explicit config fallbacks, then defaults.
   // `||` (not `??`) preserves the historical falsy-fallback semantics where
   // `stdout.columns === 0` falls through rather than being treated as valid.
-  const width = stdout.columns || config.width || 80
-  const height = stdout.rows || config.height || 24
+  const { columns, rows } = terminalSize(stdout)
+  const width = columns || config.width || 80
+  const height = rows || config.height || 24
 
   const renderer = new CliRenderer(stdin, stdout, width, height, config)
   try {
@@ -1277,9 +1293,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
 
   private _useConsole: boolean = true
   private sigwinchHandler: () => void = (() => {
-    const width = this.stdout.columns
-    const height = this.stdout.rows
-    if (width > 0 && height > 0) this.requestResize(width, height)
+    const { columns, rows } = terminalSize(this.stdout)
+    if (columns > 0 && rows > 0) this.requestResize(columns, rows)
   }).bind(this)
   private _capabilities: TerminalCapabilities | null = null
   private _latestPointer: { x: number; y: number } = { x: 0, y: 0 }
@@ -1371,6 +1386,30 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       .catch((error) => console.error("Native scene shutdown failed:", error))
   }).bind(this)
 
+  // An outside SIGTSTP (`kill -TSTP`, a job-control shell; raw mode makes Ctrl-Z a key) suspends the renderer, stops
+  // the process group as Rust's host does, and resumes after the stop. The listener lives with the exit listeners, so
+  // the stop of an app that suspended the renderer itself stays the default one, and an app with its own SIGTSTP
+  // listener handles the signal alone.
+  private readonly stopHandler = (): void => {
+    if (this._isDestroyed || process.listenerCount("SIGTSTP") > 1) return
+    if (this.nativeTerminalTransition) {
+      void this.nativeTerminalTransition.catch(() => {}).then(this.stopHandler)
+      return
+    }
+    if (!this._terminalIsSetup || this._controlState === RendererControlState.EXPLICIT_SUSPENDED) return
+    // Settled, the suspension removed this listener, so the stop takes its default action inside kill(), which returns
+    // once the process continues, or at once in an orphaned process group, which drops the stop. Then resume, as Rust's
+    // host does.
+    void this.suspend()
+      .then(() => {
+        process.kill(0, "SIGTSTP")
+        const resumed = this.resume()
+        // A raw-mode failure rejects before the Session resumes, so no transition reports it.
+        if (!this.nativeTerminalTransition) void resumed.catch(this.handleError)
+      })
+      .catch(() => {})
+  }
+
   private nativeProcessExitHandler = (): void => {
     // A disposed Session cannot restore, but raw mode must still go off.
     const disposed = this.nativeSession.disposed
@@ -1398,7 +1437,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   private readonly _usesProcessStdout: boolean
   // OSC 7577: the terminal's token, or empty, and the report kept for each time the terminal becomes active. A
   // closure keeps the token out of inspect output and logs.
-  private readonly programResumeToken: () => string
+  private programResumeToken: () => string
   private programResume: ProgramResume | null = null
 
   private outputIdleRenderScheduled = false
@@ -1563,7 +1602,14 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       this.themeModeState = new RendererThemeMode(
         {
           queryThemeColors: () => {
-            this.nativeSession.control({ kind: "query-theme-colors", sentinel: this.replySentinel })
+            try {
+              this.nativeSession.control({ kind: "query-theme-colors", sentinel: this.replySentinel })
+            } catch (error) {
+              // A ?997 notification can arrive while the terminal is inactive, such as before setup completes.
+              // Setup asks OSC 10/11 itself. Throwing would reset the stdin parser and drop the input that follows.
+              if (error instanceof NativeError && error.status === NativeStatus.InvalidPhase) return false
+              throw error
+            }
             if (!this.replySentinel) return false
             this.admitReplyBatch("theme", () => {
               this.themeModeState.cancelRefresh()
@@ -1694,11 +1740,12 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   }
 
   private addExitListeners(): void {
-    if (this._exitListenersAdded || this.exitSignals.length === 0) return
+    if (this._exitListenersAdded) return
 
     this.exitSignals.forEach((signal) => {
       process.addListener(signal, this.exitHandler)
     })
+    if (this._usesProcessStdout && process.platform !== "win32") process.addListener("SIGTSTP", this.stopHandler)
 
     this._exitListenersAdded = true
   }
@@ -1715,11 +1762,12 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   }
 
   private removeExitListeners(): void {
-    if (!this._exitListenersAdded || this.exitSignals.length === 0) return
+    if (!this._exitListenersAdded) return
 
     this.exitSignals.forEach((signal) => {
       this.removeCleanupListener(process, signal, this.exitHandler)
     })
+    this.removeCleanupListener(process, "SIGTSTP", this.stopHandler)
 
     this._exitListenersAdded = false
   }
@@ -2270,9 +2318,20 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   }
 
   /**
+   * Take the `OSC7577_TOKEN` the terminal set in the environment, which setProgramResume needs, in place of the one the
+   * renderer read when it was created. An app that removes the variable before it creates the renderer, so that no
+   * program it starts gets the token, passes it here. A renderer that does not write to `process.stdout` ignores it:
+   * the token belongs to the terminal this process runs in. An empty token is none. Pass the token before reporting:
+   * a report made without one is not kept.
+   */
+  public setProgramResumeToken(token: string): void {
+    if (this._usesProcessStdout && token !== "") this.programResumeToken = () => token
+  }
+
+  /**
    * Report with OSC 7577 the command that brings the program back after the terminal restarts. The renderer keeps the
    * report and sends it again, with a new time, when the terminal becomes active: at setup and after resume.
-   * Returns false when the report is not queued: `OSC7577_TOKEN` is unset or stdout is not `process.stdout`, the
+   * Returns false when the report is not queued: there is no token or stdout is not `process.stdout`, the
    * renderer is destroyed, the terminal is not active, or output is full. A report the protocol forbids clears the
    * record and the kept report, then throws.
    */
@@ -3019,6 +3078,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
         left: 0,
         top: 0,
         height: 1,
+        fg: RGBA.defaultForeground(),
       })
       snapshotRoot.add(snapshotRenderable)
       for (const { line, cells, trailingNewline, endsRow } of rows) {
@@ -4963,10 +5023,12 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     // stdout size stays stale until refreshed. Native resume reserves main-screen rows for the renderer's height, so a
     // new terminal size, or else a size requested while suspended, applies first.
     const stdout = this.stdout as NodeJS.WriteStream & { _refreshSize?: () => void }
-    const { columns, rows } = stdout
+    // A piped stdout has no size of its own; the renderer's stands in for the size before the stop.
+    const { columns = this._terminalWidth, rows = this._terminalHeight } = stdout
     if (this._usesProcessStdout) stdout._refreshSize?.()
-    const resized = stdout.columns > 0 && stdout.rows > 0 && (stdout.columns !== columns || stdout.rows !== rows)
-    const size = resized ? { width: stdout.columns, height: stdout.rows } : this.pendingNativeResize
+    const now = terminalSize(stdout)
+    const resized = now.columns > 0 && now.rows > 0 && (now.columns !== columns || now.rows !== rows)
+    const size = resized ? { width: now.columns, height: now.rows } : this.pendingNativeResize
     this.pendingNativeResize = null
     this.pendingResizeSawDifferentSize = false
     try {
@@ -5290,7 +5352,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     try {
       this.stdin.setRawMode?.(false)
     } catch (e) {
-      console.error("Error disabling raw mode:", e)
+      // A terminal that hung up fails with EIO: Node says "setRawMode EIO", Bun "setRawMode failed with errno: 5".
+      if (!/\b(EIO|errno: 5)$/.test(String(e))) console.error("Error disabling raw mode:", e)
     }
     if (flushInput && this.stdin === process.stdin) this.lib.terminalFlushInput()
   }

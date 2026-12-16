@@ -684,6 +684,18 @@ fn scroll_boxes_clip_scroll_and_show_scrollbars() {
     assert_eq!(scroll.scroll_position(), (0.0, 0.0));
     app.scroll(2, 1, false);
     assert_eq!(scroll.scroll_position(), (0.0, 0.0));
+    // A first child's top margin scrolls with it at every height, and scrolled to the end nothing leaks out of the box.
+    for (height, margin) in (1..5).flat_map(|height| (0..5).map(move |margin| (height, margin))) {
+        let app = TestApp::new(12, 6);
+        let scroll = ScrollBox::new(&app).height(height).shrink(0.0).margin_edge(Edge::Top, 1);
+        scroll.add(&View::new(&app).margin_edge(Edge::Top, margin).shrink(0.0).child(&Text::new(&app, "a\nb\nc")));
+        app.root().add(&scroll);
+        app.render();
+        scroll.scroll_to_bottom();
+        let lines = rows(&app);
+        let seen = (scroll.content_view().rect().height, lines[0].clone() + &lines[height as usize + 1]);
+        assert_eq!(seen, (height.max(margin + 3) as f32, String::new()), "height {height}, margin {margin}");
+    }
 }
 
 #[test]
@@ -826,42 +838,31 @@ fn scroll_into_view_reveals_children() {
 }
 
 #[test]
-fn scroll_moves_before_a_frame_add_up_and_clamp_once() {
-    // 10 lines in 4 rows scroll from 0 to 6. `F` renders a frame; a number scrolls by it; a key presses it.
-    let cases: &[(&str, &[&str], f64)] = &[
-        ("moves add up within the range", &["2", "3"], 5.0),
-        ("moves past the start add up", &["-5", "3"], 0.0),
-        ("a move back past the start", &["-5", "6"], 1.0),
-        ("a frame ends the sum at the start", &["-5", "F", "3"], 3.0),
-        ("moves past the end stop at it", &["5", "5", "-3"], 3.0),
-        ("a frame at the end", &["5", "5", "F", "-3"], 3.0),
-        ("a frame between moves within the range", &["2", "F", "3"], 5.0),
-        ("keys add up as moves do", &["home", "down"], 0.0),
-        ("a frame ends the sum of keys", &["home", "F", "down"], 1.0),
-        ("end then a key back", &["end", "up"], 5.0),
-        ("a wheel step ends the sum", &["-5", "wheel", "1"], 2.0),
-        ("a zero move keeps the sum", &["-5", "0", "3"], 0.0),
-    ];
-    for &(name, steps, expected) in cases {
+fn scroll_moves_before_a_frame_land_where_moves_a_frame_apart_do() {
+    // 10 lines in 4 rows scroll from 0 to 6. A number scrolls by it; a key presses it.
+    let steps = ["-5", "-1", "0", "3", "5", "home", "end", "up", "down", "wheel"];
+    let position = |moves: [&str; 3], frames: bool| {
         let app = TestApp::new(20, 4);
         let scroll = scroll_box_with_lines(&app, 10).scrollbars(false);
         scroll.focus();
         app.render();
-        for step in steps {
-            match *step {
-                "F" => {
-                    app.render();
-                }
+        for step in moves {
+            match step {
                 "wheel" => app.scroll(2, 1, true),
                 "home" | "end" | "up" | "down" => app.press(step),
-                delta => {
-                    scroll.scroll_by(0.0, delta.parse().unwrap());
-                }
+                delta => drop(scroll.scroll_by(0.0, delta.parse().unwrap())),
+            }
+            if frames {
+                app.render();
             }
         }
-        assert_eq!(scroll.scroll_position().1, expected, "{name}");
+        let before = scroll.scroll_position().1;
         app.render();
-        assert_eq!(scroll.scroll_position().1, expected, "{name}, after a frame");
+        (before, scroll.scroll_position().1)
+    };
+    for index in 0..steps.len().pow(3) {
+        let moves = [index / 100, index / 10 % 10, index % 10].map(|step| steps[step]);
+        assert_eq!(position(moves, false), position(moves, true), "{moves:?}");
     }
 }
 
@@ -882,7 +883,7 @@ fn scroll_moves_to_the_end_follow_content_added_before_the_frame() {
     assert_eq!(scroll.scroll_position().1, 3.0);
     // Content laid out at zero rows has no end yet, as in Core: a move past that layout's limits is a row, not the end.
     let app = TestApp::new(10, 12);
-    let content = View::new(&app).height(1).shrink(0.0);
+    let content = View::new(&app).height(0).shrink(0.0);
     let scroll = ScrollBox::new(&app).height(0).scrollbars(false).child(&content);
     app.root().add(&scroll);
     app.render();

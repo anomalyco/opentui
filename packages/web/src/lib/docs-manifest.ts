@@ -650,7 +650,7 @@ export const DOC_MANIFEST = {
     related: ["bindings/react", "bindings/solid", "core-concepts/lifecycle"],
   }),
   "application-apis/program-resume": page("application-apis", 8, "Program resume", "task-guide", {
-    searchSymbols: ["setProgramResume", "clearProgramResume", "ProgramResume"],
+    searchSymbols: ["setProgramResume", "clearProgramResume", "setProgramResumeToken", "ProgramResume"],
     related: ["application-apis/program-status", "core-concepts/renderer"],
   }),
 

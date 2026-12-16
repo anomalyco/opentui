@@ -14,7 +14,9 @@ const stdin = new Readable({ read() {} }) as NodeJS.ReadStream & {
 }
 // The resume row reports raw mode off only after its suspend.
 let reportRawMode = mode !== "signal-during-resume"
+let rawModeOn = (_: unknown) => {}
 stdin.setRawMode = (enabled) => {
+  if (enabled) rawModeOn(undefined)
   if (enabled && mode === "setup-throw-exit") throw new Error("raw mode failed")
   if (!enabled && reportRawMode) writeSync(process.stdout.fd, "raw mode disabled\n")
   return stdin
@@ -55,6 +57,20 @@ if (mode === "during-render") {
   renderer.start()
 } else if (mode === "signal" || mode === "signal-hangup") {
   process.kill(process.pid, mode === "signal" ? "SIGTERM" : "SIGHUP")
+} else if (mode === "stop") {
+  // The test runner shares this process group, so the group stop is written down instead, as an orphaned group drops it.
+  const kill = process.kill.bind(process)
+  process.kill = ((pid: number, signal?: NodeJS.Signals) =>
+    pid === 0 ? writeSync(process.stdout.fd, `group ${signal}\n`) > 0 : kill(pid, signal)) as typeof process.kill
+  for (const signal of ["SIGCONT", "SIGTSTP", "SIGTSTP"] as const) {
+    const done = new Promise((resolve) =>
+      signal === "SIGCONT" ? process.once(signal, resolve) : (rawModeOn = resolve),
+    )
+    kill(process.pid, signal)
+    await done
+    await renderer.idle()
+  }
+  process.exit(code)
 } else if (mode === "signal-during-resume") {
   await renderer.suspend()
   reportRawMode = true

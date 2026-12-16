@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { plugin as registerPlugin } from "bun"
 import { createRuntimePlugin } from "../runtime-plugin.js"
 
-const tempRoot = mkdtempSync(join(tmpdir(), "core-runtime-plugin-fixture-"))
+const tempRoot = mkdtempSync(join(tmpdir(), "core-runtime-plugin-#fixture-"))
 const entryPath = join(tempRoot, "entry.ts")
 
 const source = [

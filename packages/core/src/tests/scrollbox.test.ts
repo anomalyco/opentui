@@ -868,6 +868,22 @@ describe("ScrollBoxRenderable - clipping", () => {
 
     expect(visibleLines.length).toBeLessThanOrEqual(innerViewportHeight)
   })
+
+  test("counts a first child's top margin in the scroll height at every box height (#1739)", async () => {
+    // The content keeps its natural height, so the box scrolls over the margin and all three lines.
+    for (const height of [1, 2, 3, 4]) {
+      for (const margin of [0, 1, 2, 3, 4]) {
+        const box = new ScrollBoxRenderable(testRenderer, { width: 10, height })
+        const child = new BoxRenderable(testRenderer, { marginTop: margin, flexShrink: 0 })
+        for (const content of ["a", "b", "c"]) child.add(new TextRenderable(testRenderer, { content }))
+        testRenderer.root.add(box)
+        box.add(child)
+        await renderOnce()
+        expect([height, margin, box.scrollHeight]).toEqual([height, margin, Math.max(height, margin + 3)])
+        box.destroyRecursively()
+      }
+    }
+  })
 })
 
 describe("ScrollBoxRenderable - padding behavior", () => {
