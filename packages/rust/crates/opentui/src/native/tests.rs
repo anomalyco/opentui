@@ -2,6 +2,7 @@ use super::*;
 use crate::input::{KeyEventKind, Modifiers};
 use crate::layout::{Edge, Gutter, LayoutProperty, Length};
 use crate::style::{Attributes, BorderStyle, Color, Sides, Span, Style, Stylize};
+use crate::term::TerminalPalette;
 use crate::{Error, Result, Status, sys};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
@@ -1138,6 +1139,17 @@ fn embedded_terminals_parse_output_into_their_screen() -> Result<()> {
     terminal.write(b"\r\nabcdefg")?;
     assert_eq!(composed(&terminal, &buffer)?.text(), "abcde\nfg");
     assert!(terminal.resize(0, 2).is_err());
+
+    // Cells the program gave no color paint the default colors the app sets, and the program's reset returns to them.
+    let (red, blue) = (Color::rgb(200, 0, 0), Color::rgb(0, 0, 200));
+    terminal.set_default_colors(&TerminalPalette {
+        colors: vec![None, Some(red)],
+        background: Some(blue),
+        ..Default::default()
+    })?;
+    terminal.write(b"\x1b]4;1;rgb:ff/ff/ff\x1b\\\x1b]104\x1b\\\x1b[H\x1b[41mx\x1b[0my")?;
+    let capture = composed(&terminal, &buffer)?;
+    assert_eq!((capture.cell(0, 0).unwrap().bg, capture.cell(1, 0).unwrap().bg), (red, blue));
     Ok(())
 }
 

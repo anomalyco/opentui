@@ -1821,6 +1821,13 @@ pub const Context = struct {
         try value.resize(@intCast(cols), @intCast(rows));
     }
 
+    pub fn embeddedTerminalSetDefaultColors(self: *Context, handle: Handle, palette: []const u32, foreground: u32, background: u32) !void {
+        try self.beginMutation();
+        defer self.mutating = false;
+        const value = try self.getEmbeddedTerminal(handle);
+        try value.setDefaultColors(palette, foreground, background);
+    }
+
     pub fn embeddedTerminalCommand(self: *Context, handle: Handle, command: u32, argument: i32) !void {
         try self.beginMutation();
         defer self.mutating = false;

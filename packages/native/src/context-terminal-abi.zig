@@ -33,6 +33,19 @@ pub fn ot_embedded_terminal_resize(context: ?*abi.ContextHandle, id: ?*const c.o
     return c.OT_OK;
 }
 
+pub fn ot_embedded_terminal_set_default_colors(context: ?*abi.ContextHandle, id: ?*const c.ot_handle, palette: ?[*]const u32, count: u32, foreground: u32, background: u32) callconv(.c) c.ot_status {
+    const status = abi.sessionContextStatus(context);
+    if (status != c.OT_OK) return status;
+    if (id == null or count > 256 or (count != 0 and palette == null)) return fail(context, error.InvalidOptions);
+    context.?.core.embeddedTerminalSetDefaultColors(
+        abi.handleFromC(id.?.*),
+        if (palette) |ptr| ptr[0..count] else &.{},
+        foreground,
+        background,
+    ) catch |err| return fail(context, err);
+    return c.OT_OK;
+}
+
 pub fn ot_embedded_terminal_command(context: ?*abi.ContextHandle, id: ?*const c.ot_handle, command: u32, argument: i32) callconv(.c) c.ot_status {
     const status = abi.sessionContextStatus(context);
     if (status != c.OT_OK) return status;
@@ -196,6 +209,9 @@ test "Context terminal ABI copies controller output and rejects stale handles" {
     var foreign = id;
     foreign.context_id += 1;
     try std.testing.expectEqual(c.OT_WRONG_CONTEXT, ot_embedded_terminal_write(context, &foreign, "x", 1));
+    const builtin = c.OT_EMBEDDED_TERMINAL_DEFAULT_COLOR;
+    try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, ot_embedded_terminal_set_default_colors(context, &id, null, 1, builtin, builtin));
+    try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, ot_embedded_terminal_set_default_colors(context, &id, &.{0x1000001}, 1, builtin, builtin));
     const input = "abc\x1b[?1004h\x1b[?2004h\x1b[?1003h\x1b[?1006h";
     try std.testing.expectEqual(c.OT_OK, ot_embedded_terminal_write(context, &id, input, input.len));
     try std.testing.expectEqual(c.OT_OK, ot_embedded_terminal_set_selection(context, &id, 0, 0, 1, 0));
