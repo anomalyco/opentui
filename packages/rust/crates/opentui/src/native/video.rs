@@ -50,16 +50,16 @@ pub struct VideoState {
 /// `ot_video_open` uses it.
 pub unsafe fn load_video_decoder(path: impl AsRef<Path>) -> Result<()> {
     const OPERATION: &str = "ot_video_load_decoder";
-    let invalid = Error::Native { operation: OPERATION, status: Status::InvalidArgument };
+    let invalid = || Error::Native { operation: OPERATION, status: Status::InvalidArgument };
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
         path.as_ref().as_os_str().as_bytes()
     };
     #[cfg(not(unix))]
-    let bytes = path.as_ref().to_str().ok_or(invalid)?.as_bytes();
+    let bytes = path.as_ref().to_str().ok_or_else(invalid)?.as_bytes();
     if bytes.is_empty() || bytes.contains(&0) {
-        return Err(invalid);
+        return Err(invalid());
     }
     let length = count(OPERATION, bytes.len())?;
     // SAFETY: `bytes` stays valid for the call, has no NUL, and the caller upholds the library trust contract above.
