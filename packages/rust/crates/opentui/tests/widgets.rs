@@ -2573,40 +2573,71 @@ fn accelerated_wheel_bursts_scroll_further() {
     assert_eq!(scroll.scroll_position().1, 1.0);
 }
 
-// Core's offsets: a sticky box follows only its start edge, and stays stuck after a scroll in a range of one cell.
+// Core's offsets: a sticky box follows only its start edge; in a one-cell range, a reached scroll stays stuck.
 #[test]
 fn sticky_boxes_follow_only_the_edge_they_start_at() {
-    use opentui::widget::ScrollEdge::{self, *};
-    // Edge, content size, explicit scroll, grown size, offset after growing with and without a frame in between.
-    let cases: [(ScrollEdge, u16, f64, u16, [f64; 2]); 11] = [
-        (Bottom, 3, 0.0, 6, [4.0, 4.0]),
-        (Bottom, 4, 1.0, 6, [1.0, 1.0]),
-        (Bottom, 6, 0.0, 7, [0.0, 0.0]),
-        (Bottom, 6, 2.0, 7, [2.0, 2.0]),
-        (Bottom, 6, f64::INFINITY, 7, [5.0, 5.0]),
-        (Top, 3, 1.0, 6, [0.0, 0.0]),
-        (Top, 3, f64::INFINITY, 6, [0.0, 0.0]),
-        (Top, 6, f64::INFINITY, 7, [4.0, 5.0]),
-        (Top, 6, 2.0, 7, [2.0, 2.0]),
-        (Right, 3, 0.0, 6, [4.0, 4.0]),
-        (Left, 6, f64::INFINITY, 7, [4.0, 5.0]),
-    ];
-    for ((edge, before, to, after, expected), frame) in cases.into_iter().flat_map(|case| [(case, 0), (case, 1)]) {
-        let (app, x) = (TestApp::new(4, 2), matches!(edge, Left | Right));
-        let scroll = ScrollBox::new(&app).size(2, 2).axes(x, !x).scrollbars(false).sticky(true).sticky_start(edge);
-        let size =
-            |view: &View, length: u16| if x { view.width(length).height(2) } else { view.width(2).height(length) };
-        let content = size(&View::new(&app).shrink(0.0), before);
-        app.root().add(&scroll.child(&content));
-        app.render();
-        scroll.scroll_to(if x { to } else { 0.0 }, if x { 0.0 } else { to });
-        if frame == 0 {
+    use opentui::widget::ScrollEdge::*;
+    // After growing to 7 (range 5), a sticky axis follows its edge when left stuck and either a frame ran or the
+    // `floor(x + 0.5)` request reached its cell; zero moves leave an axis alone, and `sticky_start` asks for +inf.
+    let make = |app: &TestApp, edge, size| {
+        let content = View::new(app).shrink(0.0).size(size, size);
+        let scroll = ScrollBox::new(app).size(2, 2).axes(true, true).scrollbars(false).sticky(true).sticky_start(edge);
+        (scroll.child(&content), content)
+    };
+    let targets = [f64::NEG_INFINITY, -2.0, -0.5, -0.4, 0.0, 0.4, 0.5_f64.next_down(), 1.0, 1.4, 2.0, f64::INFINITY];
+    let cases: Vec<_> = [None, Some(2u16), Some(3), Some(4), Some(6)]
+        .into_iter()
+        .flat_map(|b| targets.into_iter().map(move |to| (b, to)))
+        .flat_map(|(b, to)| [false, true].into_iter().filter(move |&f| !f || b.is_some()).map(move |f| (b, to, f)))
+        .collect();
+    for edge in [Top, Bottom, Left, Right] {
+        let (x, far) = (matches!(edge, Left | Right), matches!(edge, Bottom | Right));
+        let pair = |main, cross| if x { (main, cross) } else { (cross, main) };
+        let pos = |scroll: &ScrollBox| if x { scroll.scroll_position().0 } else { scroll.scroll_position().1 };
+        let (dx, dy) = pair(0.0, 1.0);
+        for &(before, to, frame) in &cases {
+            let (app, (sx, sy)) = (TestApp::new(4, 2), pair(to, 0.0));
+            let (scroll, content) = make(&app, edge, before.unwrap_or(7));
+            app.root().add(&scroll);
+            if before.is_some() {
+                app.render();
+                scroll.scroll_to(sx, sy);
+            } else {
+                scroll.scroll_by(sx, sy);
+            }
+            scroll.scroll_by(dx, dy);
+            if frame {
+                app.render();
+            }
+            content.size(7, 7);
             app.render();
+            let (max, cell) = (f64::from(before.unwrap_or(2) - 2), (to + 0.5).floor());
+            let (at, follow) = (cell.clamp(0.0, max), if far { 5.0 } else { 0.0 });
+            let stuck = max <= 1.0 || at == if far { max } else { 0.0 };
+            let target = if to > 0.0 && to >= max && before.is_some() { f64::INFINITY } else { cell.max(0.0) };
+            let expected = match (frame, stuck, cell == at) {
+                (true, true, _) | (false, true, true) => follow,
+                (true, false, _) => at,
+                (false, _, _) => target.clamp(0.0, 5.0),
+            };
+            assert_eq!(pos(&scroll), expected, "{edge:?} {before:?} {to} {frame}");
         }
-        size(&content, after);
+        // A zero move on an axis with a pending target leaves follow state (shrink) and offset (grow) alone.
+        let ((to, next), app) = (if far { (1.0, 3) } else { (f64::INFINITY, 7) }, TestApp::new(6, 4));
+        let (lead, (scroll, content)) = (View::new(&app).size(1, 1), make(&app, edge, 6));
+        let ((sx, sy), target) = (pair(to, 0.0), scroll.clone());
+        app.root().add(&lead).add(&scroll);
         app.render();
-        let (offset_x, offset_y) = scroll.scroll_position();
-        assert_eq!(if x { offset_x } else { offset_y }, expected[frame], "{edge:?} {before} {to} {after} {frame}");
+        lead.on_resize(move |_, _| drop(target.scroll_to(sx, sy)));
+        lead.size(2, 1);
+        content.size(next, next);
+        app.render();
+        scroll.scroll_by(dx, dy);
+        assert_eq!(pos(&scroll), to.min(4.0), "{edge:?} immediate zero move");
+        app.render();
+        content.size(6, 6);
+        app.render();
+        assert_eq!(pos(&scroll), to.min(4.0), "{edge:?} settled zero move");
     }
     // Both axes: x has no edge, and setting one edge leaves the other axis's follow alone.
     let app = TestApp::new(4, 2);

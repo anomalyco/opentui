@@ -300,14 +300,16 @@ impl ScrollInner {
         // The solved size, as the native box's extent: content laid out at zero cells reports one.
         let content = self.content.element().query(|node| node.layout(Observation::Yoga)).unwrap_or_default();
         let ((max_x, max_y), (offset_x, offset_y)) = (self.limits(), self.scroll.get());
+        // Round half up with `floor(x + 0.5)` so `apply`, targets, and `keep` match the native scroll node.
         let aim = |value: f64, relative: bool, pending: Option<f64>, offset: f64, max: f64, extent: f32| {
             let base = pending.map_or(offset, |target| if target == f64::INFINITY { max } else { target });
             if relative && value == 0.0 {
-                return (base, pending);
+                return (None, pending);
             }
             let position = if relative { base + value } else { value };
             let end = position > 0.0 && position >= max && extent > 0.0;
-            (position, Some(if end { f64::INFINITY } else { position.round().max(0.0) }))
+            let cell = (position + 0.5).floor();
+            (Some(cell), Some(if end { f64::INFINITY } else { cell.max(0.0) }))
         };
         let (x, target_x) = aim(x, relative_x, pending.0, offset_x, max_x, content.width);
         let (y, target_y) = aim(y, relative_y, pending.1, offset_y, max_y, content.height);
@@ -315,16 +317,17 @@ impl ScrollInner {
         if let Some(listeners) = self.listeners.get() {
             listeners.cause.set(cause);
         }
-        if self.apply(x, y) {
+        if self.apply(x.unwrap_or(offset_x), y.unwrap_or(offset_y)) {
             self.moved(cause);
         }
-        self.follow_reached_edges((target_x.is_some(), target_y.is_some()));
-        // An axis the scroll left following keeps no target: the next frame follows its edge, as Core's does.
-        let ((edge_x, edge_y), (stuck_x, stuck_y)) = (self.edges.get(), self.stuck.get());
-        let keep = |target: Option<f64>, edge: Option<ScrollEdge>, stuck: bool| {
-            target.filter(|_| !(stuck && edge.is_some() && self.sticky.get()))
+        self.follow_reached_edges((x.is_some(), y.is_some()));
+        // A following axis left stuck where the scroll asked keeps no target: the next frame follows its edge.
+        let ((edge_x, edge_y), (stuck_x, stuck_y), at) = (self.edges.get(), self.stuck.get(), self.scroll.get());
+        let keep = |target: Option<f64>, asked: Option<f64>, at: f64, edge: Option<ScrollEdge>, stuck: bool| {
+            target.filter(|_| !(asked == Some(at) && stuck && edge.is_some() && self.sticky.get()))
         };
-        self.requested.set(Some(((keep(target_x, edge_x, stuck_x), keep(target_y, edge_y, stuck_y)), frame)));
+        let targets = (keep(target_x, x, at.0, edge_x, stuck_x), keep(target_y, y, at.1, edge_y, stuck_y));
+        self.requested.set(Some((targets, frame)));
     }
 
     /// As the native scroll node does: an axis follows its edge once at it, or while its range is at most one cell.
@@ -843,9 +846,9 @@ impl ScrollBox {
 
     /// Keeps the view at its [`Self::sticky_start`] edge as content changes, as Core's sticky scrolling does: at the
     /// edge, new content scrolls into view; scrolled away from it, the view stays put; scrolling back to the edge
-    /// follows it again, and so does any scroll while the content overflows by at most one cell. Turning it on follows
-    /// only if the view is at the edge then. A sticky box follows the bottom unless [`Self::sticky_start`] says
-    /// otherwise.
+    /// follows it again, and so does any scroll while the range is at most one cell. If the rounded request falls
+    /// outside the range, the next frame retries it. Turning it on follows if the view is at the edge or the range is
+    /// at most one cell. A sticky box follows the bottom unless [`Self::sticky_start`] says otherwise.
     pub fn sticky(&self, sticky: bool) -> Self {
         if sticky && !self.0.sticky.get() {
             self.0.follow_reached_edges((true, true));
@@ -860,9 +863,9 @@ impl ScrollBox {
         // The other axis moves by zero, which leaves its position, target, and follow alone.
         let (edges, position, relative) = match edge {
             ScrollEdge::Top => ((edge_x, Some(edge)), (0.0, 0.0), (true, false)),
-            ScrollEdge::Bottom => ((edge_x, Some(edge)), (0.0, f64::MAX), (true, false)),
+            ScrollEdge::Bottom => ((edge_x, Some(edge)), (0.0, f64::INFINITY), (true, false)),
             ScrollEdge::Left => ((Some(edge), edge_y), (0.0, 0.0), (false, true)),
-            ScrollEdge::Right => ((Some(edge), edge_y), (f64::MAX, 0.0), (false, true)),
+            ScrollEdge::Right => ((Some(edge), edge_y), (f64::INFINITY, 0.0), (false, true)),
         };
         self.0.edges.set(edges);
         self.0.request(position, relative, ScrollCause::Program);
