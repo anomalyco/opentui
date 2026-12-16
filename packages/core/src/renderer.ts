@@ -159,7 +159,8 @@ export interface CliRendererConfig {
   // Wrap each frame in synchronized output (DEC mode 2026) so the terminal shows it whole.
   // "auto" (the default) leaves it out for a remote session whose terminal did not report mode
   // 2026 or whose app runs inside tmux, screen or Zellij on its own host, between the app and the
-  // link, where it costs bytes on the link. "always" and "never" force it.
+  // link, where it costs bytes on the link. In tmux it also leaves out a frame that shows a Sixel
+  // image. "always" and "never" force it.
   synchronizedOutput?: SynchronizedOutput
 
   // Raw is the default. File requires a local terminal with medium and upload ACK support.

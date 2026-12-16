@@ -61,7 +61,8 @@ pub const RemoteMode = enum(u8) {
 
 /// Wraps frames in DEC mode 2026 (synchronized output). Once the startup replies have passed the
 /// 2026 query, `auto` leaves it out for a remote endpoint that did not report the mode or whose app
-/// runs inside tmux, screen or Zellij on its own host.
+/// runs inside tmux, screen or Zellij on its own host. In tmux it also leaves out a frame that shows
+/// a Sixel image.
 pub const SynchronizedOutput = enum(u8) {
     auto,
     always,
