@@ -225,6 +225,9 @@ fn keys_encode_in_the_programs_keyboard_mode() {
         // A legacy line feed is Ctrl+J to the program.
         (0, b"\n", "\n"),
         (1, b"\n", "\x1b[106;5u"),
+        // Shift that changed the text is the layout's: Shift+P types P, and Shift+Space stays a modified Space.
+        (1, b"\x1b[112;2u", "P"),
+        (1, b"\x1b[32;2u", "\x1b[32;2u"),
     ];
     for (flags, typed, expected) in cases {
         terminal.write(format!("\x1b[>{flags}u"));
