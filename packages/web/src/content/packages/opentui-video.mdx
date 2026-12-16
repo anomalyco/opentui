@@ -1,0 +1,32 @@
+---
+id: opentui-video
+name: OpenTUI Video
+summary: Optional FFmpeg video decoder plugin for OpenTUI applications.
+kind: integration
+official: true
+source:
+  url: https://github.com/anomalyco/opentui
+  directory: packages/video
+surfaces:
+  - name: TypeScript
+    language: typescript
+    import: "@opentui/video"
+    docs: /docs/components/video
+distributions:
+  - type: npm
+    identifier: "@opentui/video"
+    install: bun add @opentui/video @opentui/core
+links:
+  docs: /docs/components/video
+categories:
+  - integrations
+---
+
+`@opentui/video` provides the optional `libopentui-video` decoder library (H.264/AAC MP4) so apps that do not play video
+keep `@opentui/core` MIT-only and free of FFmpeg. Call `await enableVideo()` before opening a `VideoRenderable`.
+
+The package wrapper is MIT-licensed. Its prebuilt `@opentui/video-<platform>` optional packages statically link a minimal
+decode-only FFmpeg build under `LGPL-2.1-or-later` and ship `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, and `LICENSE-ZLIB`.
+
+Read [Video](/docs/components/video) for usage and [Deploy an OpenTUI application](/docs/ship/deploy#native-library-and-ffmpeg)
+for standalone bundling and sidecar options.

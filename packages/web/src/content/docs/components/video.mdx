@@ -19,13 +19,15 @@ skill:
 | Solid           | `<video>` (automatic) |
 | Status          | Built in              |
 
-With a [build without FFmpeg](/docs/ship/deploy#native-library-and-ffmpeg), opening a source leaves `ready` false and calls `onError` with the native detail `video decoding is unavailable on this target`.
+`@opentui/core` and `libopentui` do not bundle FFmpeg. Install the optional `@opentui/video` package and call `await enableVideo()` (or register a custom decoder with `registerVideoDecoder` / `loadVideoDecoder`, or set `OPENTUI_VIDEO_LIB_PATH`) before opening a source. Without a registered decoder, opening a source leaves `ready` false and calls `onError` with an unavailable message naming `@opentui/video`.
 
 ## Renderable API
 
 ```typescript
 import { VideoRenderable, createCliRenderer } from "@opentui/core"
+import { enableVideo } from "@opentui/video"
 
+await enableVideo()
 const renderer = await createCliRenderer()
 const video = new VideoRenderable(renderer, {
   id: "player",

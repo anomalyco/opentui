@@ -40,12 +40,15 @@ describe("package facts", () => {
   test("loads workspace facts from all eight native variants", async () => {
     const facts = await loadFirstPartyPackageFacts()
     const core = facts.find((fact) => fact.id === "opentui-core")
+    const video = facts.find((fact) => fact.id === "opentui-video")
 
-    expect(facts).toHaveLength(8)
+    expect(facts).toHaveLength(9)
     expect(core?.entrypoints).toContain("./testing")
     expect(core?.platformPackages).toHaveLength(8)
     expect(core?.platforms).toHaveLength(8)
     expect(core?.zig).toEqual({ name: "opentui", version: core?.version, minimumZigVersion: "0.17.1" })
+    expect(video?.platformPackages).toHaveLength(8)
+    expect(video?.platforms).toHaveLength(8)
   })
 
   test("extracts Zig package metadata", () => {

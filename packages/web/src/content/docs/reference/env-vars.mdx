@@ -101,6 +101,7 @@ dump by itself.
 | ------------------------------ | -------- | ------------ | ------------------------------------------ | ----------------------------------- |
 | `OPENTUI_LIBC`                 | `string` | unset, glibc | Before the first Core import               | Select `glibc` or `musl` on Linux   |
 | `OPENTUI_LIB_PATH`             | `string` | `""`         | Before the first Core import               | Load the native library from a file |
+| `OPENTUI_VIDEO_LIB_PATH`       | `string` | `""`         | Before the first Core import or `enableVideo` | Load an optional video decoder library from a file |
 | `OTUI_ASSET_ROOT`              | `string` | `""`         | Before bundled Core code executes          | Relocate OpenTUI runtime assets     |
 | `OTUI_TREE_SITTER_WORKER_PATH` | `string` | `""`         | Before the first Tree-sitter worker starts | Override the parser worker entry    |
 
@@ -118,6 +119,14 @@ package. Any other nonempty value throws. Set the value before the first Core im
 package or the `OTUI_ASSET_ROOT` copy. A relative path resolves against the working directory. An empty value is unset. `setRenderLibPath()` takes precedence over this
 variable. A missing file, or a file that cannot be loaded on this platform, makes `resolveRenderLib()` throw an error
 that names the variable. A library built for a different context ABI version also throws.
+
+### `OPENTUI_VIDEO_LIB_PATH`
+
+`OPENTUI_VIDEO_LIB_PATH` names a shared video decoder library (such as `libopentui-video`) exporting
+`ot_video_decoder_vtable_get`. Core loads and registers it when initializing the native library unless
+`registerVideoDecoder()` or `loadVideoDecoder()` has already been called, and `@opentui/video` checks it before
+`OTUI_ASSET_ROOT` and the platform package. A relative path resolves against the working directory. An empty value is
+unset. A missing or invalid file throws an error naming the variable.
 
 ### `OTUI_ASSET_ROOT`
 

@@ -20,6 +20,6 @@ version as the crate, extract it into a directory of its own, and set
 covers the platforms, features, static and shared linking, and the license
 notices to ship. The guide is [Rust](https://opentui.com/docs/bindings/rust).
 
-The crate is MIT-licensed. The native library includes FFmpeg, licensed under
-LGPL-2.1-or-later; see
+The crate and `libopentui` are MIT-licensed and contain no FFmpeg code. Optional
+FFmpeg decoding ships separately under `LGPL-2.1-or-later`; see
 [`opentui-sys`](https://crates.io/crates/opentui-sys).

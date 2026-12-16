@@ -1,6 +1,6 @@
 # FFmpeg
 
-Native video statically links a minimal decode-only FFmpeg 9.0.2 build: MOV/MP4 demuxing, H.264 video decoding,
+The optional `libopentui-video` decoder library (`@opentui/video-<platform>` and `opentui-video-*.zip`) statically links a minimal decode-only FFmpeg 9.0.2 build: MOV/MP4 demuxing, H.264 video decoding,
 AAC audio decoding, file I/O, libswscale, and libswresample. On macOS it also enables VideoToolbox H.264 hardware
 decoding, which playback uses only when the experimental `OPENTUI_EXPERIMENTAL_VIDEO_HWACCEL=1` is set. GPL and nonfree
 components are disabled.
@@ -8,8 +8,8 @@ components are disabled.
 - Source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
 - SHA-256: `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`
 - License: LGPL-2.1-or-later (`COPYING.LGPLv2.1`)
-- zlib 1.3.2: https://zlib.net/fossils/zlib-1.3.2.tar.gz
-- zlib SHA-256: `bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16`
+- zlib 1.4: https://zlib.net/fossils/zlib-1.4.tar.gz
+- zlib SHA-256: `02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584`
 - zlib license: `LICENSE-ZLIB`
 - NASM 3.02 (build tool for the x86_64 SIMD assembly; not linked): https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz
 
@@ -28,5 +28,6 @@ macOS with `bun scripts/build-ffmpeg.ts --target=x86_64-windows` and copy
 `ffmpeg-x86_64-windows` artifact of a Build Core CI run. Without it, Windows builds have no video and native video
 tests fail.
 
-The FFmpeg source is unmodified; OpenTUI integrates it only through `src/video-shim.c`. The OpenTUI source, the build
-script, and the pinned FFmpeg source provide what is needed to rebuild and relink `libopentui` with a modified FFmpeg.
+The FFmpeg source is unmodified; OpenTUI integrates it only through `src/video-shim.c` and the public vtable header
+`include/opentui-video.h`. `libopentui` itself contains no FFmpeg code. The OpenTUI source, the build script, and the
+pinned FFmpeg source provide what is needed to rebuild and relink `libopentui-video` with a modified FFmpeg.

@@ -32,11 +32,11 @@ Read [Runtime and platform support](/docs/getting-started/runtime-support) befor
 
 ## Native library and FFmpeg
 
-The default native library includes FFmpeg under LGPL-2.1-or-later, even if your app never plays video. If you ship that library, including inside a `bun build --compile` executable, include the platform package's `LICENSE-FFMPEG` and `FFMPEG-SOURCE.md` (or their contents) with your release. The latter identifies the matching source and how to rebuild the library.
+The default native library (`libopentui` in `@opentui/core-<platform>`) does not include FFmpeg and is licensed under MIT. A `bun build --compile` executable that does not import `@opentui/video` embeds no FFmpeg code.
 
-Users can load a compatible replacement by setting `OPENTUI_LIB_PATH` to the shared library's path before starting the app. This works with compiled Bun executables too. It changes which library runs, not which library the executable contains.
+FFmpeg video decoding ships separately as `@opentui/video` (and its `@opentui/video-<platform>` packages, licensed `MIT AND LGPL-2.1-or-later`). When you distribute `libopentui-video`, include `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, and `LICENSE-ZLIB` with your release.
 
-To ship OpenTUI without FFmpeg, open the [native package directory](https://github.com/anomalyco/opentui/tree/main/packages/native) in the matching OpenTUI checkout. Run `sh scripts/prepare-zig-deps.sh` and `zig build -Dvideo=false -Doptimize=ReleaseFast`. Ship the resulting shared library from `lib/<target>` and load it with `OPENTUI_LIB_PATH` or call `setRenderLibPath(path)` before creating a renderer. For a Bun executable that ships the library separately, add `--external '@opentui/core-*'` to the compile command so it doesn't also embed the default platform libraries.
+To keep `libopentui-video` outside a compiled Bun executable (for example, as a replaceable sidecar), pass `--external '@opentui/video-*'` to `bun build --compile`, ship the shared library beside the executable, and point `OPENTUI_VIDEO_LIB_PATH` or `enableVideo(path)` at it. Users can also override the core library with `OPENTUI_LIB_PATH` or `setRenderLibPath(path)` (and skip compiling `libopentui-video` in a checkout with `zig build -Dvideo=false -Doptimize=ReleaseFast`).
 
 ## Build Bun executables
 

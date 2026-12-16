@@ -121,9 +121,12 @@ export async function loadFirstPartyPackageFacts(repoRoot = findRepoRoot()): Pro
         entrypoints: extractEntrypoints(manifest.exports),
       }
 
-      if (manifest.name === "@opentui/core") {
+      if (manifest.name === "@opentui/core" || manifest.name === "@opentui/video") {
         packageFacts.platformPackages = matchPlatformPackages(manifest.name, manifest.optionalDependencies, variants)
         packageFacts.platforms = variants.map(normalizePlatform)
+      }
+
+      if (manifest.name === "@opentui/core") {
         packageFacts.zig = extractZigMetadata(await readFile(join(packagesRoot, "native", "build.zig.zon"), "utf8"))
       }
 
