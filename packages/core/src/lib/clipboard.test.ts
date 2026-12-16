@@ -42,7 +42,7 @@ describe("clipboard", () => {
     expect(renderer.copyToClipboardOSC52("世界")).toBe(true)
     expect(renderer.clearClipboardOSC52()).toBe(true)
     await renderer.nativeScene.driver.idle()
-    expect(Buffer.concat(chunks).toString()).toBe("\x1b]52;c;5LiW55WM\x1b\\\x1b]52;c;\x1b\\")
+    expect(Buffer.concat(chunks).toString()).toBe("\x1b]52;c;5LiW55WM\x07\x1b]52;c;\x07")
   })
 
   it("treats negative XTGETTCAP Ms replies as inconclusive", async () => {

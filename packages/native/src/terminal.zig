@@ -92,8 +92,9 @@ pub const Osc52Support = enum(u8) {
 const NOTIFICATION_QUERY_ID = "opentui-notifications";
 pub const SCREEN_PASSTHROUGH_CHUNK_SIZE = 252;
 pub const CLIPBOARD_PAYLOAD_SIZE_MAX = std.math.maxInt(u32);
-const OSC52_FRAMING_SIZE = "\x1b]52;c;".len + "\x1b\\".len;
-const SCREEN_OSC52_FRAMING_SIZE = "\x1b]52;c;".len + "\x07".len;
+// OSC 52 ends with BEL: Konsole before 22.04 misses ST past its 256-entry token buffer, Deepin Terminal 6.5
+// checks only BEL, and GNU screen ends its DCS at the first ST.
+const OSC52_FRAMING_SIZE = "\x1b]52;c;".len + "\x07".len;
 
 pub const MouseLevel = enum {
     none,
@@ -1763,15 +1764,15 @@ pub fn clipboardSequenceSize(self: *Terminal, payload_len: usize) !usize {
     const sequence_len = try std.math.add(usize, encoded_len, OSC52_FRAMING_SIZE);
 
     if (self.isInTmux()) {
-        const wrapped_len = try std.math.add(usize, sequence_len, 2);
+        // tmux doubles the sequence's one ESC.
+        const wrapped_len = try std.math.add(usize, sequence_len, 1);
         return std.math.add(usize, wrapped_len, ansi.ANSI.tmuxDcsStart.len + ansi.ANSI.tmuxDcsEnd.len);
     }
 
     if (self.isInScreen()) {
-        const screen_sequence_len = try std.math.add(usize, encoded_len, SCREEN_OSC52_FRAMING_SIZE);
-        const chunk_count = @divFloor(screen_sequence_len - 1, SCREEN_PASSTHROUGH_CHUNK_SIZE) + 1;
+        const chunk_count = @divFloor(sequence_len - 1, SCREEN_PASSTHROUGH_CHUNK_SIZE) + 1;
         const envelopes_len = try std.math.mul(usize, chunk_count, ansi.ANSI.screenDcsStart.len + ansi.ANSI.screenDcsEnd.len);
-        return std.math.add(usize, screen_sequence_len, envelopes_len);
+        return std.math.add(usize, sequence_len, envelopes_len);
     }
 
     return sequence_len;
@@ -1790,7 +1791,7 @@ pub fn writeClipboard(self: *Terminal, tty: anytype, target: ClipboardTarget, te
     try writer.writeByte(target.toChar());
     try writer.writeByte(';');
     try writeClipboardBase64(&writer, text_utf8);
-    try writer.writeAll(oscEnd(self.multiplexer));
+    try writer.writeByte('\x07');
     try writer.finish();
 }
 
