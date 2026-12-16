@@ -73,11 +73,11 @@ interface SideOverrides {
   colors: (RGBA | undefined)[]
 }
 
-/** An invalid style is ignored, as CSS ignores an invalid declaration: the side takes `borderStyle`. */
+/** An invalid style warns and falls back to `borderStyle` (clearing any override), matching `parseBorderStyle`. */
 function parseSideStyle(value: unknown): BorderStyle | undefined {
   if (value == null || isValidBorderStyle(value)) return value ?? undefined
   console.warn(
-    `Invalid border side style "${value}", using borderStyle. Valid values are: single, double, rounded, heavy`,
+    `Invalid border side style "${String(value)}", using borderStyle. Valid values are: single, double, rounded, heavy`,
   )
   return undefined
 }
@@ -105,7 +105,7 @@ export class BoxRenderable extends Renderable {
   protected _titleAlignment: "left" | "center" | "right"
   protected _bottomTitle?: string
   protected _bottomTitleAlignment: "left" | "center" | "right"
-  // Declared, not initialized: a box without overrides never gets the property, so it costs nothing (D122).
+  // Declared, not initialized: a box without overrides never gets the property, so it costs nothing.
   declare private _sideOverrides: SideOverrides | undefined
 
   protected _defaultOptions = {
@@ -349,20 +349,22 @@ export class BoxRenderable extends Renderable {
   }
 
   private setSideStyle(side: number, value: BorderStyle | undefined): void {
+    if (this.isFreed()) return
     const style = parseSideStyle(value)
     if (this._sideOverrides?.styles[side] === style) return
     this.publishSides((sides) => (sides.styles[side] = style))
   }
 
   private setSideColor(side: number, value: ColorInput | undefined): void {
-    const color = value == null ? undefined : RGBA.clone(parseColor(value))
-    if (color === undefined && this._sideOverrides?.colors[side] === undefined) return
-    this.publishSides((sides) => (sides.colors[side] = color))
+    if (this.isFreed()) return
+    const parsed = value == null ? undefined : parseColor(value)
+    const previous = this._sideOverrides?.colors[side]
+    if (parsed === undefined ? previous === undefined : parsed.equals(previous)) return
+    this.publishSides((sides) => (sides.colors[side] = parsed && RGBA.clone(parsed)))
   }
 
   /** One native call per change; the overrides go away when the last one clears. */
   private publishSides(change: (sides: SideOverrides) => void): void {
-    if (this.isFreed()) return
     const current = this._sideOverrides
     const next: SideOverrides = current
       ? { styles: [...current.styles], colors: [...current.colors] }
@@ -375,18 +377,21 @@ export class BoxRenderable extends Renderable {
 
   private applySideOptions(options: BoxOptions): void {
     for (let side = LEFT; side <= TOP; side++) {
-      const style = options[SIDE_STYLE_OPTIONS[side]]
-      const color = options[SIDE_COLOR_OPTIONS[side]]
-      if (style !== undefined || color != null) {
-        this.publishSides((sides) => {
-          for (let index = LEFT; index <= TOP; index++) {
-            sides.styles[index] = parseSideStyle(options[SIDE_STYLE_OPTIONS[index]])
-            const input = options[SIDE_COLOR_OPTIONS[index]]
-            sides.colors[index] = input == null ? undefined : RGBA.clone(parseColor(input))
-          }
-        })
-        return
+      if (options[SIDE_STYLE_OPTIONS[side]] == null && options[SIDE_COLOR_OPTIONS[side]] == null) continue
+      const styles: (BorderStyle | undefined)[] = [undefined, undefined, undefined, undefined]
+      const colors: (RGBA | undefined)[] = [undefined, undefined, undefined, undefined]
+      for (let index = LEFT; index <= TOP; index++) {
+        styles[index] = parseSideStyle(options[SIDE_STYLE_OPTIONS[index]])
+        const input = options[SIDE_COLOR_OPTIONS[index]]
+        colors[index] = input == null ? undefined : RGBA.clone(parseColor(input))
       }
+      const next: SideOverrides = { styles, colors }
+      if (!isEmpty(next)) {
+        this._ctx.nativeScene.setBoxSides(this, next)
+        this._sideOverrides = next
+        this.requestRender()
+      }
+      return
     }
   }
 

@@ -408,8 +408,11 @@ describe("BoxRenderable - per-side borders", () => {
     const expected = captureFrame()
     const leftColor = getCellForeground(0, 1)
     fromOptions.destroy()
-    // A destroyed box ignores the write, as its other paint setters do.
-    fromOptions.borderTopStyle = "single"
+    // A destroyed box ignores writes without parsing or warning.
+    warnSpy.mockClear()
+    fromOptions.borderTopStyle = Symbol() as unknown as BorderStyle
+    fromOptions.borderTopColor = NaN as unknown as string
+    expect(warnSpy).not.toHaveBeenCalled()
     const fromSetters = addBox()
     Object.assign(fromSetters, options)
     await renderOnce()
@@ -429,9 +432,13 @@ describe("BoxRenderable - per-side borders", () => {
     plain.borderBottomColor = "#ff0000"
     plain.borderRightStyle = "heavy"
     expect(plain.border).toBe(false)
-    // Color reads are copies, as borderColor's are.
+    // Color reads and RGBA inputs are copied, as borderColor's are.
     plain.borderBottomColor!.r = 0
     expect(plain.borderBottomColor!.toInts()).toEqual(red)
+    const input = RGBA.fromHex("#00ff00")
+    plain.borderTopColor = input
+    input.g = 0
+    expect(plain.borderTopColor!.toInts()).toEqual(green)
   })
 
   test("focus colors every side and blur restores the overrides; titles take their side's color", async () => {
@@ -476,9 +483,11 @@ describe("BoxRenderable - per-side borders", () => {
       rightT: "+",
       cross: "+",
     }
-    const box = addBox({ customBorderChars: custom, borderTopStyle: "double" })
+    const box = addBox({ customBorderChars: custom, borderTopStyle: "double", borderTopColor: "#ff0000" })
     await renderOnce()
     expect(captureFrame().split("\n")[0].slice(0, 8)).toBe("+------+")
+    expect(line("Top")[1]).toEqual(red)
+    expect(line("Left")[1]).toEqual(gray)
     // Double meets heavy: Unicode has no mixed corner, so the top side's own corner.
     box.borderStyle = "heavy"
     await renderOnce()
@@ -518,24 +527,37 @@ describe("BoxRenderable - per-side borders", () => {
 
   test("boxes without overrides make no side call and hold no override record", () => {
     const calls = spyOn(testRenderer.nativeScene, "setBoxSides")
-    const box = addBox({ borderTopStyle: undefined, borderTopColor: undefined })
+    const renders = spyOn(testRenderer, "requestRender")
+    const box = addBox({
+      borderTopStyle: null as unknown as BorderStyle,
+      borderBottomStyle: "dotted" as BorderStyle,
+      borderTopColor: undefined,
+    })
     box.borderLeftStyle = undefined
     box.borderLeftColor = undefined
     expect(calls).not.toHaveBeenCalled()
     expect(Object.keys(box)).not.toContain("_sideOverrides")
+    renders.mockClear()
     box.borderLeftColor = "#ff0000"
-    box.borderLeftColor = undefined
+    box.borderLeftColor = RGBA.fromHex("#ff0000")
+    expect(calls).toHaveBeenCalledTimes(1)
+    expect(renders).toHaveBeenCalledTimes(1)
+    box.borderLeftColor = null as unknown as undefined
     expect(calls).toHaveBeenCalledTimes(2)
     expect(box.borderLeftColor).toBeUndefined()
     // Clearing the last override drops the record again.
     expect((box as unknown as { _sideOverrides?: unknown })._sideOverrides).toBeUndefined()
     calls.mockRestore()
+    renders.mockRestore()
   })
 
   test("an invalid side style warns and leaves the side on borderStyle", () => {
     const box = addBox({ borderTopStyle: "dotted" as BorderStyle })
     expect(box.borderTopStyle).toBeUndefined()
-    expect(warnSpy).toHaveBeenCalled()
+    box.borderTopStyle = "double"
+    box.borderTopStyle = Symbol("bad") as unknown as BorderStyle
+    expect(box.borderTopStyle).toBeUndefined()
+    expect(warnSpy).toHaveBeenCalledTimes(2)
   })
 
   // Rust's View draws the same frames (tests/widgets.rs).

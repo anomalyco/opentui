@@ -408,7 +408,7 @@ export class NativeScene {
     this.driver.renderLib.sceneSetBoxDetails(this.driver.context, renderable._getSceneHandle(this), details)
   }
 
-  /** Only boxes with overrides call this, so boxes without them cost nothing more (D122). */
+  /** Only boxes with overrides call this, so boxes without them cost nothing more. */
   setBoxSides(renderable: Renderable, sides: NativeSceneBoxSides): void {
     this.flushStaged()
     this.driver.renderLib.sceneSetBoxSides(this.driver.context, renderable._getSceneHandle(this), sides)
