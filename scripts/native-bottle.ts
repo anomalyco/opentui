@@ -308,6 +308,12 @@ function stageBottle(root: string, zigVersion: string, inputsRoot: string): void
     for (const file of listFiles(symbolRoot)) {
       sources.push([`symbols/${library.symbols}/${file}`, absolute(symbolRoot, file)])
     }
+    const videoSymbolRoot = join(nativeRoot, "symbols", `video-${library.symbols}`)
+    if (existsSync(join(videoSymbolRoot, "manifest.json"))) {
+      for (const file of listFiles(videoSymbolRoot)) {
+        sources.push([`symbols/video-${library.symbols}/${file}`, absolute(videoSymbolRoot, file)])
+      }
+    }
   }
   writeBottle(root, FULL_BOTTLE, sources, zigVersion, inputsRoot)
 }

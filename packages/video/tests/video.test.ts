@@ -50,10 +50,37 @@ describe("@opentui/video", () => {
     }
   })
 
-  test("rejects missing and non-library video decoder paths", () => {
+  test("rejects missing, non-library, env-var, and OTUI_ASSET_ROOT errors", async () => {
     const missing = resolve(ROOT, "packages/video/missing-libopentui-video.so")
     expect(() => loadVideoDecoder("")).toThrow("empty")
     expect(() => loadVideoDecoder(missing)).toThrow("does not exist")
     expect(() => loadVideoDecoder(fileURLToPath(import.meta.url))).toThrow()
+
+    const prevEnv = process.env.OPENTUI_VIDEO_LIB_PATH
+    const prevRoot = process.env.OTUI_ASSET_ROOT
+    const prevLibc = process.env.OPENTUI_LIBC
+    try {
+      process.env.OPENTUI_LIBC = "bogus"
+      expect(await resolveVideoLibraryPath(missing)).toBe(missing)
+      delete process.env.OPENTUI_LIBC
+
+      process.env.OPENTUI_VIDEO_LIB_PATH = missing
+      delete process.env.OTUI_ASSET_ROOT
+      await expect(enableVideo()).rejects.toThrow("OPENTUI_VIDEO_LIB_PATH")
+
+      delete process.env.OPENTUI_VIDEO_LIB_PATH
+      process.env.OTUI_ASSET_ROOT = "relative/path"
+      await expect(resolveVideoLibraryPath()).rejects.toThrow("absolute directory")
+
+      process.env.OTUI_ASSET_ROOT = resolve(ROOT, "packages/video/tests")
+      await expect(resolveVideoLibraryPath()).rejects.toThrow("Missing OpenTUI asset")
+    } finally {
+      if (prevEnv === undefined) delete process.env.OPENTUI_VIDEO_LIB_PATH
+      else process.env.OPENTUI_VIDEO_LIB_PATH = prevEnv
+      if (prevRoot === undefined) delete process.env.OTUI_ASSET_ROOT
+      else process.env.OTUI_ASSET_ROOT = prevRoot
+      if (prevLibc === undefined) delete process.env.OPENTUI_LIBC
+      else process.env.OPENTUI_LIBC = prevLibc
+    }
   })
 })

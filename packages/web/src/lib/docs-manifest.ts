@@ -568,6 +568,7 @@ export const DOC_MANIFEST = {
   }),
   "components/video": page("components", 19, "Video", "component-reference", {
     group: "Graphics and media",
+    packages: ["@opentui/core", "@opentui/video"],
     availability: BUILT_IN_ALL,
     status: "Built in",
     component: {
@@ -576,7 +577,7 @@ export const DOC_MANIFEST = {
       react: "<video> (built in)",
       solid: "<video> (built in)",
     },
-    searchSymbols: ["VideoRenderable", "Video", "video"],
+    searchSymbols: ["VideoRenderable", "Video", "video", "enableVideo", "resolveVideoLibraryPath"],
     related: ["components/image", "core-concepts/audio"],
   }),
   "components/qr-code": page("components", 20, "QR code", "component-reference", {

@@ -20,6 +20,10 @@ static int library_tls(struct dl_phdr_info *info, size_t size, void *total) {
 
 /* The ABI generator checks every record layout with the C compiler. */
 _Static_assert(sizeof(uintptr_t) == 8, "framebuffer addresses require 64-bit targets");
+_Static_assert(sizeof(otv_info) == 40, "otv_info size mismatch");
+_Static_assert(sizeof(otv_limits) == 16, "otv_limits size mismatch");
+_Static_assert(sizeof(otv_region) == 16, "otv_region size mismatch");
+_Static_assert(sizeof(ot_video_decoder_vtable) == 88, "ot_video_decoder_vtable size mismatch");
 
 #ifdef _WIN32
 #include <windows.h>

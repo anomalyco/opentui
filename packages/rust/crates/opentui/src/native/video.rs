@@ -38,7 +38,8 @@ pub struct VideoState {
 }
 
 /// Loads a shared video decoder library (such as `libopentui-video`) exporting `ot_video_decoder_vtable_get` and
-/// registers it process-wide. Successfully registered libraries stay loaded for the lifetime of the process.
+/// registers it process-wide. `path` must be non-empty UTF-8. Successfully registered libraries stay loaded for the
+/// lifetime of the process.
 pub fn load_video_decoder(path: impl AsRef<Path>) -> Result<()> {
     const OPERATION: &str = "ot_video_load_decoder";
     let invalid = Error::Native { operation: OPERATION, status: Status::InvalidArgument };

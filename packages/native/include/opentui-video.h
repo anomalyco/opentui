@@ -18,10 +18,16 @@ extern "C" {
  * - Every pointer returned by the decoder (otv_decoder, RGBA frame buffer, error strings)
  *   is owned and freed exclusively by the decoder. OpenTUI copies pixels and error text
  *   synchronously during each call.
- * - OpenTUI guarantees decode_frame runs only on the player's video worker thread, and
- *   read_audio runs only while serialized against seek. OpenTUI quiesces the worker before
- *   calling set_output_size, seek, or close. cancel and decoded_frames may be called
- *   concurrently with decode_frame and must be thread-safe.
+ * - open() may be called concurrently from distinct Contexts on different threads. On a
+ *   given decoder instance, decode_frame and stream_error(dec, 0) belong to the video
+ *   stream (worker/owner after quiesce), read_audio and stream_error(dec, 1) belong to
+ *   the audio stream (serialized against seek, may run concurrently with decode_frame),
+ *   and OpenTUI quiesces the worker before calling set_output_size, seek, or close.
+ *   cancel() and decoded_frames() may run concurrently with decode_frame().
+ * - On failure, open() writes a NUL-terminated UTF-8 message into error_out (when
+ *   error_cap > 0) and should leave *out_decoder NULL. otv_info.reserved must be 0.
+ *   decode_frame() must emit nonzero out_serial values (0 is reserved for "no frame").
+ *   read_audio() returns OTV_OK, OTV_EOF (with *out_frames = 0), or OTV_ERROR.
  */
 #define OT_VIDEO_DECODER_ABI_VERSION UINT32_C(1)
 #define OT_VIDEO_DECODER_SYMBOL "ot_video_decoder_vtable_get"

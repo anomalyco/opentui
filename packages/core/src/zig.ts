@@ -6348,6 +6348,9 @@ export class FFIRenderLib {
 
   /** Registers a process-wide native video decoder vtable pointer, or clears it with null. */
   public registerVideoDecoder(vtable: number | bigint | null): void {
+    if (vtable === 0 || vtable === 0n) {
+      throw new RangeError("Pass null (not 0) to clear the registered video decoder")
+    }
     nativeResult(
       "ot_video_register_decoder",
       this.opentui.symbols.ot_video_register_decoder(vtable === null ? null : toPointer(vtable)),
@@ -10539,7 +10542,7 @@ function normalizeVideoDecoderPath(libPath: string): string {
   if (!libPath) {
     throw new Error("OpenTUI video decoder library path must not be empty")
   }
-  return isBunfsPath(libPath) ? libPath.replace("../", "") : resolve(libPath)
+  return isBunfsPath(libPath) ? libPath.replace(/\.\.[/\\]/g, "") : resolve(libPath)
 }
 
 function openVideoDecoder(libPath: string): { normalized: string; vtable: Pointer; owned?: { close(): void } } {
@@ -10593,6 +10596,9 @@ function applyConfiguredVideoDecoder(lib: FFIRenderLib): void {
  * or clears the active decoder when `null`. May be called before or after `setRenderLibPath()`.
  */
 export function registerVideoDecoder(vtable: number | bigint | null): void {
+  if (vtable === 0 || vtable === 0n) {
+    throw new RangeError("Pass null (not 0) to clear the registered video decoder")
+  }
   if (opentuiLib instanceof FFIRenderLib) {
     opentuiLib.registerVideoDecoder(vtable)
   }

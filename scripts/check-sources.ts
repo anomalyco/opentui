@@ -1,7 +1,7 @@
 // Checks copies of build facts and package notices against their owners.
 // Usage: bun scripts/check-sources.ts [<repository root>]
 
-import { readdirSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import process from "node:process"
 import { gunzipSync } from "node:zlib"
@@ -131,11 +131,22 @@ for (const dir of [
 }
 for (const pkg of ["core", "video"] as const) {
   const manifestPath = `packages/${pkg}/package.json`
-  const optional = Object.keys(json(manifestPath).optionalDependencies ?? {})
+  const manifest = json(manifestPath) as { version: string; optionalDependencies?: Record<string, string> }
+  const optionalMap = manifest.optionalDependencies ?? {}
+  const optional = Object.keys(optionalMap)
   const expected = new Set([...npmNames].map((name) => `@opentui/${pkg}-${name}`))
   if (optional.length !== expected.size || !optional.every((name) => expected.has(name))) {
     problems.add(`${manifestPath}: optionalDependencies ${optional.join(", ")}, expected ${[...expected].join(", ")}`)
   }
+  for (const [dep, depVersion] of Object.entries(optionalMap)) {
+    if (depVersion !== manifest.version) {
+      problems.add(`${manifestPath}: ${dep} version ${depVersion}, expected ${manifest.version}`)
+    }
+  }
+}
+for (const forbidden of ["LICENSE-FFMPEG", "FFMPEG-SOURCE.md", "LICENSE-ZLIB"]) {
+  const path = `packages/rust/crates/opentui-sys/${forbidden}`
+  if (existsSync(join(root, path))) problems.add(`${path}: must not exist in MIT-only opentui-sys`)
 }
 
 for (const [name, owner] of Object.entries({

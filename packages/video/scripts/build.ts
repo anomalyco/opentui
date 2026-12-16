@@ -246,7 +246,7 @@ if (buildLib) {
       },
       null,
       2,
-    ) + "\n",
+    ),
   )
 
   copyFileSync(join(rootDir, "README.md"), join(distDir, "README.md"))

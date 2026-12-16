@@ -236,8 +236,61 @@ comptime {
     std.debug.assert(@sizeOf(DecoderVTable) == 88 or @sizeOf(usize) != 8);
 }
 
+const NativeLib = struct {
+    handle: *anyopaque,
+
+    const win32 = if (builtin.os.tag == .windows) struct {
+        extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) i32;
+    } else struct {};
+
+    fn open(path: []const u8) error{ InvalidArgument, LoadFailed }!NativeLib {
+        if (builtin.os.tag == .windows) {
+            const wide = std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, path) catch |err| return switch (err) {
+                error.InvalidUtf8 => error.InvalidArgument,
+                error.OutOfMemory => error.LoadFailed,
+            };
+            defer std.heap.page_allocator.free(wide);
+            if (wide.len > 32767) return error.InvalidArgument;
+            const handle = win32.LoadLibraryW(wide.ptr) orelse return error.LoadFailed;
+            return .{ .handle = handle };
+        }
+        if (builtin.link_libc) {
+            // Use std.c.dlopen directly instead of std.DynLib: Zig 0.17 selects the
+            // non-relocating ElfDynLib on static musl and omits Windows entirely.
+            const path_z = std.heap.page_allocator.dupeSentinel(u8, path, 0) catch return error.LoadFailed;
+            defer std.heap.page_allocator.free(path_z);
+            const handle = std.c.dlopen(path_z.ptr, .{ .NOW = true }) orelse return error.LoadFailed;
+            return .{ .handle = handle };
+        }
+        return error.LoadFailed;
+    }
+
+    fn lookup(self: NativeLib, comptime T: type, symbol: [:0]const u8) ?T {
+        if (builtin.os.tag == .windows) {
+            const addr = win32.GetProcAddress(self.handle, symbol.ptr) orelse return null;
+            return @ptrCast(@alignCast(addr));
+        }
+        if (builtin.link_libc) {
+            // Prevent tail-call optimization: glibc inspects dlsym's caller address.
+            const addr = @call(.never_tail, std.c.dlsym, .{ self.handle, symbol.ptr }) orelse return null;
+            return @ptrCast(@alignCast(addr));
+        }
+        return null;
+    }
+
+    fn close(self: NativeLib) void {
+        if (builtin.os.tag == .windows) {
+            _ = win32.FreeLibrary(self.handle);
+        } else if (builtin.link_libc) {
+            _ = std.c.dlclose(self.handle);
+        }
+    }
+};
+
 const LoadedDecoder = struct {
-    lib: std.DynLib,
+    lib: NativeLib,
     vtable_ptr: usize,
 };
 
@@ -297,14 +350,14 @@ pub fn loadDecoder(path: []const u8) error{ InvalidArgument, UnsupportedVersion,
     if (path.len == 0 or path.len > max_decoder_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null) {
         return error.InvalidArgument;
     }
-    var lib = std.DynLib.open(path) catch return error.LoadFailed;
+    const lib = try NativeLib.open(path);
     const getter = lib.lookup(*const fn () callconv(.c) ?*const anyopaque, "ot_video_decoder_vtable_get") orelse {
         lib.close();
         return error.LoadFailed;
     };
     const raw = getter() orelse {
         lib.close();
-        return error.InvalidArgument;
+        return error.LoadFailed;
     };
     const parsed = parseDecoderVTable(raw) catch |err| {
         lib.close();
@@ -315,7 +368,7 @@ pub fn loadDecoder(path: []const u8) error{ InvalidArgument, UnsupportedVersion,
     defer loaded_mutex.unlock(io);
     var already_pinned = false;
     for (loaded_decoders[0..loaded_count]) |entry| {
-        if (entry.vtable_ptr == ptr) {
+        if (entry.lib.handle == lib.handle and entry.vtable_ptr == ptr) {
             already_pinned = true;
             break;
         }
@@ -336,7 +389,10 @@ pub fn loadDecoder(path: []const u8) error{ InvalidArgument, UnsupportedVersion,
 }
 
 fn cErrorSpan(message: ?[*:0]const u8) []const u8 {
-    return if (message) |ptr| std.mem.span(ptr) else "";
+    const ptr = message orelse return "";
+    var len: usize = 0;
+    while (len < 256 and ptr[len] != 0) : (len += 1) {}
+    return ptr[0..len];
 }
 
 fn validDimensions(width: u32, height: u32, limits: image.Limits) bool {
@@ -483,13 +539,13 @@ pub const Video = struct {
             writeOpenError(error_out, unavailable_error);
             return error.OpenFailed;
         };
+        errdefer if (decoder != null) vtable.close(&decoder);
         if (vtable.open(path_z.ptr, &shim_limits, &decoder, &info, &detail, detail.len) != 0 or decoder == null) {
             writeOpenError(error_out, std.mem.sliceTo(&detail, 0));
             return error.OpenFailed;
         }
-        errdefer vtable.close(&decoder);
-        if (!validDimensions(info.width, info.height, limits)) {
-            writeOpenError(error_out, "video frame size exceeds limits");
+        if (info.reserved != 0 or !validDimensions(info.width, info.height, limits)) {
+            writeOpenError(error_out, if (info.reserved != 0) "invalid video decoder metadata" else "video frame size exceeds limits");
             return error.OpenFailed;
         }
         if (info.has_audio != 0 and (info.audio_sample_rate != audio_sample_rate or info.audio_channels != 2)) {
@@ -546,7 +602,7 @@ pub const Video = struct {
     /// Converts the crop of each frame, or the whole frame, to width x height. Returns
     /// whether the output changed.
     pub fn configureOutput(self: *Video, width: u32, height: u32, cover: bool, crop: ?image.Region) !bool {
-        if (width == 0 or height == 0) return error.InvalidArgument;
+        if (!validDimensions(width, height, .{})) return error.InvalidArgument;
         if (width == self.output_width and height == self.output_height and cover == self.output_cover and
             std.meta.eql(crop, self.output_crop)) return false;
         self.quiesceWorker();
@@ -713,7 +769,10 @@ pub const Video = struct {
         if (serial == request.known_frame_serial or serial == request.known_prepared_serial) return .{};
         const limits: image.Limits = .{};
         const min_stride = std.math.mul(u32, width, 4) catch return .{ .failed = error.DecodeFailed };
-        if (!validDimensions(width, height, limits) or stride < min_stride) return .{ .failed = error.DecodeFailed };
+        const max_stride = min_stride +| 4096;
+        if (!validDimensions(width, height, limits) or stride < min_stride or stride > max_stride) {
+            return .{ .failed = error.DecodeFailed };
+        }
         const required = std.math.mul(usize, stride, height) catch return .{ .failed = error.DecodeFailed };
         const source = pixels.?[0..required];
         const slot = &self.frame_pool[request.slot];
@@ -1255,7 +1314,7 @@ pub const Player = struct {
         const info = self.video.info;
         const source_fps: f64 = if (info.fps_num > 0 and info.fps_den > 0) @as(f64, @floatFromInt(info.fps_num)) / @as(f64, @floatFromInt(info.fps_den)) else 0;
         const fps = if (source_fps > 0) @min(source_fps, @as(f64, @floatFromInt(self.max_fps))) else @as(f64, @floatFromInt(self.max_fps));
-        return @intFromFloat(@max(1, @round(1_000_000 / fps)));
+        return @intFromFloat(std.math.clamp(@round(1_000_000 / fps), 1, @as(f64, @floatFromInt(std.math.maxInt(u32)))));
     }
 
     fn normalize(self: *const Player, time_us: i64) i64 {

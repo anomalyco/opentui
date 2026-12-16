@@ -356,8 +356,24 @@ fn reports_unavailable_without_decoder_and_rejects_bad_paths() {
     assert_eq!(err.status(), Some(Status::VideoFailed));
     assert!(video.last_error().is_some_and(|detail| detail.contains("unavailable")));
     assert_eq!(opentui::load_video_decoder("").unwrap_err().status(), Some(Status::InvalidArgument));
+    assert_eq!(opentui::load_video_decoder("/tmp/a\0b").unwrap_err().status(), Some(Status::InvalidArgument));
     assert_eq!(
         opentui::load_video_decoder("/nonexistent/libopentui-video.so").unwrap_err().status(),
         Some(Status::VideoFailed)
+    );
+    #[repr(C, align(8))]
+    struct BadHeader([u32; 2]);
+    let bad_ver = BadHeader([88, 99]);
+    // SAFETY: aligned 8-byte header with struct_size=88 and unsupported abi_version; native stops at abi_version.
+    assert_eq!(
+        unsafe { opentui::register_video_decoder((&raw const bad_ver).cast()) }.unwrap_err().status(),
+        Some(Status::UnsupportedVersion)
+    );
+    // SAFETY: unaligned non-null pointer; native checks alignment before dereferencing.
+    assert_eq!(
+        unsafe { opentui::register_video_decoder((&raw const bad_ver).cast::<u8>().add(4).cast()) }
+            .unwrap_err()
+            .status(),
+        Some(Status::InvalidArgument)
     );
 }

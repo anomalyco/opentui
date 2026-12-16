@@ -382,7 +382,14 @@ fn ffmpegTargetName(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8
 }
 
 fn resolveFfmpegPrefix(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
-    const target_name = (if (video_enabled) ffmpegTargetName(b, target) else null) orelse return null;
+    if (!video_enabled) return null;
+    const target_name = ffmpegTargetName(b, target) orelse {
+        if (require_video) {
+            std.debug.print("error: -Drequire-video is not supported for target {s}\n", .{target.result.zigTriple(b.allocator) catch "unknown"});
+            std.process.exit(1);
+        }
+        return null;
+    };
     const prefix = b.root.joinString(b.allocator, b.fmt(".cache/ffmpeg/prefix/{s}", .{target_name})) catch @panic("OOM");
     // scripts/build-ffmpeg.ts writes this marker after a complete install. Its
     // revision names the Zig version whose zig cc compiled the objects.

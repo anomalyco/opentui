@@ -78,9 +78,12 @@ describe("VideoRenderable", () => {
   test("reports unavailable with package hint when no decoder is registered", async () => {
     registerVideoDecoder(null)
     try {
+      expect(() => registerVideoDecoder(0)).toThrow(RangeError)
+      expect(() => registerVideoDecoder(0n)).toThrow(RangeError)
       const errors: Error[] = []
       const video = new VideoRenderable(renderer, { source: SILENT, onError: (error) => errors.push(error) })
-      await new Promise((done) => setTimeout(done, 10))
+      renderer.root.add(video)
+      await renderUntil(() => errors.length > 0)
       expect(video.ready).toBe(false)
       expect(errors[0]?.message).toContain("unavailable")
       expect(errors[0]?.message).toContain("@opentui/video")

@@ -172,9 +172,9 @@ function ensureBuildArtifacts(): void {
     throw new Error(`Core native package still ships FFmpeg notices: ${leakedFfmpegNotices.join(", ")}`)
   }
   // C and Rust hosts compile against the header and link the DLL through its import library, opentui.lib.
-  const missingCFiles = (process.platform === "win32" ? ["opentui.h", "opentui.lib"] : ["opentui.h"]).filter(
-    (name) => !existsSync(join(nativePackageDir, name)),
-  )
+  const missingCFiles = (
+    process.platform === "win32" ? ["opentui.h", "opentui-video.h", "opentui.lib"] : ["opentui.h", "opentui-video.h"]
+  ).filter((name) => !existsSync(join(nativePackageDir, name)))
   if (missingCFiles.length > 0) throw new Error(`Native package is missing ${missingCFiles.join(", ")}`)
   const leakedGhosttyFiles = readdirSync(nativePackageDir).filter(
     (name) => name.includes("ghostty-vt") || name.endsWith(".a") || (name.endsWith(".lib") && name !== "opentui.lib"),
@@ -219,6 +219,13 @@ function ensureBuildArtifacts(): void {
     }).stdout.toString("utf8")
     if (/NEEDED.*\[(?:libav|libsw)/.test(dynamic)) {
       throw new Error("Packaged core native ELF links FFmpeg shared libraries")
+    }
+    // Hidden FFmpeg objects are stripped from .dynsym/.symtab; scan rodata strings as well.
+    const binaryText = runCommand("strings", [nativeLibrary], rootDir, "Failed to scan packaged ELF strings", {
+      stdio: "pipe",
+    }).stdout.toString("utf8")
+    if (/(?:src\/lib(?:avcodec|avformat|swscale|swresample)\/|\bFFmpeg\b)/.test(binaryText)) {
+      throw new Error("Packaged core native ELF contains statically linked FFmpeg strings")
     }
   }
 }

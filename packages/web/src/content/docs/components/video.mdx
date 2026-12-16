@@ -19,7 +19,7 @@ skill:
 | Solid           | `<video>` (automatic) |
 | Status          | Built in              |
 
-`@opentui/core` and `libopentui` do not bundle FFmpeg. Install the optional `@opentui/video` package and call `await enableVideo()` (or register a custom decoder with `registerVideoDecoder` / `loadVideoDecoder`, or set `OPENTUI_VIDEO_LIB_PATH`) before opening a source. Without a registered decoder, opening a source leaves `ready` false and calls `onError` with an unavailable message naming `@opentui/video`.
+`@opentui/core` and `libopentui` do not bundle FFmpeg. Install the optional `@opentui/video` package and call `await enableVideo()` (or register a custom decoder with `registerVideoDecoder` / `loadVideoDecoder`, or set `OPENTUI_VIDEO_LIB_PATH` before importing `@opentui/core`) before opening a source. Without a registered decoder, opening a source leaves `ready` false and calls `onError` with an unavailable message naming `@opentui/video`.
 
 ## Renderable API
 

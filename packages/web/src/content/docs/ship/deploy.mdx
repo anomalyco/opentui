@@ -34,7 +34,7 @@ Read [Runtime and platform support](/docs/getting-started/runtime-support) befor
 
 The default native library (`libopentui` in `@opentui/core-<platform>`) does not include FFmpeg and is licensed under MIT. A `bun build --compile` executable that does not import `@opentui/video` embeds no FFmpeg code.
 
-FFmpeg video decoding ships separately as `@opentui/video` (and its `@opentui/video-<platform>` packages, licensed `MIT AND LGPL-2.1-or-later`). When you distribute `libopentui-video`, include `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, and `LICENSE-ZLIB` with your release.
+FFmpeg video decoding ships separately as `@opentui/video` (and its `@opentui/video-<platform>` packages, licensed `MIT AND LGPL-2.1-or-later`). When you distribute `libopentui-video`, include `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-ZLIB`, and the package's bundled runtime `LICENSE-*` files (`LICENSE-ZIG`, `LICENSE-MINGW-W64`, `LICENSE-GDTOA`) with your release.
 
 To keep `libopentui-video` outside a compiled Bun executable (for example, as a replaceable sidecar), pass `--external '@opentui/video-*'` to `bun build --compile`, ship the shared library beside the executable, and point `OPENTUI_VIDEO_LIB_PATH` or `enableVideo(path)` at it. Users can also override the core library with `OPENTUI_LIB_PATH` or `setRenderLibPath(path)` (and skip compiling `libopentui-video` in a checkout with `zig build -Dvideo=false -Doptimize=ReleaseFast`).
 

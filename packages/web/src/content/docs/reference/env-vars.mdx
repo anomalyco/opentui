@@ -97,13 +97,13 @@ dump by itself.
 
 ## Build-time and startup values
 
-| Variable                       | Type     | Default      | Required timing                            | Purpose                             |
-| ------------------------------ | -------- | ------------ | ------------------------------------------ | ----------------------------------- |
-| `OPENTUI_LIBC`                 | `string` | unset, glibc | Before the first Core import               | Select `glibc` or `musl` on Linux   |
-| `OPENTUI_LIB_PATH`             | `string` | `""`         | Before the first Core import               | Load the native library from a file |
+| Variable                       | Type     | Default      | Required timing                               | Purpose                                            |
+| ------------------------------ | -------- | ------------ | --------------------------------------------- | -------------------------------------------------- |
+| `OPENTUI_LIBC`                 | `string` | unset, glibc | Before the first Core import                  | Select `glibc` or `musl` on Linux                  |
+| `OPENTUI_LIB_PATH`             | `string` | `""`         | Before the first Core import                  | Load the native library from a file                |
 | `OPENTUI_VIDEO_LIB_PATH`       | `string` | `""`         | Before the first Core import or `enableVideo` | Load an optional video decoder library from a file |
-| `OTUI_ASSET_ROOT`              | `string` | `""`         | Before bundled Core code executes          | Relocate OpenTUI runtime assets     |
-| `OTUI_TREE_SITTER_WORKER_PATH` | `string` | `""`         | Before the first Tree-sitter worker starts | Override the parser worker entry    |
+| `OTUI_ASSET_ROOT`              | `string` | `""`         | Before bundled Core code executes             | Relocate OpenTUI runtime assets                    |
+| `OTUI_TREE_SITTER_WORKER_PATH` | `string` | `""`         | Before the first Tree-sitter worker starts    | Override the parser worker entry                   |
 
 ### `OPENTUI_LIBC`
 

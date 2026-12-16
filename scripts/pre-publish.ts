@@ -123,8 +123,13 @@ async function validatePackage(config: ReleasePackage): Promise<void> {
     const mismatches: VersionMismatch[] = []
     const prefix = `${config.name}-`
 
+    const nativeDeps = Object.keys(distPackageJson.optionalDependencies ?? {}).filter((x) => x.startsWith(prefix))
+    if (nativeDeps.length === 0) {
+      console.error(`ERROR: ${config.name} dist/package.json is missing ${prefix}* optionalDependencies`)
+      process.exit(1)
+    }
     if (distPackageJson.optionalDependencies) {
-      for (const depName of Object.keys(distPackageJson.optionalDependencies).filter((x) => x.startsWith(prefix))) {
+      for (const depName of nativeDeps) {
         const nativeDir = join(config.rootDir, "node_modules", depName)
         if (!existsSync(nativeDir)) {
           console.error(`ERROR: Native package directory not found: ${nativeDir}`)

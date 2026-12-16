@@ -18,15 +18,15 @@ caches the static libraries under `packages/native/.cache/ffmpeg`. Run `bun scri
 `packages/native` to build every release target. One build runs at a time; a lock left by a killed build must be
 removed by hand, as the error says.
 
-Targets that FFmpeg does not support compile video as unavailable. A supported target whose prefix is missing also
-builds without video, with a warning; `-Drequire-video` makes it an error. Release builds (`build.ts --all`) and CI
-native tests pass it.
+Targets that FFmpeg does not support build `libopentui` without `libopentui-video`. A supported target whose prefix
+is missing also skips `libopentui-video`, with a warning; `-Drequire-video` makes a missing prefix or unsupported
+target an error. Release builds (`build.ts --all`) and CI native tests pass it.
 
 FFmpeg's configure and make need a POSIX host, so Windows hosts do not build FFmpeg. Cross-build the prefix on Linux or
 macOS with `bun scripts/build-ffmpeg.ts --target=x86_64-windows` and copy
 `.cache/ffmpeg/prefix/x86_64-windows` to the same place on the Windows host, or download the
-`ffmpeg-x86_64-windows` artifact of a Build Core CI run. Without it, Windows builds have no video and native video
-tests fail.
+`ffmpeg-x86_64-windows` artifact of a Build Core CI run. Without it, Windows builds skip `opentui-video.dll` and
+FFmpeg-backed native and Rust video tests are skipped.
 
 The FFmpeg source is unmodified; OpenTUI integrates it only through `src/video-shim.c` and the public vtable header
 `include/opentui-video.h`. `libopentui` itself contains no FFmpeg code. The OpenTUI source, the build script, and the

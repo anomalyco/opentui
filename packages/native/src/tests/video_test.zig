@@ -830,6 +830,7 @@ test "video paused seek decodes its frame before the next paint" {
 }
 
 fn openGop() !*video.Video {
+    try video_decoder.requireFfmpeg();
     var detail: [256]u8 = undefined;
     const value = try video.Video.open(testing.allocator, gop_asset, true, &detail);
     errdefer value.deinit();
@@ -1370,9 +1371,11 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
     try testing.expectError(error.InvalidArgument, video.loadDecoder("a\x00b"));
     try testing.expectError(error.LoadFailed, video.loadDecoder("/nonexistent/libopentui-video.so"));
 
-    // Unaligned, short, wrong-version, and wrong-size headers are rejected.
+    // Unaligned (including 4-byte offset on 64-bit), short, wrong-version, and wrong-size headers are rejected.
     var unaligned: [128]u8 align(8) = @splat(0);
-    try testing.expectError(error.InvalidArgument, video.registerDecoder(@ptrCast(&unaligned[1])));
+    for ([_]usize{ 1, 4 }) |offset| {
+        try testing.expectError(error.InvalidArgument, video.registerDecoder(@ptrCast(&unaligned[offset])));
+    }
     for ([_]struct { size: u32, ver: u32, err: anyerror }{
         .{ .size = 0, .ver = video.decoder_abi_version, .err = error.InvalidArgument },
         .{ .size = 4, .ver = video.decoder_abi_version, .err = error.InvalidArgument },
@@ -1401,14 +1404,15 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
             out_info.* = .{
                 .duration_us = 1_000_000,
                 .width = if (mode == 1) 0 else 4,
-                .height = 4,
+                .height = if (mode == 5) 0 else 4,
                 .fps_num = 24,
                 .fps_den = 1,
                 .has_audio = 1,
                 .audio_sample_rate = if (mode == 2) 44_100 else video.audio_sample_rate,
-                .audio_channels = 2,
+                .audio_channels = if (mode == 6) 1 else 2,
+                .reserved = if (mode == 7) 1 else 0,
             };
-            return 0;
+            return if (mode == 8) -1 else 0;
         }
         fn close(dec: *?*video.Decoder) callconv(.c) void {
             if (dec.* != null) {
@@ -1425,9 +1429,9 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
         }
         fn decodeFrame(_: *video.Decoder, pts: i64, out_rgba: *?[*]const u8, w: *u32, h: *u32, s: *u32, p: *i64, ser: *u64) callconv(.c) i32 {
             out_rgba.* = &pixels;
-            w.* = 4;
+            w.* = if (mode == 9) 0 else 4;
             h.* = 4;
-            s.* = if (mode == 3) 8 else 16;
+            s.* = if (mode == 3) 8 else if (mode == 10) std.math.maxInt(u32) else 16;
             p.* = pts;
             ser.* = serial;
             serial += 1;
@@ -1462,21 +1466,22 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
         .cancel = Fake.cancel,
     };
 
-    // Every single NULL callback slot is rejected without touching the active decoder.
+    try video.registerDecoder(&valid);
+
+    // Every single NULL callback slot is rejected while leaving the active decoder installed.
     var slot: usize = 8;
     while (slot < @sizeOf(video.DecoderVTable)) : (slot += @sizeOf(usize)) {
         var copy: video.DecoderVTable = valid;
         @memset(std.mem.asBytes(&copy)[slot .. slot + @sizeOf(usize)], 0);
         try testing.expectError(error.InvalidArgument, video.registerDecoder(&copy));
+        try testing.expect(video.activeDecoder() != null);
     }
 
-    try video.registerDecoder(&valid);
-
-    // Invalid info dims and audio rate are rejected and closed cleanly.
-    Fake.mode = 1;
-    try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, "fake://1", true, &detail));
-    Fake.mode = 2;
-    try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, "fake://2", true, &detail));
+    // Invalid metadata and nonzero open returning a non-null decoder are rejected and closed cleanly.
+    for ([_]u8{ 1, 2, 5, 6, 7, 8 }) |bad_mode| {
+        Fake.mode = bad_mode;
+        try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, "fake://bad", true, &detail));
+    }
 
     // Valid fake decoder opens, decodes a frame, passes crop by pointer, rejects bad stride/audio count,
     // and continues cleanly after the global decoder is cleared.
@@ -1489,10 +1494,12 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
     try testing.expectEqual(@as(u32, 2), Fake.last_crop.top);
     try testing.expect(try player.update(0));
     try testing.expectEqual(@as(u32, 1), player.getState().has_frame);
-    Fake.mode = 3;
-    try player.seek(100_000);
-    try testing.expectError(error.DecodeFailed, player.update(100_000));
-    try testing.expectEqualStrings("", player.lastError());
+    for ([_]u8{ 3, 9, 10 }) |bad_frame| {
+        Fake.mode = bad_frame;
+        try player.seek(100_000);
+        try testing.expectError(error.DecodeFailed, player.update(100_000));
+        try testing.expectEqualStrings("", player.lastError());
+    }
     Fake.mode = 4;
     var pcm: [8]f32 = @splat(0);
     try testing.expectError(error.DecodeFailed, player.readAudio(&pcm, 4));

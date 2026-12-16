@@ -13,6 +13,24 @@ const VIDEO_FILE_NAMES = {
   win32: "opentui-video.dll",
 } as const
 
+export function normalizeVideoPath(value: string): string {
+  if (value.includes("$bunfs") || /^B:[\\/]~BUN/i.test(value)) {
+    return value.replace(/\.\.[/\\]/g, "")
+  }
+  return resolve(value)
+}
+
+export function resolveExplicitVideoPath(explicitPath?: string): { path: string; fromEnv: boolean } | undefined {
+  if (explicitPath !== undefined) {
+    if (!explicitPath) throw new Error("OpenTUI video decoder library path must not be empty")
+    return { path: normalizeVideoPath(explicitPath), fromEnv: false }
+  }
+  if (process.env.OPENTUI_VIDEO_LIB_PATH) {
+    return { path: normalizeVideoPath(process.env.OPENTUI_VIDEO_LIB_PATH), fromEnv: true }
+  }
+  return undefined
+}
+
 export function getVideoAssetDescriptor(): VideoAssetDescriptor {
   const { platform, arch } = process
   if (!Object.hasOwn(VIDEO_FILE_NAMES, platform) || (arch !== "arm64" && arch !== "x64")) {
@@ -28,24 +46,19 @@ export function getVideoAssetDescriptor(): VideoAssetDescriptor {
   return { key: `${packageName}/${fileName}`, packageName, fileName }
 }
 
-export function resolveConfiguredVideoPath(assetKey: string, explicitPath?: string): string | undefined {
-  if (explicitPath !== undefined) {
-    if (!explicitPath) throw new Error("OpenTUI video decoder library path must not be empty")
-    return explicitPath.includes("$bunfs") || /^B:[\\/]~BUN/i.test(explicitPath)
-      ? explicitPath.replace("../", "")
-      : resolve(explicitPath)
-  }
-  if (process.env.OPENTUI_VIDEO_LIB_PATH) {
-    return resolve(process.env.OPENTUI_VIDEO_LIB_PATH)
-  }
+export function resolveVideoAssetRootPath(assetKey: string): string | undefined {
   const root = process.env.OTUI_ASSET_ROOT
   if (!root) return undefined
   if (!isAbsolute(root)) {
-    throw new Error(`OTUI_ASSET_ROOT must be an absolute path, got ${JSON.stringify(root)}`)
+    throw new Error(`OTUI_ASSET_ROOT must be an absolute directory, got ${JSON.stringify(root)}`)
   }
   const candidate = join(root, ...assetKey.split("/"))
+  let isFile = false
   try {
-    if (statSync(candidate).isFile()) return candidate
+    isFile = statSync(candidate).isFile()
   } catch {}
-  return undefined
+  if (!isFile) {
+    throw new Error(`Missing OpenTUI asset ${JSON.stringify(assetKey)} at ${JSON.stringify(candidate)}`)
+  }
+  return candidate
 }
