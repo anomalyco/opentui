@@ -3256,9 +3256,11 @@ pub const Scene = struct {
         if (node.control.editor.mouse_pointer < std.meta.tags(@import("terminal.zig").MousePointerStyle).len) cli.terminal.setMousePointerStyle(@fromBackingInt(@intCast(node.control.editor.mouse_pointer)));
         if (!node.control.editor.show_cursor) return self.releaseEditorCursor(cli);
         const cursor = node.editor.?.view.getVisualCursor();
+        // At the end of a full wrapped row the insertion point is one cell past the last glyph.
+        const cursor_col = @min(cursor.visual_col, cellSize(layout.width) - 1);
         // Terminal keeps zero-based row/column in u16 alongside its public position.
         const position_max = @as(f64, std.math.maxInt(u16)) + 1;
-        const cursor_x = std.math.clamp(layout.screenX + @as(f64, @floatFromInt(cursor.visual_col)) + 1, 1, position_max);
+        const cursor_x = std.math.clamp(layout.screenX + @as(f64, @floatFromInt(cursor_col)) + 1, 1, position_max);
         const cursor_y = std.math.clamp(layout.screenY + @as(f64, @floatFromInt(cursor.visual_row)) + 1, 1, position_max);
         cli.terminal.setCursorPosition(@intFromFloat(cursor_x), @intFromFloat(cursor_y), true);
         // Styles 0 to 3 are the enum's order; sceneSetEditorOptions rejects others.

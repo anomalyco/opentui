@@ -202,6 +202,29 @@ test "Scene editor clamps cursor coordinates to terminal storage" {
     }
 }
 
+// The cursor is the view's cursor, kept on the editor's last column when a row fills or a glyph is wider than it.
+test "Scene editor cursor stays on the editor's columns" {
+    const owner = try context.Context.init(testing.allocator, testing.io, .{});
+    defer owner.deinit() catch unreachable;
+    const fixture = try setup(owner, 1, 3);
+    const view = (try owner.raw().getEditorView(fixture.view)).view;
+    try owner.sceneSetFocus(fixture.node, true);
+    inline for (.{ .char, .word, .none }) |mode| for (1..5) |width| for ([_][]const u8{ "x", "\u{754c}" }) |glyph| {
+        try dimensions(owner, fixture.node, @floatFromInt(width), 3);
+        view.setWrapMode(mode);
+        try owner.editSetText(fixture.edit, "", false);
+        for (0..width + 1) |_| {
+            try owner.editInsertText(fixture.edit, glyph);
+            try repaint(owner, fixture.session, background, true, 0);
+            const at = view.getVisualCursor();
+            const last: u32 = @intCast(width - 1);
+            const cursor = try owner.sceneGetCursorState(fixture.session);
+            try testing.expect(cursor.visible);
+            try testing.expectEqual([2]u32{ @min(at.visual_col, last) + 1, at.visual_row + 1 }, [2]u32{ cursor.x, cursor.y });
+        }
+    };
+}
+
 test "Scene editor checked preparation reports allocation failure and retries without a stale cursor" {
     const owner = try context.Context.init(testing.allocator, testing.io, .{});
     defer owner.deinit() catch unreachable;
