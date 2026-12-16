@@ -1,6 +1,7 @@
 import { test, expect, afterEach, spyOn } from "bun:test"
 import { Writable } from "stream"
 import { setImmediate } from "node:timers/promises"
+import { constants } from "node:os"
 import {
   createCliRenderer as createRenderer,
   CliRenderer,
@@ -2615,5 +2616,31 @@ test("destroy releases resources when the Session output pump throws", async () 
     pump.mockRestore()
     errors.mockRestore()
     renderers.delete(renderer)
+  }
+})
+
+// Leaving raw mode logs every failure but EIO, which a hung-up terminal gives. Node: "setRawMode EIO", Bun: "... errno: 5".
+test("leaving raw mode logs every failure but EIO", async () => {
+  const stdin = createTestStdin()
+  const renderer = await createCliRenderer({ stdin, stdout: createCollectingStdout() })
+  const { setRawMode } = stdin
+  const errors = spyOn(console, "error").mockImplementation(() => {})
+  try {
+    for (const [code, errno] of Object.entries(constants.errno)) {
+      for (const error of [
+        Object.assign(new Error(`setRawMode ${code}`), { code }),
+        new Error(`setRawMode failed with errno: ${errno}`),
+      ]) {
+        stdin.setRawMode = () => {
+          throw error
+        }
+        errors.mockClear()
+        ;(renderer as any).leaveRawMode()
+        expect([code, errors.mock.calls]).toEqual([code, code === "EIO" ? [] : [["Error disabling raw mode:", error]]])
+      }
+    }
+  } finally {
+    stdin.setRawMode = setRawMode
+    errors.mockRestore()
   }
 })
