@@ -149,11 +149,11 @@ pub const ScrollState = struct {
         self.stuck = self.max[axis] <= 1 or self.offset[axis] == self.followEdge(axis);
     }
 
-    /// A REAPPLY target in whole cells, as offsets round: +inf, or a position at or past a positive
+    /// A non-negative REAPPLY target in whole cells: +inf, or a position at or past a positive
     /// max once the node was laid out, is the end, which lands at the new max.
     fn targetOf(self: *const ScrollState, axis: usize, position: f64) f64 {
         const end = position > 0 and position >= self.max[axis] and self.extent[axis] > 0;
-        return if (end) std.math.inf(f64) else @floor(position + 0.5);
+        return if (end) std.math.inf(f64) else @max(0, @floor(position + 0.5));
     }
 
     /// The viewport size along an axis without its padding.
@@ -1485,13 +1485,15 @@ pub const Scene = struct {
         try checkWritable(value);
         if (!reapply or state.request_frame <= self.finished_frame) state.target = @splat(null);
         state.reveal = null;
-        var positions: [2]f64 = undefined;
+        var positions: [2]?f64 = @splat(null);
         for (0..2) |axis| {
+            if (relative[axis] and target[axis] == 0) continue;
             // A relative delta adds to a pending target; the end stands for the last max.
             const pending = state.target[axis] orelse state.offset[axis];
             const base = if (pending == std.math.inf(f64)) state.max[axis] else pending;
-            positions[axis] = if (relative[axis]) base + target[axis] else target[axis];
-            if (reapply and !(relative[axis] and target[axis] == 0)) state.target[axis] = state.targetOf(axis, positions[axis]);
+            const position = if (relative[axis]) base + target[axis] else target[axis];
+            positions[axis] = position;
+            if (reapply) state.target[axis] = state.targetOf(axis, position);
             // A scroll to the end ends a held anchor, so the view reaches the end.
             if (state.target[axis] == std.math.inf(f64)) state.anchor = null;
         }
@@ -1519,7 +1521,10 @@ pub const Scene = struct {
                 const reveal: ScrollState.Reveal = .{ .node = target.?.scene_node.?.handle, .alignment = alignment, .inset = @floatFromInt(inset) };
                 state.target = @splat(null);
                 state.reveal = reveal;
-                if (placed_node) self.aim(value, state.revealOffsets(reveal, bounds.?)) else state.request_frame = self.nextFrame();
+                if (placed_node) {
+                    const positions = state.revealOffsets(reveal, bounds.?);
+                    self.aim(value, .{ positions[0], positions[1] });
+                } else state.request_frame = self.nextFrame();
             },
             api.OT_SCENE_SCROLL_REQUEST_ANCHOR => state.anchor = if (bounds) |at| .{
                 .node = target.?.scene_node.?.handle,
@@ -1533,15 +1538,16 @@ pub const Scene = struct {
         }
     }
 
-    /// Scrolls to a request's positions now and stamps it for the next frame's solves. A request
+    /// Scrolls a request's set axes now and stamps it for the next frame's solves. A request
     /// that the view reached and that left it stuck, at its follow edge or in a noise range, is
     /// the sticky rule's: it keeps no target on the follow axis.
-    fn aim(self: *Scene, value: *native.NativeRenderable, positions: [2]f64) void {
+    fn aim(self: *Scene, value: *native.NativeRenderable, positions: [2]?f64) void {
         const state = value.scene_node.?.scroll.?;
         state.request_frame = self.nextFrame();
         self.moveTo(value, positions);
         const axis = state.followAxis() orelse return;
-        if (!state.stuck or @floor(positions[axis] + 0.5) != state.offset[axis]) return;
+        const at = positions[axis] orelse return;
+        if (!state.stuck or @floor(at + 0.5) != state.offset[axis]) return;
         state.target[axis] = null;
         state.reveal = null;
     }
@@ -1551,14 +1557,17 @@ pub const Scene = struct {
         return if (self.attempt) |active| active.frame_id else self.last_frame_id +| 1;
     }
 
-    /// Moves the offset to `positions` in whole cells within the last solve's limits, recomputes
-    /// stuck, and moves a held anchor's row with the offset.
-    fn moveTo(self: *Scene, value: *native.NativeRenderable, positions: [2]f64) void {
+    /// Moves the set axes to `positions` in whole cells within the last solve's limits, recomputes
+    /// stuck only when the follow axis is set, and moves a held anchor's row with the offset.
+    fn moveTo(self: *Scene, value: *native.NativeRenderable, positions: [2]?f64) void {
         const node = value.scene_node.?;
         const state = node.scroll.?;
         const before = .{ state.offset, state.stuck };
-        for (0..2) |axis| state.offset[axis] = std.math.clamp(@floor(positions[axis] + 0.5), 0, state.max[axis]);
-        state.restick();
+        for (0..2) |axis| {
+            const position = positions[axis] orelse continue;
+            state.offset[axis] = std.math.clamp(@floor(position + 0.5), 0, state.max[axis]);
+            if (state.followAxis() == axis) state.restick();
+        }
         if (state.anchor) |*anchor| if (anchor.row) |*row| {
             for (0..2) |axis| row[axis] += before[0][axis] - state.offset[axis];
         };

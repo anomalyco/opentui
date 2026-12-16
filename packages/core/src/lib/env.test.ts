@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test"
-import { envRegistry, registerEnvVar, env, clearEnvCache } from "./env.js"
+import { envRegistry, registerEnvVar, env, clearEnvCache, type EnvVarConfig } from "./env.js"
 
 // Backup and restore registry to avoid interfering with module-level registrations
 let registryBackup: Record<string, any> = {}
@@ -187,53 +187,16 @@ describe("env registry", () => {
     expect("TEST_IDENTICAL" in env).toBe(true)
   })
 
-  test("should throw when re-registering with different type", () => {
-    registerEnvVar({
-      name: "TEST_DIFFERENT_TYPE",
-      description: "Test for different type",
-      type: "string",
-    })
-
-    expect(() => {
-      registerEnvVar({
-        name: "TEST_DIFFERENT_TYPE",
-        description: "Test for different type",
-        type: "boolean",
-      })
-    }).toThrow("already registered with different configuration")
-  })
-
-  test("should throw when re-registering with different default", () => {
-    registerEnvVar({
-      name: "TEST_DIFFERENT_DEFAULT",
-      description: "Test for different default",
-      type: "string",
-      default: "first",
-    })
-
-    expect(() => {
-      registerEnvVar({
-        name: "TEST_DIFFERENT_DEFAULT",
-        description: "Test for different default",
-        type: "string",
-        default: "second",
-      })
-    }).toThrow("already registered with different configuration")
-  })
-
-  test("should throw when re-registering with different description", () => {
-    registerEnvVar({
-      name: "TEST_DIFFERENT_DESC",
-      description: "First description",
-      type: "string",
-    })
-
-    expect(() => {
-      registerEnvVar({
-        name: "TEST_DIFFERENT_DESC",
-        description: "Second description",
-        type: "string",
-      })
-    }).toThrow("already registered with different configuration")
+  // A re-registration throws exactly when a field that parsing reads differs; the first registration stays.
+  test("re-registering throws only when the parsed configuration differs", () => {
+    const first: EnvVarConfig = { name: "TEST_REREGISTER", description: "first", type: "string", default: "a" }
+    const changes = { description: "second", type: "boolean", default: "b", required: true }
+    registerEnvVar(first)
+    for (const [key, value] of Object.entries(changes)) {
+      const register = () => registerEnvVar({ ...first, [key]: value } as EnvVarConfig)
+      if (key === "description") register()
+      else expect(register).toThrow("already registered with different configuration")
+    }
+    expect(envRegistry.TEST_REREGISTER).toBe(first)
   })
 })

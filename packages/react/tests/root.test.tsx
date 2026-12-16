@@ -133,3 +133,20 @@ test("a suspending transition keeps the previous page visible", async () => {
   await setup.renderOnce()
   expect(setup.captureCharFrame().trim()).toBe("second")
 })
+
+test("handlers see the state the previous key of the same read set", () => {
+  const submits: string[][] = []
+  let state = ""
+  // Registered before the root, as a keymap is: it must see the committed state too.
+  setup.renderer.keyInput.on("keypress", (key) => key.name === "return" && submits.push([state]))
+  function App() {
+    const [value, setValue] = useState("")
+    state = value
+    return <input focused onInput={setValue} onSubmit={(next) => submits.at(-1)!.push(value, next)} />
+  }
+  flushSync(() => root.render(<App />))
+  // Each read of 1..4 characters plus Enter: both handlers see the value Enter submits.
+  for (let n = 1; n <= 4; n++) setup.renderer.stdin.emit("data", Buffer.from("x".repeat(n) + "\r"))
+  expect(submits).toHaveLength(4)
+  expect(submits).toEqual(submits.map(([, , next]) => [next, next, next]))
+})

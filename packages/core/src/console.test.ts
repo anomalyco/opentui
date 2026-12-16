@@ -85,6 +85,20 @@ test("console bounds follow position, size percent and resize", async () => {
   }
 })
 
+// Each encoding of plus and minus (keypad, plus with shift, Kitty forms) resizes the console as the plain key does.
+test("each encoding of plus and minus resizes the console like the plain key", async () => {
+  const { renderer, con } = await openConsole({ sizePercent: 30 }, 20, 40)
+  const step = (key: string) => {
+    const height = con.bounds.height
+    renderer.stdin.emit("data", Buffer.from(key))
+    return con.bounds.height - height
+  }
+  const plainKeys = { "61;2": "+", "43": "+", "43;2": "+", "43:43;2": "+", "57413": "+", "45": "-", "57412": "-" }
+  expect(step("+")).toBeGreaterThan(0)
+  for (const [code, plain] of Object.entries(plainKeys))
+    expect([code, step(`\x1b[${code}u`)]).toEqual([code, step(plain)])
+})
+
 describe("selection and copy", () => {
   test("a drag copies the cells between press and release, in either direction", async () => {
     const { copies, frameRows, select, copy } = await openConsole()
