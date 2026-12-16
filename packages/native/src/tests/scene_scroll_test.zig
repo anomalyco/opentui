@@ -104,7 +104,7 @@ fn measureLayout(case: LayoutCase, gutters: ?[2]f32) !Measured {
         for ([_]u32{ c.OT_EDGE_BOTTOM, c.OT_EDGE_RIGHT }, values) |edge, value| try style(f, box, c.OT_STYLE_VALUE, c.OT_STYLE_VALUE_PADDING, edge, c.OT_UNIT_POINT, value, 0);
         viewport = try create(f, box, c.OT_SCENE_BOX, 4);
         try style(f, viewport.?, c.OT_STYLE_FLOAT, c.OT_STYLE_FLOAT_FLEX_GROW, 0, 0, 1, 0);
-        try style(f, viewport.?, c.OT_STYLE_ENUM, c.OT_STYLE_ENUM_OVERFLOW, 0, 0, c.OT_OVERFLOW_HIDDEN, 0);
+        try style(f, viewport.?, c.OT_STYLE_ENUM, c.OT_STYLE_ENUM_OVERFLOW, 0, 0, c.OT_OVERFLOW_SCROLL, 0);
         for ([_]u32{ c.OT_EDGE_LEFT, c.OT_EDGE_RIGHT }) |edge| try style(f, viewport.?, c.OT_STYLE_VALUE, c.OT_STYLE_VALUE_PADDING, edge, c.OT_UNIT_POINT, case.padding, 0);
         content = try create(f, viewport.?, c.OT_SCENE_BOX, 5);
         try style(f, content, c.OT_STYLE_ENUM, c.OT_STYLE_ENUM_ALIGN_SELF, 0, 0, c.OT_ALIGN_FLEX_START, 0);

@@ -256,7 +256,7 @@ type Calls = {
   drains: number
   exiting: boolean
   runningDrains: number
-  idleCollects: number
+  idleCollects: bigint[]
   busyPolls: number
 }
 
@@ -325,7 +325,7 @@ function modelPostStdout(world: World, link: Link, fd: Fd, calls: Calls, publish
       written = done.ticket.byteCount
     }
     // I12: on fd 1 the driver collects and starts the next copy in one call.
-    if (!wait && maxBytes === 0 && written > 0) calls.idleCollects++
+    if (!wait && maxBytes === 0 && written > 0) calls.idleCollects.push(world.now)
     if (wait || maxBytes === 0) return { written, inFlight: false }
     const ticket = lib.sessionReadOutput(context, session, buffer.subarray(0, Math.min(maxBytes, buffer.length)))
     if (!ticket) return { written, inFlight: false }
@@ -363,7 +363,7 @@ async function simulate(preset: Preset, path: Path, seed: number): Promise<numbe
         : "destroy, exit mid-stream"
       : (["destroy", "exit", "exit mid-stream", "destroy mid-stream"] as const)[draw(4)]!
   const label = `${preset} ${path}${fd ? `/${fd}` : ""} seed ${seed}`
-  const calls: Calls = { posts: 0, drains: 0, exiting: false, runningDrains: 0, idleCollects: 0, busyPolls: 0 }
+  const calls: Calls = { posts: 0, drains: 0, exiting: false, runningDrains: 0, idleCollects: [], busyPolls: 0 }
   console.error = () => {}
   // Fail closed: the real post_stdout would start a thread on this process's fd 1. Only the model may run.
   lib.sessionPostStdout = () => {
@@ -649,7 +649,12 @@ async function simulate(preset: Preset, path: Path, seed: number): Promise<numbe
       expect(calls.posts, label).toBeGreaterThan(0)
       // Exit goes through the writer too (R30): no drain at all.
       expect(calls.drains, label).toBe(0)
-      expect(calls.idleCollects, label).toBe(0)
+      // At the close cap the driver collects a finished copy but starts none, as it drops the queue (#1875).
+      const cap = (driver as unknown as { closeCapNs: bigint | null }).closeCapNs
+      expect(
+        calls.idleCollects.filter((at) => cap === null || at < cap),
+        label,
+      ).toEqual([])
     } else if (writer) expect(calls.posts, label).toBe(1)
     else expect(calls.posts, label).toBe(0)
     world.record(`end ${closed} ${restored}`)

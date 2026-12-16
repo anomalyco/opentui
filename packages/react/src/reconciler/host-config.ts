@@ -165,7 +165,8 @@ export const hostConfig: HostConfig<
   noTimeout: -1,
 
   shouldAttemptEagerTransition() {
-    return true
+    // Forcing synchronous transitions replaces visible content with the Suspense fallback.
+    return false
   },
 
   // Finalize initial children

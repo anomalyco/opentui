@@ -1,0 +1,5 @@
+base 0.9.17
++ @opentui/core: method CliRenderer.setProgramResumeToken(token: string): void
++ @opentui/core: property InputRenderable.keyBindings: InputKeyBinding[] | null | undefined
+- @opentui/solid: type TextareaProps = ComponentProps<TextareaOptions, TextareaRenderable> & { focused?: boolean; onSubmit?: () => void; onContentChange?: (value: string) => void; onCursorChange?: (value: { line: number; visualColumn: number; }) => void; onKeyDown?: (event: KeyEvent) => void; onKeyPress?: (event: KeyEvent) => void; }
++ @opentui/solid: type TextareaProps = ComponentProps<TextareaOptions, TextareaRenderable> & { focused?: boolean; onSubmit?: () => void; onContentChange?: (value: string) => void; onCursorChange?: (value: { line: number; visualColumn: number; }) => void; onKeyDown?: (event: KeyEvent) => void; }
