@@ -609,6 +609,17 @@ test "remote detection - auto mode ignores forwarded terminal identity after SSH
     try testing.expectEqual(utf8.WidthMethod.unicode, term.caps.unicode);
     try testing.expect(!term.caps.notifications);
     try testing.expectEqualStrings("", term.getTerminalName());
+
+    // The explicit notification overrides configure the app, so they apply over SSH, and the disable wins.
+    try term.setHostEnvVar(testing.allocator, "OPENTUI_NOTIFICATION_PROTOCOL", "osc9");
+    try testing.expect(term.caps.notifications);
+    try testing.expectEqual(Terminal.NotificationProtocol.osc9, term.notification_protocol);
+    try testing.expectEqualStrings("", term.getTerminalName());
+
+    try term.setHostEnvVar(testing.allocator, "OPENTUI_NOTIFICATIONS", "0");
+    term.processCapabilityResponse("\x1b]99;i=opentui-notifications:p=?;p=title,body:o=always\x1b\\");
+    try testing.expect(!term.caps.notifications);
+    try testing.expectEqual(Terminal.NotificationProtocol.none, term.notification_protocol);
 }
 
 test "remote detection - TERM and COLORTERM set color depth in every remote mode" {
