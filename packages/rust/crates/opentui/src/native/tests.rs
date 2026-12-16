@@ -1164,6 +1164,9 @@ fn embedded_terminals_scroll_back_and_select() -> Result<()> {
     let capture = composed(&terminal, &buffer)?;
     assert_eq!(capture.cell(2, 0).unwrap().bg, capture.cell(0, 0).unwrap().fg);
     assert!(terminal.set_selection((10, 0), (0, 0)).is_err());
+    // Rows beyond the visible screen reach the scrollback, and rows past the screen stop at its first and last row.
+    terminal.set_selection((1, -100), (1, 100))?;
+    assert_eq!(terminal.selected_text()?, "ne\ntwo\nthree\nfo");
     terminal.clear_selection()?;
     assert_eq!(terminal.selected_text()?, "");
 

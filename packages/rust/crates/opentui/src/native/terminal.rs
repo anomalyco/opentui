@@ -255,18 +255,19 @@ impl EmbeddedTerminal {
         self.command(sys::OT_EMBEDDED_TERMINAL_SET_TRANSPARENT_BACKGROUND, i32::from(transparent))
     }
 
-    /// Selects the text between two cells of the visible screen, both included, in reading order. Selected cells
-    /// draw with their colors swapped.
-    pub fn set_selection(&self, start: (u16, u16), end: (u16, u16)) -> Result<()> {
+    /// Selects the text between two cells, both included, in reading order. Selected cells draw with their colors
+    /// swapped. Rows count from the top of the visible screen and may reach the scrollback beyond it, negative above,
+    /// so a selection keeps an end that scrolled out of view. Rows past the first or last row select on that row.
+    pub fn set_selection(&self, start: (u16, impl Into<i32>), end: (u16, impl Into<i32>)) -> Result<()> {
         let (context, handle) = self.raw();
         check("ot_embedded_terminal_set_selection", unsafe {
             sys::ot_embedded_terminal_set_selection(
                 context,
                 handle,
                 u32::from(start.0),
-                u32::from(start.1),
+                start.1.into(),
                 u32::from(end.0),
-                u32::from(end.1),
+                end.1.into(),
             )
         })
     }

@@ -4264,9 +4264,9 @@ export class FFIRenderLib {
     this.getYogaHost().assertMutable()
     const handle = encodeContextHandle(context, terminal)
     const sx = toSafeFFIU32Length(start.x, "Selection start x")
-    const sy = toSafeFFIU32Length(start.y, "Selection start y")
+    const sy = toFFII32(start.y, "Selection start y")
     const ex = toSafeFFIU32Length(end.x, "Selection end x")
-    const ey = toSafeFFIU32Length(end.y, "Selection end y")
+    const ey = toFFII32(end.y, "Selection end y")
     const pointer = this.nativeContextPointer(context, "ot_embedded_terminal_set_selection")
     nativeResult(
       "ot_embedded_terminal_set_selection",

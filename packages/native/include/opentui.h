@@ -1480,8 +1480,11 @@ ot_status ot_embedded_terminal_resize(ot_context *, const ot_handle *terminal, u
 #define OT_EMBEDDED_TERMINAL_SET_TRANSPARENT_BACKGROUND UINT32_C(3)
 /* argument is a signed row delta for SCROLL, zero otherwise. */
 ot_status ot_embedded_terminal_command(ot_context *, const ot_handle *terminal, uint32_t command, int32_t argument);
+/* Rows count from the top of the visible screen and may reach the scrollback
+ * beyond it, negative above, so a selection keeps an end scrolled out of view.
+ * Rows past the first or last row of the screen select on that row. */
 ot_status ot_embedded_terminal_set_selection(ot_context *, const ot_handle *terminal,
-    uint32_t start_x, uint32_t start_y, uint32_t end_x, uint32_t end_y);
+    uint32_t start_x, int32_t start_y, uint32_t end_x, int32_t end_y);
 /* Selected text and encode calls accept zero capacity to query exact byte counts.
  * Insufficient nonzero capacity preserves output bytes/count and mouse state.
  * No returned buffer includes a terminating NUL. */

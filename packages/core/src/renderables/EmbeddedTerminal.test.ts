@@ -3,9 +3,11 @@ import { createTestRenderer, type TestRendererSetup } from "../testing/test-rend
 import { KeyEvent } from "../lib/KeyHandler.js"
 import { parseKeypress, terminalNamedSingleStrokeKeys } from "../lib/parse.keypress.js"
 import { RGBA } from "../lib/RGBA.js"
+import { ManualClock } from "../testing/manual-clock.js"
 import { resolveRenderLib } from "../zig.js"
 import { nativeSymbols, withStubbedSymbols } from "../tests/native-symbol-stubs.js"
 import { EmbeddedTerminalRenderable } from "./EmbeddedTerminal.js"
+import { TextRenderable } from "./Text.js"
 
 class MissingFramebufferTerminal extends EmbeddedTerminalRenderable {
   protected createFrameBuffer(): void {
@@ -176,6 +178,64 @@ describe("EmbeddedTerminalRenderable", () => {
       expect(setup.captureSpans().lines).not.toEqual(original)
       await setup.mockMouse.release(point.x, point.y)
     }
+  })
+
+  test("a drag held above or below the pane scrolls the history and keeps the pressed text selected", async () => {
+    // Rule: while a drag that started in the pane holds the pointer outside, the history scrolls toward it at 72 rows
+    // a second, and not otherwise; the selection runs from the pressed cell's text to the pointer's row, or the pane's
+    // edge row on the pointer's side.
+    const clock = new ManualClock()
+    const own = await createTestRenderer({ width: 30, height: 8, clock })
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`)
+    const terminal = new EmbeddedTerminalRenderable(own.renderer, { cols: 20, rows: 4, position: "absolute", top: 2 })
+    own.renderer.root.add(terminal)
+    terminal.write(lines.join("\r\n"))
+    const max = lines.length - 4
+    const text = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+      const [s, e] = a.y < b.y || (a.y === b.y && a.x <= b.x) ? [a, b] : [b, a]
+      const rows = lines.slice(s.y, e.y + 1)
+      return rows.map((row, i) => row.slice(i === 0 ? s.x : 0, i === rows.length - 1 ? e.x + 1 : undefined)).join("\n")
+    }
+    // The text below the pane is pressed first (row 4): a selection that starts outside never scrolls the history.
+    own.renderer.root.add(new TextRenderable(own.renderer, { content: "below", position: "absolute", top: 6 }))
+    for (const frame of [16, 100])
+      for (const row of [4, 0, 1, 2, 3])
+        for (const _ of [0, 1]) {
+          clock.advance(1000)
+          await own.renderOnce()
+          const anchor = { x: 2, y: max - terminal.getScroll().offset + row }
+          await own.mockMouse.pressDown(2, 2 + row)
+          const [toward, away] = terminal.getScroll().offset === 0 ? [0, 7] : [7, 0]
+          for (const [y, ms] of [
+            [toward, 160],
+            [4, 160],
+            [toward, 1000],
+            [away, 1000],
+            [toward, 1000],
+          ]) {
+            await own.mockMouse.moveTo(2, y)
+            const from = terminal.getScroll().offset
+            const speed = row > 3 || y === 4 ? 0 : y < 2 ? 72 : -72
+            for (let t = frame; t <= ms; t += frame) {
+              clock.advance(frame)
+              await own.renderOnce()
+              const offset = terminal.getScroll().offset
+              expect(Math.abs(offset - Math.max(0, Math.min(max, from + (speed * t) / 1000)))).toBeLessThan(1)
+              const top = max - offset
+              const focus = y < 2 ? { x: 0, y: top } : y > 5 ? { x: 19, y: top + 3 } : { x: 2, y: top + 2 }
+              if (row < 4) expect(terminal.getSelectedText()).toBe(text(anchor, focus))
+              if (speed !== 0 && offset === (speed > 0 ? max : 0)) break
+            }
+          }
+          // A release ends the scroll, even with the pointer outside on the side that could still move.
+          const end = terminal.getScroll().offset
+          await own.mockMouse.moveTo(2, end === 0 ? 0 : 7)
+          await own.mockMouse.release(2, end === 0 ? 0 : 7)
+          clock.advance(frame)
+          await own.renderOnce()
+          expect(terminal.getScroll().offset).toBe(end)
+        }
+    own.renderer.destroy()
   })
 
   test("does not delay word or line selection gestures", async () => {

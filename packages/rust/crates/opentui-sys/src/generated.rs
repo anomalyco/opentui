@@ -5,7 +5,7 @@ use core::ffi::c_void;
 
 /// FNV-1a 64-bit hash of the `opentui.h` these declarations were generated from.
 /// The build script rejects native artifacts whose header has a different hash.
-pub const OPENTUI_HEADER_FNV1A64: u64 = 0xc5a63b9a0c654658;
+pub const OPENTUI_HEADER_FNV1A64: u64 = 0xc9d330cec956176a;
 
 pub type ot_status = i32;
 
@@ -4652,7 +4652,7 @@ unsafe extern "C" {
     pub fn ot_embedded_terminal_write(context: *mut ot_context, terminal: *const ot_handle, bytes: *const u8, byte_count: u32) -> ot_status;
     pub fn ot_embedded_terminal_resize(context: *mut ot_context, terminal: *const ot_handle, cols: u32, rows: u32) -> ot_status;
     pub fn ot_embedded_terminal_command(context: *mut ot_context, terminal: *const ot_handle, command: u32, argument: i32) -> ot_status;
-    pub fn ot_embedded_terminal_set_selection(context: *mut ot_context, terminal: *const ot_handle, start_x: u32, start_y: u32, end_x: u32, end_y: u32) -> ot_status;
+    pub fn ot_embedded_terminal_set_selection(context: *mut ot_context, terminal: *const ot_handle, start_x: u32, start_y: i32, end_x: u32, end_y: i32) -> ot_status;
     pub fn ot_embedded_terminal_get_selected_text(context: *mut ot_context, terminal: *const ot_handle, bytes: *mut u8, capacity: u32, out_count: *mut u32) -> ot_status;
     pub fn ot_embedded_terminal_compose(context: *mut ot_context, terminal: *const ot_handle, target: *const ot_handle, frame: *const ot_scene_frame_request, x: i32, y: i32) -> ot_status;
     pub fn ot_embedded_terminal_cursor_get(context: *mut ot_context, terminal: *const ot_handle, out_cursor: *mut ot_embedded_terminal_cursor) -> ot_status;

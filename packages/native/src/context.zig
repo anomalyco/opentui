@@ -1843,13 +1843,13 @@ pub const Context = struct {
         }
     }
 
-    pub fn embeddedTerminalSetSelection(self: *Context, handle: Handle, start_x: u32, start_y: u32, end_x: u32, end_y: u32) !void {
+    pub fn embeddedTerminalSetSelection(self: *Context, handle: Handle, start_x: u32, start_y: i32, end_x: u32, end_y: i32) !void {
         try self.beginMutation();
         defer self.mutating = false;
         const value = try self.getEmbeddedTerminal(handle);
         if (comptime !@import("ghostty_vt_options").available) return error.Unsupported;
-        if (start_x >= value.cols or end_x >= value.cols or start_y >= value.rows or end_y >= value.rows) return error.InvalidOptions;
-        try value.setSelection(.{ .x = @intCast(start_x), .y = @intCast(start_y) }, .{ .x = @intCast(end_x), .y = @intCast(end_y) });
+        if (start_x >= value.cols or end_x >= value.cols) return error.InvalidOptions;
+        try value.setSelection(.{ .x = @intCast(start_x), .y = start_y }, .{ .x = @intCast(end_x), .y = end_y });
     }
 
     pub fn embeddedTerminalGetSelectedText(self: *Context, handle: Handle, output: []u8) !u32 {
