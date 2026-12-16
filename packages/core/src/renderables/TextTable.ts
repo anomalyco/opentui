@@ -128,7 +128,6 @@ export class TextTableRenderable extends Renderable {
   private _selectionBg: RGBA | undefined
   private _selectionFg: RGBA | undefined
   private _lastLocalSelection: LocalSelectionBounds | null = null
-  private _lastSelection: Selection | null = null
   private _lastSelectionMode: TableSelectionMode | null = null
 
   private _cells: TextTableCellState[][] = []
@@ -415,31 +414,16 @@ export class TextTableRenderable extends Renderable {
 
     const localSelection = convertGlobalToLocalSelection(selection, Math.trunc(this.x), Math.trunc(this.y))
     this._lastLocalSelection = localSelection
+    this._selectionInCells = false
+
     if (!localSelection?.isActive) {
-      this._selectionInCells = false
       this.resetCellSelections()
-      this._lastSelection = null
       this._lastSelectionMode = null
       this._pressedCell = null
       this._pressPinned = false
       this._pressAnchor = null
       this._pressMoved = false
-    } else if (
-      this._selectionInCells &&
-      this._pressMoved &&
-      selection !== null &&
-      selection === this._lastSelection &&
-      selection.isStart &&
-      !selection.isDragging &&
-      localSelection.anchorX === localSelection.focusX &&
-      localSelection.anchorY === localSelection.focusY
-    ) {
-      // Releasing a held multi-click after a width-method change keeps the selection already moved in the cells.
-      this.requestRender()
-      return this.hasSelection()
     } else {
-      this._selectionInCells = false
-      this._lastSelection = selection
       this.applySelectionToCells(localSelection, selection?.isStart ?? false)
     }
 
@@ -1144,53 +1128,38 @@ export class TextTableRenderable extends Renderable {
         this._pressAnchor = null
         this._pressMoved = false
       }
-      // The press pins its cell so a width change moves it with its text; word/line clicks expand inside that cell.
+      // A press selects nothing, or the word or line under a double or triple click, and pins its cell: a width
+      // change moves the pin with its text.
       this._pressedCell = this.getCellAtLocalPosition(localSelection.anchorX, localSelection.anchorY)
       this._pressPinned = this._pressedCell !== null
       if (this._pressedCell) {
         const { rowIdx, colIdx } = this._pressedCell
         const x = localSelection.anchorX - ((this._layout.columnOffsets[colIdx] ?? 0) + 1 + this._cellPaddingX)
         const y = localSelection.anchorY - ((this._layout.rowOffsets[rowIdx] ?? 0) + 1 + this._cellPaddingY)
-        this._cells[rowIdx][colIdx].textBufferView.setLocalSelection(
-          x,
-          y,
-          x,
-          y,
-          this._selectionBg,
-          this._selectionFg,
-          localSelection.behavior,
-        )
+        const view = this._cells[rowIdx][colIdx].textBufferView
+        view.setLocalSelection(x, y, x, y, this._selectionBg, this._selectionFg, localSelection.behavior)
       }
       return
     }
 
-    const forward =
-      localSelection.anchorY < localSelection.focusY ||
-      (localSelection.anchorY === localSelection.focusY && localSelection.anchorX <= localSelection.focusX)
-    const startX = forward ? localSelection.anchorX : localSelection.focusX
-    const startY = forward ? localSelection.anchorY : localSelection.focusY
-    const endX = forward ? localSelection.focusX : localSelection.anchorX
-    const endY = forward ? localSelection.focusY : localSelection.anchorY
+    const minSelY = Math.min(localSelection.anchorY, localSelection.focusY)
+    const maxSelY = Math.max(localSelection.anchorY, localSelection.focusY)
 
-    const firstRow = this.findRowForLocalY(startY)
-    const lastRow = this.findRowForLocalY(endY)
+    const firstRow = this.findRowForLocalY(minSelY)
+    const lastRow = this.findRowForLocalY(maxSelY)
     const selection = this.resolveSelectionResolution(localSelection)
+    const focusCell = this.getCellAtLocalPosition(localSelection.focusX, localSelection.focusY)
     const modeChanged = this._lastSelectionMode !== selection.mode
     this._lastSelectionMode = selection.mode
     const lockToAnchorColumn = selection.mode === "column-locked" && selection.anchorColumn !== null
 
     for (let rowIdx = 0; rowIdx < this._rowCount; rowIdx++) {
-      const rowTop = (this._layout.rowOffsets[rowIdx] ?? 0) + 1
-      const rowBottom = rowTop + (this._layout.rowHeights[rowIdx] ?? 1) - 1
-      if (rowIdx < firstRow || rowIdx > lastRow || endY < rowTop || startY > rowBottom) {
+      if (rowIdx < firstRow || rowIdx > lastRow) {
         this.resetRowSelection(rowIdx)
         continue
       }
 
-      const cellTop = rowTop + this._cellPaddingY
-      const sameRowInside = rowIdx === firstRow && rowIdx === lastRow && startY >= rowTop && endY <= rowBottom
-      const rowMinX = Math.min(startX, endX)
-      const rowMaxX = Math.max(startX, endX)
+      const cellTop = (this._layout.rowOffsets[rowIdx] ?? 0) + 1 + this._cellPaddingY
 
       for (let colIdx = 0; colIdx < this._columnCount; colIdx++) {
         const cell = this._cells[rowIdx]?.[colIdx]
@@ -1199,6 +1168,14 @@ export class TextTableRenderable extends Renderable {
         if (lockToAnchorColumn && colIdx !== selection.anchorColumn) {
           cell.textBufferView.resetLocalSelection()
           continue
+        }
+
+        const cellLeft = (this._layout.columnOffsets[colIdx] ?? 0) + 1 + this._cellPaddingX
+        let coords: CellSelectionCoords = {
+          anchorX: localSelection.anchorX - cellLeft,
+          anchorY: localSelection.anchorY - cellTop,
+          focusX: localSelection.focusX - cellLeft,
+          focusY: localSelection.focusY - cellTop,
         }
 
         const isAnchorCell =
@@ -1211,28 +1188,6 @@ export class TextTableRenderable extends Renderable {
           continue
         }
 
-        const colLeft = (this._layout.columnOffsets[colIdx] ?? 0) + 1
-        const colRight = colLeft + (this._layout.columnWidths[colIdx] ?? 1) - 1
-
-        // Skip cells outside the swept span on endpoint rows so word/line behaviors do not expand a clamped
-        // zero-width endpoint into untouched neighbor cells.
-        const outsideRowSpan = sameRowInside
-          ? rowMinX > colRight || rowMaxX < colLeft
-          : (rowIdx === firstRow && startY >= rowTop && startX > colRight) ||
-            (rowIdx === lastRow && endY <= rowBottom && endX < colLeft)
-        if (!isAnchorCell && outsideRowSpan) {
-          cell.textBufferView.resetLocalSelection()
-          continue
-        }
-
-        const cellLeft = colLeft + this._cellPaddingX
-        let coords: CellSelectionCoords = {
-          anchorX: localSelection.anchorX - cellLeft,
-          anchorY: localSelection.anchorY - cellTop,
-          focusX: localSelection.focusX - cellLeft,
-          focusY: localSelection.focusY - cellTop,
-        }
-
         const forceSet = isAnchorCell && selection.mode !== "single-cell"
 
         if (forceSet) {
@@ -1243,11 +1198,10 @@ export class TextTableRenderable extends Renderable {
         if (isAnchorCell && forceSet && this._pressPinned && this._pressAnchor === null) {
           this._pressAnchor = this.pressOffset(cell.textBufferView)
         }
-        const containsPoint = (x: number, y: number): boolean =>
-          x >= colLeft && x <= colRight && y >= rowTop && y <= rowBottom
-        const behavior =
-          forceSet || (!containsPoint(startX, startY) && !containsPoint(endX, endY)) ? "cell" : localSelection.behavior
-        const shouldUseSet = isStart || modeChanged || forceSet || localSelection.behavior !== "cell"
+        // Only the cell under the pointer expands by word or line: swept cells keep their whole text, and a cell that
+        // holds only a clamped end must not gain its first word. An update keeps the old range when nothing expands.
+        const behavior = focusCell?.rowIdx === rowIdx && focusCell.colIdx === colIdx ? localSelection.behavior : "cell"
+        const shouldUseSet = isStart || modeChanged || forceSet || behavior !== "cell"
 
         if (shouldUseSet) {
           cell.textBufferView.setLocalSelection(
@@ -1267,7 +1221,6 @@ export class TextTableRenderable extends Renderable {
             coords.focusY,
             this._selectionBg,
             this._selectionFg,
-            behavior,
           )
         }
       }
