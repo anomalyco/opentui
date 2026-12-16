@@ -525,53 +525,59 @@ test "EditorView - moveUpVisual resolves wrapped boundary with canonical convers
     try std.testing.expectEqual(@as(u32, 5), cursor.visual_col);
 }
 
-test "EditorView - consumed whitespace cursor columns clamp to preceding row" {
+test "EditorView - word wrap preserves overflowing whitespace while placeholders and plain views drop it" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
-
-    var eb = try EditBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode, null);
+    const eb = try EditBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode, null);
     defer eb.deinit();
-    var ev = try EditorView.init(std.testing.allocator, eb, 5, 2);
+    const plain = try text_buffer_view.TextBufferView.init(std.testing.allocator, eb.tb);
+    defer plain.deinit();
+    plain.setWrapMode(.word);
+    try eb.setText("hello world");
+    const ev = try EditorView.init(std.testing.allocator, eb, 10, 8);
     defer ev.deinit();
     ev.setWrapMode(.word);
-
-    try eb.setText("hello  world");
-    for ([_]u32{ 5, 6 }) |logical_col| {
-        const cursor = ev.logicalToVisualCursor(0, logical_col);
-        try std.testing.expectEqual(@as(u32, 0), cursor.visual_row);
-        try std.testing.expectEqual(@as(u32, 5), cursor.visual_col);
+    const dropped = (try plain.measureForDimensions(5, 8)).line_count;
+    const kept = (try ev.text_buffer_view.measureForDimensions(5, 8)).line_count;
+    try std.testing.expect(kept > dropped);
+    _ = ev.getVirtualLines();
+    const cached = ev.text_buffer_view.cached_measure_meta.count;
+    ev.text_buffer_view.setPreserveWrappedWhitespace(true);
+    try std.testing.expect(!ev.text_buffer_view.virtual_lines_dirty and ev.text_buffer_view.cached_measure_meta.count == cached);
+    for ([_]bool{ false, true }) |keep| {
+        ev.text_buffer_view.setPreserveWrappedWhitespace(keep);
+        try std.testing.expect(ev.text_buffer_view.virtual_lines_dirty and ev.text_buffer_view.baseline == null);
+        try std.testing.expectEqual(if (keep) kept else dropped, (try ev.text_buffer_view.measureForDimensions(5, 8)).line_count);
     }
-    const spaces_boundary = ev.logicalToVisualCursor(0, 7);
-    try std.testing.expectEqual(@as(u32, 1), spaces_boundary.visual_row);
-    try std.testing.expectEqual(@as(u32, 0), spaces_boundary.visual_col);
-
-    eb.setTabWidth(4);
-    try eb.setText("hello\tworld");
-    for ([_]u32{ 5, 8 }) |logical_col| {
-        const cursor = ev.logicalToVisualCursor(0, logical_col);
-        try std.testing.expectEqual(@as(u32, 0), cursor.visual_row);
-        try std.testing.expectEqual(@as(u32, 5), cursor.visual_col);
-    }
-    const tab_boundary = ev.logicalToVisualCursor(0, 9);
-    try std.testing.expectEqual(@as(u32, 1), tab_boundary.visual_row);
-    try std.testing.expectEqual(@as(u32, 0), tab_boundary.visual_col);
-
-    try eb.setCursor(0, 8);
-    try std.testing.expectEqual(@as(u32, 5), ev.getVisualCursor().visual_col);
-    ev.moveDownVisual();
-    const moved = ev.getVisualCursor();
-    try std.testing.expectEqual(@as(u32, 1), moved.visual_row);
-    try std.testing.expect(moved.visual_col <= 5);
-
-    var opt_buffer = try opt_buffer_mod.OptimizedBuffer.init(
-        std.testing.allocator,
-        5,
-        2,
-        .{ .link_pool = &pools.links, .pool = &pools.graphemes, .width_method = .unicode },
-    );
-    defer opt_buffer.deinit();
-    opt_buffer.clear(ansi.rgbaFromFloats(0.0, 0.0, 0.0, 1.0), 32);
-    opt_buffer.drawEditorView(ev, 0, 0);
+    try eb.setText("");
+    try owned_styled.setPlaceholder(ev, &.{.{ .text = "hello world" }});
+    try std.testing.expectEqual(dropped, (try ev.text_buffer_view.measureForDimensions(5, 8)).line_count);
+    try eb.setText("hello world");
+    try std.testing.expectEqual(kept, (try ev.text_buffer_view.measureForDimensions(5, 8)).line_count);
+    const char_ev = try EditorView.init(std.testing.allocator, eb, 5, 64);
+    defer char_ev.deinit();
+    char_ev.setWrapMode(.char);
+    for (1..8) |w| for ([_]u8{ 2, 4 }) |tab| for ([_][]const u8{ " ", "\t", "\u{3000}" }) |sep| {
+        const width: u32 = @intCast(w);
+        ev.setViewportSize(width, 64);
+        char_ev.setViewportSize(width, 64);
+        plain.setWrapWidth(width);
+        eb.setTabWidth(tab);
+        try eb.setText("aaaaaaa"[0..w]);
+        try eb.setCursor(0, width);
+        for (0..w + 2) |step| {
+            try eb.insertText(if (step <= w) sep else "X");
+            const info = ev.getCachedLineInfo();
+            const cinfo = char_ev.getCachedLineInfo();
+            try std.testing.expectEqual(char_ev.getVisualCursor(), ev.getVisualCursor());
+            try std.testing.expectEqualSlices(u32, cinfo.line_width_cols, info.line_width_cols);
+            try std.testing.expectEqualSlices(u32, cinfo.line_start_cols, info.line_start_cols);
+            var sum: u32 = 0;
+            for (info.line_width_cols) |cols| sum += cols;
+            try std.testing.expectEqual(iter_mod.lineWidthAt(eb.tb.rope(), 0), sum);
+            if (step <= w) try std.testing.expectEqual(@as(usize, 1), plain.getCachedLineInfo().line_width_cols.len);
+        }
+    };
 }
 
 test "EditorView - VisualCursor with multiple logical lines and wrapping" {
@@ -991,6 +997,7 @@ test "EditorView - clearing a drawn placeholder lays out the edit buffer afresh"
     try owned_styled.setPlaceholder(ev, &.{.{ .text = utils.repeat(u8, "type a message, press enter to send it\n", 200) }});
     _ = ev.getVirtualLines();
     ev.clearPlaceholder();
+    try std.testing.expect(ev.text_buffer_view.preserve_wrapped_whitespace);
     try std.testing.expectEqual(@as(usize, 1), ev.getVirtualLines().len);
 }
 

@@ -85,7 +85,7 @@ for (const kind of ["text", "textarea"] as const) {
       parent.add(node)
       renderer.root.add(parent)
       await renderOnce()
-      expectLayout(node, 18, 4)
+      expectLayout(node, 18, kind === "textarea" ? 5 : 4)
       parent.width = 21
       await renderOnce()
       expectLayout(node, 19, 4)

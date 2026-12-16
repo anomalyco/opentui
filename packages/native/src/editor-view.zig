@@ -121,6 +121,7 @@ pub const EditorView = struct {
         self.cursor_changed_listener.ctx = self;
 
         edit_buffer.events.on(.cursorChanged, self.cursor_changed_listener) catch return EditorViewError.OutOfMemory;
+        text_buffer_view.setPreserveWrappedWhitespace(true);
 
         text_buffer_view.setViewport(.{
             .x = 0,
@@ -905,6 +906,7 @@ pub const EditorView = struct {
             self.text_buffer_view.switchToOriginalBuffer();
             self.placeholder_active = false;
         }
+        self.text_buffer_view.setPreserveWrappedWhitespace(true);
         if (self.placeholder_buffer) |placeholder| {
             placeholder.deinit();
             self.placeholder_buffer = null;
@@ -971,6 +973,7 @@ pub const EditorView = struct {
             self.text_buffer_view.switchToOriginalBuffer();
             self.placeholder_active = false;
         }
+        self.text_buffer_view.setPreserveWrappedWhitespace(!self.placeholder_active);
     }
 
     pub fn setTabIndicator(self: *EditorView, indicator: ?u32) void {
