@@ -110,7 +110,8 @@ impl MarkdownStyles {
         let fg = |name: &str| syntax.get(name).and_then(|style| style.fg);
         let level = |level: usize| scope(&format!("markup.heading.{}", level + 1), fallback.headings[level]);
         Self {
-            text: fallback.text.patch(scope("default", Style::new())),
+            // Core's `baseStyle`: the text color wins over the `default` scope's, which gives the rest.
+            text: scope("default", Style::new()).patch(fallback.text),
             headings: std::array::from_fn(level),
             table_header: scope("markup.heading", fallback.table_header),
             strong: scope("markup.strong", fallback.strong),
@@ -271,6 +272,8 @@ pub struct MarkdownTableOptions {
 #[derive(Clone, Default)]
 struct Options {
     conceal: bool,
+    /// The unchecked and checked task boxes with conceal on.
+    task_markers: [String; 2],
     streaming: bool,
     /// Styles text through the syntax theme's scopes.
     scopes: bool,
@@ -295,6 +298,8 @@ pub(crate) struct MarkdownInner {
     styles: Cell<MarkdownStyles>,
     /// Every block of the document by index, as last read, with its widget.
     blocks: RefCell<Vec<Shown>>,
+    /// The engine's count of final top-level blocks after the last change.
+    committed: Cell<u32>,
     /// Whether the terminal showed hyperlinks at the last change (the engine's `OT_MD_HYPERLINKS`, N5).
     hyperlinks: Cell<bool>,
     /// The code blocks whose renderer ran for a finished document in the last change: ending the stream asks each
@@ -451,10 +456,15 @@ impl Markdown {
             style,
             guard: RefCell::new(()),
             colors: RefCell::new(colors),
-            syntax: RefCell::new(Arc::new(SyntaxTheme::from_theme(&app.theme()))),
-            options: RefCell::new(Rc::new(Options { conceal: true, ..Options::default() })),
+            syntax: RefCell::new(app.syntax_theme()),
+            options: RefCell::new(Rc::new(Options {
+                conceal: true,
+                task_markers: ["☐".to_owned(), "☑".to_owned()],
+                ..Options::default()
+            })),
             styles: Cell::new(styles),
             blocks: RefCell::new(Vec::new()),
+            committed: Cell::new(0),
             hyperlinks: Cell::new(app.hyperlinks()),
             rendered_code: RefCell::default(),
         }));
@@ -515,9 +525,10 @@ impl Markdown {
     }
 
     /// The styles for code blocks, which the `tree-sitter` feature highlights as the filetype their fence names:
-    /// `rust` in ` ```rust `. It starts as [`SyntaxTheme::from_theme`] for the app's theme.
-    pub fn syntax_theme(&self, theme: SyntaxTheme) -> Self {
-        *self.0.syntax.borrow_mut() = Arc::new(theme);
+    /// `rust` in ` ```rust `. It starts as [`SyntaxTheme::from_theme`] for the app's theme. Documents given clones of
+    /// one `Arc` share the theme.
+    pub fn syntax_theme(&self, theme: impl Into<Arc<SyntaxTheme>>) -> Self {
+        *self.0.syntax.borrow_mut() = theme.into();
         self.restyle();
         self.clone()
     }
@@ -544,6 +555,31 @@ impl Markdown {
             Rc::make_mut(&mut self.0.options.borrow_mut()).conceal = conceal;
             self.change_options();
             self.rebuild_where(|block| block.parent.is_none());
+        }
+        self.clone()
+    }
+
+    /// The box a task item shows with [`Self::conceal`] on, as Core's `taskMarkers` option: `☐` and `☑` by default,
+    /// `task_markers("[ ]", "[x]")` for ASCII boxes. Without conceal, items show the source's `[ ]` or `[x]`. The box
+    /// is part of the marker, so wrapped item text lines up after it.
+    pub fn task_markers(&self, unchecked: impl Into<String>, checked: impl Into<String>) -> Self {
+        let markers = [unchecked.into(), checked.into()];
+        if self.0.options.borrow().task_markers != markers {
+            Rc::make_mut(&mut self.0.options.borrow_mut()).task_markers = markers;
+            if let (Some(app), Some(doc)) = (self.app(), &self.0.doc) {
+                let lists: Vec<u32> = self
+                    .0
+                    .blocks
+                    .borrow()
+                    .iter()
+                    .map(|shown| &shown.block)
+                    .filter(|block| block.kind == sys::OT_MD_LIST)
+                    .map(|block| block.index)
+                    .collect();
+                for list in lists {
+                    self.update_list(&app, doc, list);
+                }
+            }
         }
         self.clone()
     }
@@ -702,6 +738,33 @@ impl Markdown {
         Some(target.clone())
     }
 
+    /// How many top-level blocks are final, counted from the first: their rows equal those of the finished
+    /// document, except that a link definition arriving after a committed block used its label makes that label a
+    /// link. It never goes down while the content only grows, and counts every block once the document does not
+    /// stream. A writer to the scrollback can commit these blocks' rows. Core's `committedBlockCount`.
+    pub fn committed_block_count(&self) -> u32 {
+        self.0.committed.get()
+    }
+
+    /// The rows each top-level block took in the latest frame, in order: from its top row to the row below its
+    /// bottom, in screen rows, which in a [`ScrollbackSurface`](crate::split::ScrollbackSurface) are the rows its
+    /// `commit_rows` takes. A list's or quote's blocks are inside its rows. Core's `getChildren()` with each child's
+    /// `y` and `y + height`.
+    ///
+    /// Blocks stand one row apart. A scrollback writer commits blocks `from..to` of the
+    /// [`committed_block_count`](Self::committed_block_count) with
+    /// `commit_rows(rows[from - 1].end, rows[to - 1].end, ..)`, or `rows[0].start` for the first: each block goes out
+    /// with the gap above it.
+    pub fn block_rows(&self) -> Vec<Range<u32>> {
+        let children = self.0.element.child_behaviors();
+        let rows = |child: &Rc<dyn Behavior>| {
+            let rect = child.element().rect();
+            let top = rect.screen_y.max(0.0) as u32;
+            top..top + rect.height.max(0.0) as u32
+        };
+        children.iter().map(rows).collect()
+    }
+
     fn app(&self) -> Option<App> {
         self.0.element.app()
     }
@@ -773,6 +836,7 @@ impl Markdown {
 
     /// Shows a call's changes: drops the widgets of removed blocks, then builds or updates each listed block.
     fn apply(&self, app: &App, doc: &MarkdownDoc, result: MarkdownResult) {
+        self.0.committed.set(result.committed);
         let mut refresh = Refresh::default();
         let mut removed = Removed::default();
         if let Some(from) = result.removed_from {
@@ -915,6 +979,7 @@ impl Markdown {
     }
 
     /// The style text in block `index` takes where no part styles it: the text style, under each quote around it.
+    /// Code and tables take the text color instead, in a quote too, as Core's.
     fn base(&self, parent: Option<u32>) -> Style {
         let styles = self.0.styles.get();
         let blocks = self.0.blocks.borrow();
@@ -937,7 +1002,7 @@ impl Markdown {
         let rendered = match block.kind {
             PARAGRAPH | HEADING | sys::OT_MD_HTML => {
                 let text = Text::new(app, "").fg(base.fg.unwrap_or(self.0.colors.borrow().text));
-                text.attributes(base.attributes);
+                text.bg(base.bg.unwrap_or(Color::TRANSPARENT)).attributes(base.attributes);
                 if is_prose(block) {
                     // The node draws with the doc's style; the doc writes it unless the widget does.
                     if let Some(node) = text.element().node() {
@@ -950,9 +1015,10 @@ impl Markdown {
             sys::OT_MD_RULE => {
                 Rendered::Other(View::new(app).border_sides(Sides::TOP).border_color(styles.rule).height(1))
             }
-            sys::OT_MD_TABLE => Rendered::Table(self.table(app, base)),
+            sys::OT_MD_TABLE => Rendered::Table(self.table(app)),
             sys::OT_MD_QUOTE => Rendered::Other(
                 View::new(app)
+                    .min_height(1) // An empty quote still shows its bar.
                     .border_sides(Sides::LEFT)
                     .border_color(styles.quote_border)
                     .padding_edge(Edge::Left, 1)
@@ -1114,11 +1180,10 @@ impl Markdown {
             view.filetype(language).set_code(code.as_str()).0.set_closed(closed);
             return Some(Rendered::Code(container.clone(), view.clone()));
         }
-        let base = self.base(block.parent);
         let colors = *self.0.colors.borrow();
         // It shows all its lines, wrapped as Core's, so it has nothing to scroll and takes no focus: Tab passes over it.
         let view = Code::themed(app, Arc::clone(&self.0.syntax.borrow()), self.0.style.as_ref())
-            .fg(base.fg.unwrap_or(colors.text))
+            .fg(colors.text)
             .filetype(language)
             .set_code(code)
             .wrap(WrapMode::Word)
@@ -1127,12 +1192,12 @@ impl Markdown {
         Some(Rendered::Code(View::new(app).bg(colors.code_bg).child(&view), view))
     }
 
-    fn table(&self, app: &App, base: Style) -> TextTable {
+    fn table(&self, app: &App) -> TextTable {
         let options = self.0.options.borrow().table;
         let styles = self.0.styles.get();
         let columns = options.style == MarkdownTableStyle::Columns;
         let borders = options.borders.unwrap_or(!columns);
-        let widget = TextTable::new(app).fg(base.fg.unwrap_or(self.0.colors.borrow().text));
+        let widget = TextTable::new(app).fg(self.0.colors.borrow().text);
         if let Some(style) = options.border_style {
             widget.border(style);
         }
@@ -1263,27 +1328,28 @@ impl Markdown {
         let last = u64::from(block.number) + (items.len() as u64).saturating_sub(1);
         let digits = |number: u64| number.checked_ilog10().unwrap_or(0) as usize + 1;
         let width = if ordered { digits(last) + 1 } else { 1 };
-        let marker = self.base(Some(list)).patch(self.0.styles.get().list);
-        let conceal = self.0.options.borrow().conceal;
+        // Core's marker takes the list style's attributes alone, not a quote's.
+        let style = self.0.styles.get().list;
+        let marker = Style { attributes: style.attributes, ..self.base(Some(list)).patch(style) };
+        let options = Rc::clone(&self.0.options.borrow());
+        let [unchecked, checked]: [&str; 2] =
+            if options.conceal { [&options.task_markers[0], &options.task_markers[1]] } else { ["[ ]", "[x]"] };
         let mut text = String::new();
         for (n, item) in items.iter().enumerate() {
             let Some(Rendered::Item { marker: widget, body, label, .. }) = &item.rendered else { continue };
-            let task = match (item.block.has(sys::OT_MD_BLOCK_TASK), item.block.has(sys::OT_MD_BLOCK_CHECKED), conceal)
-            {
-                (false, ..) => "",
-                (true, true, true) => " ☑",
-                (true, false, true) => " ☐",
-                (true, true, false) => " [x]",
-                (true, false, false) => " [ ]",
-            };
             text.clear();
             if ordered {
                 let number = u64::from(block.number) + n as u64;
                 text.extend(std::iter::repeat_n(' ', width - digits(number) - 1));
-                let _ = write!(text, "{number}.{task} ");
+                write!(text, "{number}.").expect("writing to a String never fails");
             } else {
-                let _ = write!(text, "-{task} ");
+                text.push('-');
             }
+            if item.block.has(sys::OT_MD_BLOCK_TASK) {
+                text.push(' ');
+                text.push_str(if item.block.has(sys::OT_MD_BLOCK_CHECKED) { checked } else { unchecked });
+            }
+            text.push(' ');
             if *label.borrow() != text {
                 widget.set_text(vec![Span::styled(text.clone(), marker)]);
                 label.replace(text.clone());
@@ -1322,8 +1388,7 @@ impl Markdown {
     fn restyle(&self) {
         let options = Rc::clone(&self.0.options.borrow());
         let styles = MarkdownStyles::new(&self.0.colors.borrow(), options.scopes.then_some(&**self.0.syntax.borrow()));
-        self.0.styles.set(styles);
-        if let (Some(app), Some(style)) = (self.app(), &self.0.style) {
+        if let (true, Some(app), Some(style)) = (self.0.styles.replace(styles) != styles, self.app(), &self.0.style) {
             app.report(styles.register(style));
         }
         self.rebuild_where(|block| block.parent.is_none());
@@ -1355,7 +1420,8 @@ impl Markdown {
             let new = match (&block.kind, old.as_ref()) {
                 (&PARAGRAPH | &HEADING, Some(Rendered::Text(text))) => {
                     let base = self.base(block.parent);
-                    text.fg(base.fg.unwrap_or(self.0.colors.borrow().text)).attributes(base.attributes);
+                    let bg = base.bg.unwrap_or(Color::TRANSPARENT);
+                    text.fg(base.fg.unwrap_or(self.0.colors.borrow().text)).bg(bg).attributes(base.attributes);
                     Some(Rendered::Text(text.clone()))
                 }
                 // A registered renderer chooses again; a built-in view it declines restyles as it is.
@@ -1364,8 +1430,7 @@ impl Markdown {
                     if let Some(Rendered::Code(container, code)) = &new {
                         let colors = *self.0.colors.borrow();
                         container.bg(colors.code_bg);
-                        let fg = self.base(block.parent).fg.unwrap_or(colors.text);
-                        code.0.restyle(Arc::clone(&self.0.syntax.borrow()), fg);
+                        code.0.restyle(Arc::clone(&self.0.syntax.borrow()), colors.text);
                     } else if let Some(Rendered::Custom(widget)) = &new {
                         widget.shrink(0.0);
                     }
@@ -1486,6 +1551,41 @@ mod tests {
     use super::*;
     use crate::testing::TestApp;
 
+    // Core's `baseStyle`: prose takes the text color before the `default` scope's, and the scope's background and
+    // attributes, under a quote too, where the border reads the scope. Unhighlighted fence text takes the text color,
+    // in a quote too. A list marker takes the scope's background through the base.
+    #[test]
+    fn prose_takes_the_text_color_over_the_default_scope() {
+        let colors = MarkdownColors { text: Color::RED, ..MarkdownColors::from_theme(&Theme::default()) };
+        let default = Style::new().fg(Color::GREEN).bg(Color::BLUE).italic();
+        for restyle in [false, true] {
+            let app = TestApp::new(20, 8);
+            let markdown =
+                Markdown::new(&app).colors(colors).syntax_theme(SyntaxTheme::new().style("default", default));
+            let source = "hello\n\n> quoted\n>\n> ```\n> fence\n> ```\n\n- m";
+            app.root().add(&markdown.scope_styles(!restyle).set_markdown(source));
+            if restyle {
+                app.render();
+                markdown.scope_styles(true);
+            }
+            let capture = app.render();
+            let [prose, border, quoted] = [(0, 0), (0, 2), (2, 2)].map(|(x, y)| capture.cell(x, y).unwrap());
+            assert_eq!(
+                (prose.fg, prose.bg, prose.attributes),
+                (Color::RED, Color::BLUE, Attributes::ITALIC),
+                "{restyle}"
+            );
+            assert_eq!((border.fg, quoted.bg), (Color::GREEN, Color::BLUE), "{restyle}\n{capture}");
+            let fence = capture.cells.iter().find(|cell| cell.symbol == "f").unwrap();
+            assert_eq!(
+                (fence.fg, fence.bg, fence.attributes),
+                (Color::RED, colors.code_bg, Attributes::NONE),
+                "{restyle}"
+            );
+            assert_eq!(capture.cell(0, 6).unwrap().bg, Color::BLUE, "{restyle}\n{capture}");
+        }
+    }
+
     /// The Rust widget's block widgets follow the engine's blocks: every listed block of a corpus row, streamed in
     /// its chunks, has the widget its kind takes.
     #[test]
@@ -1503,6 +1603,19 @@ mod tests {
         assert!(blocks.iter().all(|shown| matches!(shown.rendered, Some(Rendered::Text(_)))));
         drop(blocks);
         assert_eq!(app.text().trim_end(), "para\n===\n\nother");
+    }
+
+    /// Core's "non-streaming content commits every top-level block" and "streamed content commits the closed
+    /// top-level blocks".
+    #[test]
+    fn committed_block_count_counts_closed_blocks_as_core_does() {
+        let app = TestApp::new(40, 12);
+        assert_eq!(Markdown::new(&app).set_markdown("# Hello\n\nPara 1\n\nPara 2").committed_block_count(), 3);
+        let markdown = Markdown::new(&app).streaming(true).set_markdown("# Title\n\nPara 1\n\n");
+        markdown.set_markdown("# Title\n\nPara 1\n\nPara 2");
+        assert_eq!(markdown.committed_block_count(), 2);
+        markdown.streaming(false);
+        assert_eq!(markdown.committed_block_count(), 3);
     }
 
     // C4 invariant 3 (P11): live options keep built-in code and its highlight, including one still running.

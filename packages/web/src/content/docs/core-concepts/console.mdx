@@ -55,7 +55,7 @@ OpenTUI replaces the global console with a `node:console.Console` whose output s
 - `console.error()`
 - `console.debug()`
 
-Each overlay entry contains a wall-clock `Date`, a log level, and the original argument array. Display formatting uses `util.inspect()` with depth `2`. Info, warning, error, debug, and default log entries use separate configured colors.
+Each overlay entry contains a wall-clock `Date`, a log level, and the original argument array. Display formatting uses `util.format()`, as Node's `console.log` does: format specifiers such as `%s`, `%d` and `%j` are substituted, strings print as written except that control characters other than tab and newline show as `\xNN`, a newline starts a new display line, and other values are inspected with depth `2`. Info, warning, error, debug, and default log entries use separate configured colors.
 
 Other methods supplied by `node:console.Console` can write to the internal captured stdout or stderr streams. They do not become overlay entries through the five-method log path. `OTUI_DUMP_CAPTURES` can include this captured output when the renderer signal handler runs.
 

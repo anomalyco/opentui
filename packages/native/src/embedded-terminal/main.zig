@@ -2,6 +2,7 @@ const std = @import("std");
 const buffer = @import("../buffer.zig");
 const compositor = @import("compositor.zig");
 const ghostty = @import("ghostty.zig");
+const color = @import("../ghostty-vt.zig").vt.color;
 const log = @import("../logger.zig");
 
 pub const Error = error{
@@ -21,6 +22,8 @@ pub const Cursor = struct {
     color: ?struct { r: u8, g: u8, b: u8 } = null,
 };
 
+pub const SelectionPoint = struct { x: u16, y: i32 };
+
 /// `offset` counts rows from the viewport's bottom up to the live screen's bottom.
 pub const Scrollbar = struct { offset: u32 = 0, total: u32 = 0, visible: u32 = 0 };
 
@@ -34,6 +37,16 @@ pub const Options = struct {
 const abi = @import("context_abi_c");
 
 pub const response_limit = abi.OT_EMBEDDED_TERMINAL_RESPONSE_BYTES_MAX;
+
+fn unpackDefaultColor(packed_color: u32) Error!?color.RGB {
+    if (packed_color == abi.OT_EMBEDDED_TERMINAL_DEFAULT_COLOR) return null;
+    if (packed_color > 0xffffff) return error.InvalidValue;
+    return .{
+        .r = @truncate(packed_color >> 16),
+        .g = @truncate(packed_color >> 8),
+        .b = @truncate(packed_color),
+    };
+}
 
 const StreamHandler = struct {
     base: ghostty.TerminalStream.Handler,
@@ -140,11 +153,21 @@ pub const EmbeddedTerminal = struct {
         return .{ .offset = @intCast(bar.total - bar.offset - bar.len), .total = @intCast(bar.total), .visible = @intCast(bar.len) };
     }
 
-    pub fn setSelection(self: *EmbeddedTerminal, start: ghostty.Coordinate, end: ghostty.Coordinate) Error!void {
-        const screen = self.terminal.screens.active;
-        const start_pin = screen.pages.pin(.{ .viewport = start }) orelse return error.InvalidValue;
-        const end_pin = screen.pages.pin(.{ .viewport = end }) orelse return error.InvalidValue;
-        try screen.select(ghostty.Selection.init(start_pin, end_pin, false));
+    /// Rows count from the viewport's top and may lie outside it, negative above, so an end scrolled out of view
+    /// keeps its text. Rows past the screen's first or last row select on that row.
+    pub fn setSelection(self: *EmbeddedTerminal, start: SelectionPoint, end: SelectionPoint) Error!void {
+        const pages = &self.terminal.screens.active.pages;
+        const top = pages.pin(.{ .viewport = .{} }) orelse return error.InvalidValue;
+        var pins = [2]@TypeOf(top){ top, top };
+        for (&pins, [2]SelectionPoint{ start, end }) |*pin, point| {
+            pin.* = if (point.y < 0)
+                top.up(@abs(point.y)) orelse pages.getTopLeft(.screen)
+            else
+                top.down(@intCast(point.y)) orelse pages.getBottomRight(.screen) orelse return error.InvalidValue;
+            if (point.x >= pin.node.cols()) return error.InvalidValue;
+            pin.x = point.x;
+        }
+        try self.terminal.screens.active.select(ghostty.Selection.init(pins[0], pins[1], false));
     }
 
     pub fn clearSelection(self: *EmbeddedTerminal) void {
@@ -163,6 +186,22 @@ pub const EmbeddedTerminal = struct {
 
     pub fn invalidate(self: *EmbeddedTerminal) void {
         self.force_redraw = true;
+    }
+
+    pub fn setDefaultColors(self: *EmbeddedTerminal, palette: []const u32, foreground: u32, background: u32) Error!void {
+        var defaults = color.default;
+        if (palette.len > defaults.len) return error.InvalidValue;
+        for (palette, 0..) |packed_color, index| {
+            if (try unpackDefaultColor(packed_color)) |rgb| defaults[index] = rgb;
+        }
+        const fg = try unpackDefaultColor(foreground) orelse ghostty.RenderState.empty.colors.foreground;
+        const bg = try unpackDefaultColor(background) orelse ghostty.RenderState.empty.colors.background;
+
+        const colors = &self.terminal.colors;
+        try colors.palette.changeDefault(self.allocator, defaults);
+        colors.foreground.default = fg;
+        colors.background.default = bg;
+        self.terminal.flags.dirty.palette = true;
     }
 
     pub fn setTransparentBackground(self: *EmbeddedTerminal, transparent: bool) void {

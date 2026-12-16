@@ -251,8 +251,11 @@ const defaultConsoleKeybindings: ConsoleKeyBinding[] = [
   { name: "p", ctrl: true, action: "position-previous" },
   { name: "o", ctrl: true, action: "position-next" },
   { name: "+", action: "size-increase" },
+  { name: "+", shift: true, action: "size-increase" },
   { name: "=", shift: true, action: "size-increase" },
+  { name: "kpplus", action: "size-increase" },
   { name: "-", action: "size-decrease" },
+  { name: "kpminus", action: "size-decrease" },
   { name: "s", ctrl: true, action: "save-logs" },
   { name: "c", ctrl: true, shift: true, action: "copy-selection" },
 ]
@@ -341,7 +344,8 @@ function wrapDisplayCells(text: string, firstCells: number, restCells: number): 
     segment += grapheme
     cells += width
   }
-  if (segment.length > 0) segments.push(segment)
+  // Empty text gives one empty segment, so a blank line in an entry still shows.
+  segments.push(segment)
   return segments
 }
 
@@ -674,20 +678,10 @@ export class TerminalConsole extends EventEmitter {
     }).format(date)
   }
 
+  // As Node's util.format: specifiers substituted, strings bare, other values inspected at depth 2.
   private formatArguments(args: any[]): string {
-    return args
-      .map((arg) => {
-        if (arg instanceof Error) {
-          const errorProps = arg
-          return `Error: ${errorProps.message}\n` + (errorProps.stack ? `${errorProps.stack}\n` : "")
-        }
-        try {
-          return util.inspect(arg, { depth: 2 })
-        } catch (e) {
-          return String(arg)
-        }
-      })
-      .join(" ")
+    return util
+      .format(...args)
       .replace(/\r\n/g, "\n")
       .replace(
         /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,
@@ -959,7 +953,8 @@ export class TerminalConsole extends EventEmitter {
     const prefix = `[${timestamp}] [${level}]` + (this._debugModeEnabled ? ` [${callerSource}]` : "") + " "
 
     const formattedArgs = this.formatArguments(args)
-    const initialLines = formattedArgs.split("\n")
+    // drawText draws a tab as two cells; expand it so wrapping and selection count the cells drawn.
+    const initialLines = formattedArgs.replaceAll("\t", "  ").split("\n")
     // At least one cell per segment, so narrow consoles still make progress.
     const cells = Math.max(1, this.consoleWidth - 1)
     const indentedCells = Math.max(1, this.consoleWidth - 1 - INDENT_WIDTH)

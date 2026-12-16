@@ -34,7 +34,7 @@ pub(crate) struct CodeInner {
     /// it, so a new theme restyles the shown highlight without highlighting again.
     table: SyntaxStyle,
     sets: RefCell<CaptureSets>,
-    /// The text color, under the syntax theme's `default` style.
+    /// The color of text the syntax layer does not paint; highlighted text takes the `default` style instead.
     fg: Cell<Color>,
     /// Text styled by the crate, shown instead of highlighting until the next `set_code`.
     styled: RefCell<Option<Vec<Span<'static>>>>,
@@ -334,7 +334,7 @@ impl CodeInner {
     }
 
     /// Makes `syntax` the table's capture palette, which every code view and editor sharing the table paints.
-    /// The text color `fg` goes under the theme's `default` style.
+    /// `fg` colors the text the syntax layer does not paint.
     pub(crate) fn restyle(&self, syntax: Arc<SyntaxTheme>, fg: Color) {
         self.report(self.table.set_capture_theme(&syntax));
         *self.syntax.borrow_mut() = syntax;
@@ -343,10 +343,9 @@ impl CodeInner {
         self.element.app().inspect(App::request_redraw);
     }
 
-    /// Unstyled text takes the text color with the syntax theme's `default` style on top.
+    /// Plain text takes the text color alone, as Core's `CodeRenderable`: highlights paint `default` themselves.
     fn apply_defaults(&self) {
-        let default = self.syntax.borrow().get("default").unwrap_or_default();
-        self.report(self.buffer.set_defaults(Style::new().fg(self.fg.get()).patch(default)));
+        self.report(self.buffer.set_defaults(Style::new().fg(self.fg.get())));
     }
 }
 
@@ -484,7 +483,7 @@ impl Code {
     ///
     /// Panics if native code cannot create the text buffer or view, after the app recorded the error.
     pub fn new(app: &App) -> Self {
-        Self::themed(app, Arc::new(SyntaxTheme::from_theme(&app.theme())), None)
+        Self::themed(app, app.syntax_theme(), None)
     }
 
     /// A code view that shares `syntax` and the style `table`, as Markdown's code blocks share the document's; without
@@ -492,7 +491,7 @@ impl Code {
     pub(crate) fn themed(app: &App, syntax: Arc<SyntaxTheme>, table: Option<&SyntaxStyle>) -> Self {
         let theme = app.theme();
         let context = app.session().context();
-        let buffer = app.report(TextBuffer::new(context, app.width_method()));
+        let buffer = app.report(TextBuffer::following(context, app.width_method()));
         let buffer = buffer.unwrap_or_else(|| panic!("opentui: failed to create a text buffer: {:?}", app.check()));
         let view = app.report(TextView::new(&buffer));
         let view = view.unwrap_or_else(|| panic!("opentui: failed to create a text view: {:?}", app.check()));
@@ -538,10 +537,7 @@ impl Code {
                 on_scroll: Callbacks::default(),
                 laid_out_height: Cell::new(None),
                 selectable: Cell::new(true),
-                selection_colors: Cell::new(SelectionColors {
-                    fg: Some(theme.selection_fg),
-                    bg: Some(theme.selection_bg),
-                }),
+                selection_colors: Cell::default(),
                 selection: Cell::new(None),
                 reselect: Cell::new(false),
             }
@@ -652,10 +648,11 @@ impl Code {
     }
 
     /// The styles for highlighted text. It starts as [`SyntaxTheme::from_theme`] for the app's theme. A new theme
-    /// restyles the shown highlight without highlighting again.
-    pub fn syntax_theme(&self, theme: SyntaxTheme) -> Self {
-        if **self.0.syntax.borrow() != theme {
-            self.0.restyle(Arc::new(theme), self.0.fg.get());
+    /// restyles the shown highlight without highlighting again. Views given clones of one `Arc` share the theme.
+    pub fn syntax_theme(&self, theme: impl Into<Arc<SyntaxTheme>>) -> Self {
+        let theme = theme.into();
+        if *self.0.syntax.borrow() != theme {
+            self.0.restyle(theme, self.0.fg.get());
         }
         self.clone()
     }
@@ -781,6 +778,26 @@ pub(crate) mod tests {
         drop(code);
         app.root().element().insert(&other.element, None);
         assert_eq!(app.render().cell(0, 0).unwrap().fg, Color::RED);
+    }
+
+    // Views keep the syntax theme `Arc` they are given, and views given none share the one the app keeps for its
+    // theme: none copies the theme, and `new` builds none of its own.
+    #[test]
+    fn views_share_the_syntax_theme_they_are_given() {
+        use crate::widget::{Diff, Markdown, Textarea};
+        let app = TestApp::new(12, 4);
+        let (_, shared) = (app.syntax_theme(), Arc::new(SyntaxTheme::new().style("keyword", Style::new())));
+        let builds = syntax::THEME_BUILDS.get();
+        let (markdown, area, code, diff) = (Markdown::new(&app), Textarea::new(&app), Code::new(&app), Diff::new(&app));
+        assert_eq!(syntax::THEME_BUILDS.get(), builds, "a view built a default theme");
+        let (left, right) = diff.code_views();
+        let count = Arc::strong_count(&shared);
+        markdown.syntax_theme(Arc::clone(&shared));
+        area.syntax_theme(Arc::clone(&shared));
+        assert_eq!(Arc::strong_count(&shared), count + 2);
+        code.syntax_theme(Arc::clone(&shared));
+        diff.syntax_theme(Arc::clone(&shared));
+        assert!([&code, &left, &right].iter().all(|view| Arc::ptr_eq(&view.0.syntax.borrow(), &shared)));
     }
 
     // Rust, JavaScript and Markdown pieces, balanced ones and openers alone; a CR and an LF also arrive apart.
@@ -938,10 +955,8 @@ pub(crate) mod tests {
                         ))
                     }
                     7 => {
+                        // Plain text keeps the twin's defaults: the text color, whatever the theme.
                         let next = themes[next(themes.len())].clone();
-                        let defaults =
-                            Style::new().fg(fresh.theme().foreground).patch(next.get("default").unwrap_or_default());
-                        twin.buffer().set_defaults(defaults).unwrap();
                         code.syntax_theme(next.clone());
                         *theme.borrow_mut() = next;
                     }

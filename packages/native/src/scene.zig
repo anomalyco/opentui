@@ -169,11 +169,11 @@ pub const ScrollState = struct {
         self.stuck = self.max[axis] <= 1 or self.offset[axis] == self.followEdge(axis);
     }
 
-    /// A REAPPLY target in whole cells, as offsets round: +inf, or a position at or past a positive
+    /// A non-negative REAPPLY target in whole cells: +inf, or a position at or past a positive
     /// max once the node was laid out, is the end, which lands at the new max.
     fn targetOf(self: *const ScrollState, axis: usize, position: f64) f64 {
         const end = position > 0 and position >= self.max[axis] and self.extent[axis] > 0;
-        return if (end) std.math.inf(f64) else @floor(position + 0.5);
+        return if (end) std.math.inf(f64) else @max(0, @floor(position + 0.5));
     }
 
     /// The viewport size along an axis without its padding.
@@ -420,6 +420,8 @@ const PaintInputs = struct {
     resource_epoch: u64,
     // A destroyed style unbinds its borrowers without a mutation gate.
     styled: bool,
+    // The Context's selection colors' epoch, for a member with a selection.
+    selection_epoch: u64,
     // What the member's paint hooks recorded this frame, or 0.
     record_digest: u64,
 };
@@ -1449,7 +1451,7 @@ pub const Scene = struct {
             const content_node = try config.createNode();
             errdefer yoga.yogaNodeFree(content_node);
             for ([_]struct { yoga.YGNodeRef, u32, u32 }{
-                .{ viewport_node, api.OT_STYLE_ENUM_OVERFLOW, api.OT_OVERFLOW_HIDDEN },
+                .{ viewport_node, api.OT_STYLE_ENUM_OVERFLOW, api.OT_OVERFLOW_SCROLL },
                 .{ content_node, api.OT_STYLE_ENUM_ALIGN_SELF, api.OT_ALIGN_FLEX_START },
             }) |entry| try yoga.check(yoga.yogaNodeStyleSetEnumChecked(entry[0], entry[1], entry[2]));
             try yoga.check(yoga.yogaNodeStyleSetFloatChecked(viewport_node, api.OT_STYLE_FLOAT_FLEX_GROW, 1));
@@ -1531,13 +1533,15 @@ pub const Scene = struct {
         try checkWritable(value);
         if (!reapply or state.request_frame <= self.finished_frame) state.target = @splat(null);
         state.reveal = null;
-        var positions: [2]f64 = undefined;
+        var positions: [2]?f64 = @splat(null);
         for (0..2) |axis| {
+            if (relative[axis] and target[axis] == 0) continue;
             // A relative delta adds to a pending target; the end stands for the last max.
             const pending = state.target[axis] orelse state.offset[axis];
             const base = if (pending == std.math.inf(f64)) state.max[axis] else pending;
-            positions[axis] = if (relative[axis]) base + target[axis] else target[axis];
-            if (reapply and !(relative[axis] and target[axis] == 0)) state.target[axis] = state.targetOf(axis, positions[axis]);
+            const position = if (relative[axis]) base + target[axis] else target[axis];
+            positions[axis] = position;
+            if (reapply) state.target[axis] = state.targetOf(axis, position);
             // A scroll to the end ends a held anchor, so the view reaches the end.
             if (state.target[axis] == std.math.inf(f64)) state.anchor = null;
         }
@@ -1565,7 +1569,10 @@ pub const Scene = struct {
                 const reveal: ScrollState.Reveal = .{ .node = target.?.scene_node.?.handle, .alignment = alignment, .inset = @floatFromInt(inset) };
                 state.target = @splat(null);
                 state.reveal = reveal;
-                if (placed_node) self.aim(value, state.revealOffsets(reveal, bounds.?)) else state.request_frame = self.nextFrame();
+                if (placed_node) {
+                    const positions = state.revealOffsets(reveal, bounds.?);
+                    self.aim(value, .{ positions[0], positions[1] });
+                } else state.request_frame = self.nextFrame();
             },
             api.OT_SCENE_SCROLL_REQUEST_ANCHOR => state.anchor = if (bounds) |at| .{
                 .node = target.?.scene_node.?.handle,
@@ -1579,15 +1586,16 @@ pub const Scene = struct {
         }
     }
 
-    /// Scrolls to a request's positions now and stamps it for the next frame's solves. A request
+    /// Scrolls a request's set axes now and stamps it for the next frame's solves. A request
     /// that the view reached and that left it stuck, at its follow edge or in a noise range, is
     /// the sticky rule's: it keeps no target on the follow axis.
-    fn aim(self: *Scene, value: *native.NativeRenderable, positions: [2]f64) void {
+    fn aim(self: *Scene, value: *native.NativeRenderable, positions: [2]?f64) void {
         const state = value.scene_node.?.scroll.?;
         state.request_frame = self.nextFrame();
         self.moveTo(value, positions);
         const axis = state.followAxis() orelse return;
-        if (!state.stuck or @floor(positions[axis] + 0.5) != state.offset[axis]) return;
+        const at = positions[axis] orelse return;
+        if (!state.stuck or @floor(at + 0.5) != state.offset[axis]) return;
         state.target[axis] = null;
         state.reveal = null;
     }
@@ -1597,14 +1605,17 @@ pub const Scene = struct {
         return if (self.attempt) |active| active.frame_id else self.last_frame_id +| 1;
     }
 
-    /// Moves the offset to `positions` in whole cells within the last solve's limits, recomputes
-    /// stuck, and moves a held anchor's row with the offset.
-    fn moveTo(self: *Scene, value: *native.NativeRenderable, positions: [2]f64) void {
+    /// Moves the set axes to `positions` in whole cells within the last solve's limits, recomputes
+    /// stuck only when the follow axis is set, and moves a held anchor's row with the offset.
+    fn moveTo(self: *Scene, value: *native.NativeRenderable, positions: [2]?f64) void {
         const node = value.scene_node.?;
         const state = node.scroll.?;
         const before = .{ state.offset, state.stuck };
-        for (0..2) |axis| state.offset[axis] = std.math.clamp(@floor(positions[axis] + 0.5), 0, state.max[axis]);
-        state.restick();
+        for (0..2) |axis| {
+            const position = positions[axis] orelse continue;
+            state.offset[axis] = std.math.clamp(@floor(position + 0.5), 0, state.max[axis]);
+            if (state.followAxis() == axis) state.restick();
+        }
         if (state.anchor) |*anchor| if (anchor.row) |*row| {
             for (0..2) |axis| row[axis] += before[0][axis] - state.offset[axis];
         };
@@ -2789,14 +2800,17 @@ pub const Scene = struct {
         }
         var resource_epoch: u64 = 0;
         var styled = false;
+        var selected = if (node.text) |text| text.view.getSelection() != null else false;
         if (node.kind == api.OT_SCENE_TEXT_VIEW) {
             if (node.control.text_view.view) |view| {
                 resource_epoch = view.paint_epoch;
                 styled = view.text.buffer.getSyntaxStyle() != null;
+                selected = view.view.getSelection() != null;
             }
         } else if (node.editor) |editor| {
             resource_epoch = editor.paint_epoch;
             styled = editor.edit.buffer.tb.getSyntaxStyle() != null;
+            selected = editor.view.getSelection() != null;
         }
         const slot: usize = @intFromBool(node.records[0].frame == self.presented_records_frame and self.presented_records_frame != 0);
         node.records[slot] = .{ .frame = self.records_frame, .index = @intCast(self.records.items.len) };
@@ -2814,6 +2828,7 @@ pub const Scene = struct {
                 .node_epoch = node.paint_epoch,
                 .resource_epoch = resource_epoch,
                 .styled = styled,
+                .selection_epoch = if (selected) owner.selection_epoch else 0,
                 .record_digest = print.digest,
             },
         });
@@ -3108,7 +3123,7 @@ pub const Scene = struct {
             const content = cellClip(contentLayout(entry.layout));
             const hit = intersection(content, entry.clip);
             if (hit.width != 0 and hit.height != 0) {
-                try target.drawTextBufferChecked(text.view, content.x, content.y);
+                try target.drawTextBufferChecked(text.view, content.x, content.y, owner.selection_default);
                 // Fully transparent text draws no glyph. A redraw of the same mapping keeps the frame it was
                 // first drawn in, which a failed attempt's redraw must not move.
                 const painted = if (entry.opacity > 0) text.mapping() else null;
@@ -3119,11 +3134,11 @@ pub const Scene = struct {
             const view = node.control.text_view.view orelse return;
             if (!node.control.text_view.paint) return;
             const hit = intersection(.{ .x = x, .y = y, .width = width, .height = height }, entry.clip);
-            if (hit.width != 0 and hit.height != 0) try target.drawTextBufferChecked(view.view, x, y);
+            if (hit.width != 0 and hit.height != 0) try target.drawTextBufferChecked(view.view, x, y, owner.selection_default);
         } else if (node.kind == api.OT_SCENE_EDITOR) {
             const editor = node.editor orelse return;
             const hit = intersection(.{ .x = x, .y = y, .width = width, .height = height }, entry.clip);
-            if (hit.width != 0 and hit.height != 0) try target.drawEditorViewChecked(editor.view, x, y);
+            if (hit.width != 0 and hit.height != 0) try target.drawEditorViewChecked(editor.view, x, y, owner.selection_default);
         } else if (node.kind == api.OT_SCENE_IMAGE) {
             try paintImage(cli, node.control.image, cells);
         } else if (node.kind == api.OT_SCENE_VIDEO) {
@@ -3298,9 +3313,11 @@ pub const Scene = struct {
         if (node.control.editor.mouse_pointer < std.meta.tags(@import("terminal.zig").MousePointerStyle).len) cli.terminal.setMousePointerStyle(@fromBackingInt(@intCast(node.control.editor.mouse_pointer)));
         if (!node.control.editor.show_cursor) return self.releaseEditorCursor(cli);
         const cursor = node.editor.?.view.getVisualCursor();
+        // At the end of a full wrapped row the insertion point is one cell past the last glyph.
+        const cursor_col = @min(cursor.visual_col, cellSize(layout.width) - 1);
         // Terminal keeps zero-based row/column in u16 alongside its public position.
         const position_max = @as(f64, std.math.maxInt(u16)) + 1;
-        const cursor_x = std.math.clamp(layout.screenX + @as(f64, @floatFromInt(cursor.visual_col)) + 1, 1, position_max);
+        const cursor_x = std.math.clamp(layout.screenX + @as(f64, @floatFromInt(cursor_col)) + 1, 1, position_max);
         const cursor_y = std.math.clamp(layout.screenY + @as(f64, @floatFromInt(cursor.visual_row)) + 1, 1, position_max);
         cli.terminal.setCursorPosition(@intFromFloat(cursor_x), @intFromFloat(cursor_y), true);
         // Styles 0 to 3 are the enum's order; sceneSetEditorOptions rejects others.
@@ -3340,7 +3357,7 @@ pub const Scene = struct {
         if (hasBoxPaint(&paint_options)) {
             const border_color = if (paint_options.focusable and focused) paint_options.focusedBorderColor else paint_options.borderColor;
             const options = box.details orelse &BoxDetails{};
-            // Out of line, so boxes without overrides keep this path's code (D122).
+            // Out of line, so boxes without overrides keep this path's code.
             if (box.sides) |overrides| return paintSideBox(target, paint_options, layout, paint_options.focusable and focused, options, overrides);
             const chars = if (options.custom_border_chars) |*custom| custom else &borders[paint_options.borderStyle];
             try target.drawBoxChecked(@intFromFloat(layout.screenX), @intFromFloat(layout.screenY), @intFromFloat(layout.width), @intFromFloat(layout.height), chars, border_sides[paint_options.borderSides], border_color, paint_options.background, options.title_color orelse border_color, paint_options.shouldFill != 0, if (options.title.len != 0) options.title else null, @intCast(options.title_alignment), if (options.bottom_title.len != 0) options.bottom_title else null, @intCast(options.bottom_title_alignment));

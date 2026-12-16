@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { BoxRenderable, InputRenderable, InputRenderableEvents, TextareaRenderable } from "@opentui/core"
+import type { KeyEvent, Renderable } from "@opentui/core"
 import { createTestRenderer, type MockInput, type TestRenderer } from "@opentui/core/testing"
 import { commandBindings } from "@opentui/keymap/extras"
 import {
@@ -9,7 +10,10 @@ import {
   registerTextareaMappingSuspension,
 } from "@opentui/keymap/addons/opentui"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
+import type { UseBindingsLayer as ReactLayer } from "@opentui/keymap/react"
+import type { UseBindingsLayer as SolidLayer } from "@opentui/keymap/solid"
 import { createDiagnosticHarness } from "../../../tests/diagnostic-harness.js"
+import type { LayerInput } from "../../../types.js"
 
 let renderer: TestRenderer
 let mockInput: MockInput
@@ -230,6 +234,11 @@ describe("edit buffer bindings addon", () => {
     }
 
     expect(layer.bindings).toEqual([{ key: "dd", cmd: "input.delete.line" }])
+
+    // Every hook layer type keeps the type of each LayerInput field; its index signature only admits extra fields.
+    type Declared = LayerInput<Renderable, KeyEvent>
+    type Layers = Parameters<typeof registerManagedTextareaLayer>[2] | ReactLayer | SolidLayer
+    void ([] as Pick<Layers, keyof Declared>[] satisfies Declared[])
   })
 
   test("registerManagedTextareaLayer ignores scoped fields passed by untyped callers", () => {

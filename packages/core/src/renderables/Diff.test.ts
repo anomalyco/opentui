@@ -9,6 +9,12 @@ import { MockTreeSitterClient } from "../testing/mock-tree-sitter-client.js"
 import type { SimpleHighlight } from "../lib/tree-sitter/types.js"
 import { settleDiffHighlighting } from "./__tests__/renderable-test-utils.js"
 import { CodeRenderable } from "./Code.js"
+import type { LineNumberRenderable } from "./LineNumberRenderable.js"
+
+/** The Diff's mounted code pane for `side`; the Diff needs an id. */
+function pane(diff: DiffRenderable, side: "left" | "right"): CodeRenderable {
+  return diff.findDescendantById(`${diff.id}-${side}-code`) as CodeRenderable
+}
 
 let currentRenderer: TestRenderer
 let syntaxStyle: SyntaxStyle
@@ -1478,10 +1484,10 @@ const listenerChurn: Array<[string, Partial<DiffRenderableOptions>, (diff: DiffR
 ]
 
 test.each(listenerChurn)("DiffRenderable - does not leak line-info listeners on %s", async (_name, options, change) => {
-  const diffRenderable = new DiffRenderable(currentRenderer, { diff: simpleDiff, syntaxStyle, ...options })
+  const diffRenderable = new DiffRenderable(currentRenderer, { id: "d", diff: simpleDiff, syntaxStyle, ...options })
   currentRenderer.root.add(diffRenderable)
   await renderOnce()
-  const panes = () => [(diffRenderable as any).leftCodeRenderable, (diffRenderable as any).rightCodeRenderable]
+  const panes = () => [pane(diffRenderable, "left"), pane(diffRenderable, "right")]
 
   for (let i = 0; i < 10; i++) {
     change(diffRenderable, i)
@@ -1613,49 +1619,6 @@ test("DiffRenderable - conceal defaults to false when not specified", async () =
   expect(diffRenderable.conceal).toBe(false)
 })
 
-test("DiffRenderable - gutter configuration updates work correctly", async () => {
-  const diffRenderable = new DiffRenderable(currentRenderer, {
-    id: "test-diff",
-    diff: simpleDiff,
-    view: "unified",
-    syntaxStyle,
-    showLineNumbers: true,
-    width: "100%",
-    height: "100%",
-  })
-
-  currentRenderer.root.add(diffRenderable)
-  await renderOnce()
-
-  const leftCodeRenderable = (diffRenderable as any).leftCodeRenderable
-  const leftSide = (diffRenderable as any).leftSide
-
-  // Verify initial state
-  expect(leftSide).toBeDefined()
-  expect(leftCodeRenderable).toBeDefined()
-  const initialListenerCount = leftCodeRenderable.listenerCount("line-info-change")
-
-  // Get initial frame to verify line numbers are showing
-  let frame = captureFrame()
-  expect(frame).toContain("function hello")
-
-  // Update multiple gutter configurations that trigger recreateGutter()
-  // Each of these calls setLineNumbers/setHideLineNumbers internally
-  for (let i = 0; i < 5; i++) {
-    diffRenderable.diff = simpleDiff.replace('"Hello"', `"Hello${i}"`)
-    await renderOnce()
-  }
-
-  // Verify listener count is stable
-  const finalListenerCount = leftCodeRenderable.listenerCount("line-info-change")
-  expect(finalListenerCount).toBe(initialListenerCount)
-
-  // Verify rendering still works
-  frame = captureFrame()
-  expect(frame).toContain("function hello")
-  expect(frame).toContain("Hello4") // Last update should be visible
-})
-
 test("DiffRenderable - target remains functional after multiple updates", async () => {
   const diffRenderable = new DiffRenderable(currentRenderer, {
     id: "test-diff",
@@ -1670,8 +1633,8 @@ test("DiffRenderable - target remains functional after multiple updates", async 
   currentRenderer.root.add(diffRenderable)
   await renderOnce()
 
-  const leftCodeRenderable = (diffRenderable as any).leftCodeRenderable
-  const rightCodeRenderable = (diffRenderable as any).rightCodeRenderable
+  const leftCodeRenderable = pane(diffRenderable, "left")
+  const rightCodeRenderable = pane(diffRenderable, "right")
 
   // Verify targets are responding to line-info-change events
   let leftEventFired = false
@@ -1719,8 +1682,8 @@ test("DiffRenderable - split view scroll is not synchronized by default", async 
   currentRenderer.root.add(diffRenderable)
   await renderOnce()
 
-  const leftCodeRenderable = (diffRenderable as any).leftCodeRenderable
-  const rightCodeRenderable = (diffRenderable as any).rightCodeRenderable
+  const leftCodeRenderable = pane(diffRenderable, "left")
+  const rightCodeRenderable = pane(diffRenderable, "right")
 
   expect(leftCodeRenderable).toBeTruthy()
   expect(rightCodeRenderable).toBeTruthy()
@@ -1756,8 +1719,8 @@ test("DiffRenderable - split view wheel scroll keeps panes synchronized", async 
   currentRenderer.root.add(diffRenderable)
   await renderOnce()
 
-  const leftCodeRenderable = (diffRenderable as any).leftCodeRenderable
-  const rightCodeRenderable = (diffRenderable as any).rightCodeRenderable
+  const leftCodeRenderable = pane(diffRenderable, "left")
+  const rightCodeRenderable = pane(diffRenderable, "right")
 
   expect(leftCodeRenderable).toBeTruthy()
   expect(rightCodeRenderable).toBeTruthy()
@@ -1814,6 +1777,7 @@ test("DiffRenderable - gutter remains in correct position after updates", async 
     // Line numbers should still be at the start
     expect(updatedContentLine).toBeDefined()
     expect(updatedContentLine).toMatch(/^\s*\d+/)
+    expect(frame).toContain(`Hello${i}`)
   }
 })
 
@@ -1838,9 +1802,9 @@ test("DiffRenderable - construction failure releases the panes it built", () => 
 })
 
 test("DiffRenderable - releases default syntax styles after replacing them with a borrowed style", () => {
-  const diff = new DiffRenderable(currentRenderer, { diff: simpleDiff, view: "split" })
+  const diff = new DiffRenderable(currentRenderer, { id: "d", diff: simpleDiff, view: "split" })
   currentRenderer.root.add(diff)
-  const defaults = [diff["leftCodeRenderable"]!.syntaxStyle, diff["rightCodeRenderable"]!.syntaxStyle]
+  const defaults = [pane(diff, "left").syntaxStyle, pane(diff, "right").syntaxStyle]
   const borrowed = SyntaxStyle.create(currentRenderer.nativeScene)
 
   try {
@@ -1869,8 +1833,8 @@ test.each(["destroy", "destroyRecursively"] as const)("DiffRenderable - %s frees
   currentRenderer.root.add(diffRenderable)
   await renderOnce()
 
-  const leftCodeRenderable = (diffRenderable as any).leftCodeRenderable
-  const rightCodeRenderable = (diffRenderable as any).rightCodeRenderable
+  const leftCodeRenderable = pane(diffRenderable, "left")
+  const rightCodeRenderable = pane(diffRenderable, "right")
 
   // Update multiple times to potentially create leaks
   for (let i = 0; i < 5; i++) {
@@ -1895,6 +1859,7 @@ test.each(["destroy", "destroyRecursively"] as const)("DiffRenderable - %s frees
   await renderOnce()
 
   const warn = spyOn(console, "warn")
+  const createStyle = spyOn(SyntaxStyle, "create")
   try {
     diffRenderable[cleanup]()
     for (const node of [...sides, ...errorNodes, leftCodeRenderable, rightCodeRenderable]) {
@@ -1910,9 +1875,10 @@ test.each(["destroy", "destroyRecursively"] as const)("DiffRenderable - %s frees
     expect(diffRenderable.getHunkRowOffsets()).toEqual([0])
     await Promise.resolve()
     expect(Renderable.renderablesByNumber.size).toBe(live)
-    expect((diffRenderable as any).fallbackSyntaxStyle).toBeUndefined()
+    expect(createStyle).not.toHaveBeenCalled()
     expect(warn).not.toHaveBeenCalled()
   } finally {
+    createStyle.mockRestore()
     warn.mockRestore()
     for (const node of [...sides, ...errorNodes]) node.destroyRecursively()
   }
@@ -1955,7 +1921,7 @@ test("DiffRenderable - line numbers update correctly after resize causes wrappin
   renderer.root.add(diffRenderable)
   await renderOnce()
 
-  const leftCodeRenderable = (diffRenderable as any).leftCodeRenderable
+  const leftCodeRenderable = pane(diffRenderable, "left")
 
   let lineInfoChangeEmitted = false
   const lineInfoChangeListener = () => {
@@ -2020,10 +1986,16 @@ test.each(["unified", "split"] as const)(
   async (view) => {
     const names = ["fg", "selectionBg", "selectionFg"] as const
     const initial = { fg: "#000000", selectionBg: "#111111", selectionFg: RGBA.fromValues(0.2, 0.2, 0.2, 1) }
-    const diffRenderable = new DiffRenderable(currentRenderer, { diff: simpleDiff, view, syntaxStyle, ...initial })
+    const diffRenderable = new DiffRenderable(currentRenderer, {
+      id: "d",
+      diff: simpleDiff,
+      view,
+      syntaxStyle,
+      ...initial,
+    })
     currentRenderer.root.add(diffRenderable)
     await renderOnce()
-    const panes = [(diffRenderable as any).leftCodeRenderable, (diffRenderable as any).rightCodeRenderable]
+    const panes = [pane(diffRenderable, "left"), pane(diffRenderable, "right")]
     if (view === "unified") panes.pop()
 
     for (const colors of [initial, { fg: "#333333", selectionBg: RGBA.fromHex("#444444"), selectionFg: "#555555" }]) {
@@ -2051,7 +2023,7 @@ test("DiffRenderable - split view with word wrapping: changing diff content shou
   const renderOnce = testRenderer.renderOnce
   const captureFrame = testRenderer.captureCharFrame
   const captureHighlightedFrame = async (diff: DiffRenderable) => {
-    const panes = ["leftCodeRenderable", "rightCodeRenderable"].map((name) => Reflect.get(diff, name) as CodeRenderable)
+    const panes = [pane(diff, "left"), pane(diff, "right")]
     // Alignment after highlighting can change padding and start another highlight during render.
     for (let round = 0; round < 8; round++) {
       const pending = panes.map((pane) => pane.highlightingDone)
@@ -2295,15 +2267,15 @@ test("DiffRenderable - split view with word wrapping: changing diff content shou
 test.each(["unified", "split"] as const)(
   "DiffRenderable - line color methods update every gutter in %s view",
   (view) => {
-    const diffRenderable = new DiffRenderable(currentRenderer, { diff: multiLineDiff, view, syntaxStyle })
+    const diffRenderable = new DiffRenderable(currentRenderer, { id: "d", diff: multiLineDiff, view, syntaxStyle })
     currentRenderer.root.add(diffRenderable)
-    const sides = [(diffRenderable as any).leftSide, (diffRenderable as any).rightSide].slice(
-      0,
-      view === "split" ? 2 : 1,
-    )
+    const sides = ["d-left", "d-right"]
+      .slice(0, view === "split" ? 2 : 1)
+      .map((id) => diffRenderable.findDescendantById(id) as LineNumberRenderable)
     const expectColors = (lines: number[], color?: string, part: "gutter" | "content" = "gutter") => {
       for (const side of sides) {
-        for (const line of lines) expect(side.getLineColors()[part].get(line)).toEqual(color && parseColor(color))
+        for (const line of lines)
+          expect(side.getLineColors()[part].get(line)).toEqual(color ? parseColor(color) : undefined)
       }
     }
 
@@ -2357,7 +2329,7 @@ test("DiffRenderable - getHunkRowOffsets accounts for wrapped lines (unified)", 
   currentRenderer.root.add(diffRenderable)
   await renderOnce()
 
-  const leftCode = (diffRenderable as any).leftCodeRenderable
+  const leftCode = pane(diffRenderable, "left")
   const sources: number[] = leftCode.lineInfo.lineSources
 
   // The wrapped line in the first hunk pushes the later hunks down by extra visual rows.

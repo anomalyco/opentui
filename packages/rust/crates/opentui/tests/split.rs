@@ -260,11 +260,16 @@ fn a_footer_image_takes_its_cell_size_from_the_whole_terminal() {
     image.set_layout(LayoutProperty::FixedHeight(Length::Cells(4.0))).expect("size the image");
     let pixels = Image::from_rgba(harness.host().context(), 400, 400, &[255; 400 * 400 * 4]).expect("make pixels");
     image.set_image(Some(&pixels), ImageFit::Cover, ImageProtocol::Kitty).expect("show the pixels");
+    assert_eq!(harness.host().session().resolution(), None);
     harness.link.send_input(b"\x1b[4;480;800t");
     harness.frame();
+    assert_eq!(harness.host().session().resolution(), Some((800, 480)));
     let output = shown(&harness.link.take_output(usize::MAX));
     let sizes: Vec<&str> = output.split(",s=").skip(1).map(|size| size.split(",i=").next().unwrap_or("")).collect();
     assert_eq!(sizes, ["160,v=80"]);
+    // As Core's `renderer.resolution`, a resize forgets it until the terminal answers again.
+    harness.resize(100, 24);
+    assert_eq!(harness.host().session().resolution(), None);
     harness.shutdown();
 }
 
@@ -297,6 +302,42 @@ fn a_surface_commits_rows_as_they_settle_as_core() {
             ("close", Harness::shutdown),
         ],
     );
+}
+
+// A writer streaming Markdown commits the rows of its committed blocks, as Core's children's `y` and `height` place
+// them; Core's scrollback surface test runs the same rows.
+#[test]
+fn markdown_blocks_report_their_surface_rows_as_core() {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../core/src/tests/markdown-block-rows.conformance.json")).unwrap();
+    for row in corpus["rows"].as_array().unwrap() {
+        let width = row[2].as_u64().unwrap() as u16;
+        let harness = Harness::start_with(width, 24, 3, 1, None);
+        let surface = harness.scrollback.surface(true).expect("create a surface");
+        let markdown = Markdown::new(harness.scrollback.app()).streaming(true);
+        surface.root().add(&markdown);
+        for chunk in row[1].as_array().unwrap() {
+            markdown.append(chunk.as_str().unwrap());
+        }
+        surface.render().expect("render the surface");
+        let rows: Vec<[u32; 2]> = markdown.block_rows().iter().map(|rows| [rows.start, rows.end]).collect();
+        let expected: Vec<[u32; 2]> = serde_json::from_value(row[4].clone()).unwrap();
+        assert_eq!(markdown.committed_block_count() as u64, row[3], "{}", row[0]);
+        assert_eq!(rows, expected, "{}", row[0]);
+    }
+    // The committed blocks but the last block go out, from the first block's top to the last one's bottom.
+    let harness = Harness::start_with(24, 24, 3, 1, None);
+    let surface = harness.scrollback.surface(true).expect("create a surface");
+    let markdown = Markdown::new(harness.scrollback.app()).streaming(true);
+    surface.root().add(&markdown);
+    markdown.append("# Title\n\nA paragraph long enough to wrap at this width.\n\n```\none\n```\n\ntail");
+    surface.render().expect("render the surface");
+    let blocks = markdown.block_rows();
+    let committed = (markdown.committed_block_count() as usize).min(blocks.len() - 1);
+    let rows = surface.commit_rows(blocks[0].start, blocks[committed - 1].end, None, true).expect("commit").unwrap();
+    let text = rows.buffer.capture().expect("capture").text();
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    assert_eq!(lines, ["Title", "", "A paragraph long enough", "to wrap at this width.", "", "one"]);
 }
 
 // Expected: a footer height set before the terminal is set up sizes the renderer, as Core's `footerHeight` setter

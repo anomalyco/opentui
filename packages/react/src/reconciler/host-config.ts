@@ -1,8 +1,14 @@
-import { ImageRenderable, TextNodeRenderable, TextRenderable, type Renderable } from "@opentui/core"
+import {
+  ImageRenderable,
+  LineNumberRenderable,
+  TextNodeRenderable,
+  TextRenderable,
+  type Renderable,
+} from "@opentui/core"
 import pkgJson from "../../package.json" with { type: "json" }
 import { createContext } from "react"
 import type { HostConfig, ReactContext } from "react-reconciler"
-import { DefaultEventPriority, NoEventPriority } from "react-reconciler/constants.js"
+import { DefaultEventPriority, DiscreteEventPriority, NoEventPriority } from "react-reconciler/constants.js"
 import { getComponentCatalogue } from "../components/index.js"
 import { textNodeKeys, type TextNodeKey } from "../components/text.js"
 import type { Container, HostContext, Instance, Props, PublicInstance, TextInstance, Type } from "../types/host.js"
@@ -10,6 +16,13 @@ import { getNextId } from "../utils/id.js"
 import { setInitialProperties, updateProperties } from "../utils/index.js"
 
 let currentUpdatePriority = NoEventPriority
+// A key or paste makes the updates of the current task discrete, as a browser's key events do.
+let inInputEvent = false
+
+export function startInputEvent() {
+  if (!inInputEvent) queueMicrotask(() => (inInputEvent = false))
+  inInputEvent = true
+}
 
 function initialInstanceProps(type: Type, props: Props): Props {
   if (type !== "image" || props.source === undefined) return props
@@ -78,10 +91,12 @@ export const hostConfig: HostConfig<
   // Remove a child from a parent. During coordinated teardown (for example
   // renderer.destroy() triggering root.unmount() via onDestroy) the renderable
   // tree may already be destroyed when React commits its deletion effects, so
-  // an already-detached child is expected and must not be re-removed.
+  // an already-detached child is expected and must not be re-removed. A
+  // line-number's only attached child is its target, which it must release.
   removeChild(parent: Instance, child: Instance) {
     if (!child.parent) return
-    parent.remove(child)
+    if (parent instanceof LineNumberRenderable) parent.clearTarget()
+    else parent.remove(child)
   },
 
   // Insert a child before another child
@@ -150,7 +165,8 @@ export const hostConfig: HostConfig<
   noTimeout: -1,
 
   shouldAttemptEagerTransition() {
-    return true
+    // Forcing synchronous transitions replaces visible content with the Suspense fallback.
+    return false
   },
 
   // Finalize initial children
@@ -227,7 +243,7 @@ export const hostConfig: HostConfig<
       return currentUpdatePriority
     }
 
-    return DefaultEventPriority
+    return inInputEvent ? DiscreteEventPriority : DefaultEventPriority
   },
 
   maySuspendCommit() {

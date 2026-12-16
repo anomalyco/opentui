@@ -5,11 +5,11 @@
 use opentui::Status;
 use opentui::prelude::*;
 use opentui::testing::TestApp;
-use opentui::widget::{ImageFit, VideoEvent, VideoInfo, VideoView};
+use opentui::widget::{Crop, ImageFit, VideoEvent, VideoInfo, VideoView};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 160x90, 24 fps, 2 s, with an AAC track.
 const WITH_AUDIO: &str = "testsrc-160x90-24fps-2s.mp4";
@@ -44,17 +44,16 @@ fn video(app: &TestApp) -> (VideoView, Rc<RefCell<Vec<VideoEvent>>>) {
     (video, events)
 }
 
-/// Paints and lets real time pass, as a running app does, until `done` holds; the first paint follows play() at once.
+/// Paints and lets real time pass, as a running app does, until `done` holds, for at most ten seconds; the first paint
+/// follows play() at once.
 fn play_until(app: &TestApp, mut done: impl FnMut() -> bool) {
-    for _ in 0..500 {
-        if done() {
-            return;
-        }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "playback did not get there in time");
         app.advance(Duration::from_millis(10));
         app.render();
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("playback did not get there in time");
 }
 
 fn times(events: &[VideoEvent]) -> usize {
@@ -65,7 +64,8 @@ fn times(events: &[VideoEvent]) -> usize {
 fn opening_reports_metadata_and_paints_the_first_frame_while_paused() {
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
-    let Some(info) = open(&video.audio(false), WITH_AUDIO) else { return };
+    let corner = Crop { left: 0, top: 0, width: 16, height: 9 };
+    let Some(info) = open(&video.audio(false).crop(Some(corner)), WITH_AUDIO) else { return };
     // Without audio playback opens no device, and the file still reports its track.
     assert_eq!((info.width, info.height, info.fps, info.has_audio), (160, 90, 24.0, true));
     assert!(info.duration > Duration::from_millis(1900), "{:?}", info.duration);
@@ -84,6 +84,14 @@ fn opening_reports_metadata_and_paints_the_first_frame_while_paused() {
         capture.cells.iter().filter(|cell| cell.symbol != " " || cell.bg != app.theme().background).count()
     };
     assert_eq!((painted(ImageFit::Fill), painted(ImageFit::Contain) < 24), (24, true));
+    // Core's `crop`, in video pixels, set before the file opened: a corner of the paused frame fills the view, one
+    // outside the frame keeps it, and `None` shows the whole frame again.
+    let cells = || app.render().cells.iter().map(|cell| cell.bg).collect::<Vec<_>>();
+    let corner_cells = cells();
+    video.crop(Some(Crop { left: 145, ..corner }));
+    assert_eq!(cells(), corner_cells);
+    video.crop(None);
+    assert_ne!(cells(), corner_cells);
 }
 
 #[test]
@@ -109,21 +117,27 @@ fn playing_ticks_at_max_fps_until_paused() {
     video.max_fps(20);
     app.advance(Duration::from_secs(1));
     assert_eq!(times(&events.borrow()), 30, "a new rate takes effect while playing");
-    // Live option changes send only themselves; a volume change keeps the frames coming.
-    let mut frames = std::collections::HashSet::new();
-    for step in 0..40 {
+    // Live option changes send only themselves; a volume change keeps the frames coming. Looping keeps the clip from
+    // ending, however slowly a loaded machine decodes it.
+    video.looping(true);
+    let (mut frames, deadline) = (std::collections::HashSet::new(), Instant::now() + Duration::from_secs(10));
+    for step in 0.. {
+        if frames.len() > 5 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{} distinct frames", frames.len());
         video.volume(if step % 2 == 0 { 0.5 } else { 1.0 });
         std::thread::sleep(Duration::from_millis(15));
         app.advance(Duration::from_millis(15));
         frames.insert(format!("{:?}", app.render().cells));
     }
-    assert!(frames.len() > 5, "{} distinct frames", frames.len());
     app.try_render().unwrap();
     events.borrow_mut().clear();
     video.pause();
     let position = video.state().unwrap().current_time;
     assert_eq!(*events.borrow(), [VideoEvent::Pause, VideoEvent::Time(position)]);
     assert!(!video.is_playing());
+    // Real time for a decoder that kept running to show itself; a longer wait only makes the check stricter.
     std::thread::sleep(Duration::from_millis(40));
     app.advance(Duration::from_secs(1));
     assert_eq!(events.borrow().len(), 2, "no ticks while paused");
@@ -146,6 +160,7 @@ fn seeks_clamp_and_playback_reports_its_end_and_failures_drawn_or_not() {
     assert_eq!(*events.borrow(), expected, "past the end clamps");
     for (name, visible, from, last) in [
         (SILENT, false, info.duration - Duration::from_millis(30), VideoEvent::Ended),
+        (SILENT, false, info.duration, VideoEvent::Ended),
         (
             SWITCH,
             true,
@@ -154,8 +169,8 @@ fn seeks_clamp_and_playback_reports_its_end_and_failures_drawn_or_not() {
         ),
     ] {
         open(&video.visible(visible), name).unwrap();
-        video.seek(from);
         video.play();
+        video.seek(from);
         events.borrow_mut().clear();
         play_until(&app, || events.borrow().iter().any(|event| !matches!(event, VideoEvent::Time(_))));
         assert_eq!(events.borrow().last(), Some(&last), "{name}");
@@ -260,4 +275,15 @@ fn failed_opens_return_the_detail_and_play_waits_for_the_next_file() {
     video.audio(false);
     assert!(video.is_playing());
     assert!(video.state().unwrap().current_time < Duration::from_secs(1));
+}
+
+/// FFmpeg's number scanning brings MinGW's into the Windows static library. A program whose C code calls the C
+/// runtime's `strtod` must still link with it: on x64 MSVC with the static C runtime, `strtold` was defined twice.
+#[test]
+fn links_beside_the_c_runtime_strtod() {
+    unsafe extern "C" {
+        fn strtod(text: *const std::ffi::c_char, end: *mut *mut std::ffi::c_char) -> f64;
+    }
+    // SAFETY: a NUL-terminated string and no end pointer.
+    assert_eq!(unsafe { strtod(c"2.5".as_ptr(), std::ptr::null_mut()) }, 2.5);
 }

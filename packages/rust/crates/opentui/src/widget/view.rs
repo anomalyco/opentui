@@ -158,7 +158,7 @@ impl View {
         self.clone()
     }
 
-    /// The titles' color; the border color by default.
+    /// The titles' color; each title's side border color by default.
     pub fn title_color(&self, color: Color) -> Self {
         self.0.element.update_titles(|titles| titles.title_color = Some(color));
         self.clone()

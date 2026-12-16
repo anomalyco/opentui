@@ -189,10 +189,11 @@ test "renderer emits Sixel only with known pixel dimensions" {
     const image_handle: u32 = 1;
     test_renderer.renderer.terminal.caps.sixel = true;
     test_renderer.renderer.terminal.multiplexer = .none;
+    test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 2, .pixel_width = 6, .pixel_height = 3 };
 
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
-    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q") != null);
+    try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1bP0;1;0q\"1;1;1;1#") != null);
     try std.testing.expectEqual(@as(u64, 1), test_renderer.renderer.sixelCacheMisses);
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
@@ -208,6 +209,24 @@ test "renderer emits Sixel only with known pixel dimensions" {
     test_renderer.renderer.getNextBuffer().popOpacity();
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expectEqual(@as(u64, 2), test_renderer.renderer.sixelCacheMisses);
+}
+
+// A Sixel never covers more than its cells, and loses under two pixels.
+test "fitPixels keeps a Sixel within its cells" {
+    for (8..25) |scale_eighths| for (20..61) |cell_device_pixels| {
+        const cell = cell_device_pixels * 8; // In pixels / scale_eighths, so it stays an integer.
+        for ([_]usize{ 24, 50, 80 }) |terminal| for (1..terminal + 1) |cells| {
+            const total = (terminal * cell + scale_eighths / 2) / scale_eighths;
+            const drawn = (cells * total + terminal / 2) / terminal;
+            const sent = CliRenderer.fitPixels(@intCast(drawn), @intCast(cells), @intCast(total), @intCast(terminal));
+            if (total % terminal == 0) {
+                try std.testing.expectEqual(drawn, sent);
+            } else {
+                try std.testing.expect(sent * scale_eighths <= cells * cell);
+                try std.testing.expect((sent + 2) * scale_eighths > cells * cell);
+            }
+        };
+    };
 }
 
 test "renderer separates translucent Sixel cache entries by cell geometry" {
@@ -493,6 +512,32 @@ test "renderer honors forced Sixel through tmux independently of tmux DA" {
     try std.testing.expect(std.mem.find(u8, output, "\x1b\x1bP0;1;0q") != null);
 }
 
+test "renderer avoids automatic synchronized redraws over live tmux Sixel" {
+    // A frame keeps the terminal's sync wrapper unless, in tmux on auto, it shows a Sixel.
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const value = try image.createFromRgba(std.testing.allocator, &[_]u8{ 255, 0, 0, 255 }, 1, 1, 4);
+    defer value.deinit();
+    // Bit n of `shown`: frame n draws the Sixel. Each frame writes its own digit, so it paints.
+    for ([_]bool{ false, true }) |tmux| for (std.enums.values(terminal_mod.SynchronizedOutput)) |mode| for (0..16) |shown| {
+        errdefer std.debug.print("tmux={} mode={t} shown={b:0>4}\n", .{ tmux, mode, shown });
+        var target = try TestRenderer.create(std.testing.allocator, 4, 2, &pools.graphemes, &pools.links);
+        defer target.deinit();
+        target.renderer.terminal.multiplexer = if (tmux) .tmux else .none;
+        target.renderer.terminal.synchronized_output = mode;
+        for (0..4) |frame| {
+            const next = target.renderer.getNextBuffer();
+            if (shown >> @intCast(frame) & 1 == 1) try std.testing.expect(try next.drawImage(value, 1, 0, 0, 2, 1, 2, 2, 0, 0, 1, 1, .sixel));
+            try next.drawText("0123"[frame..][0..1], 0, 1, .{ 255, 255, 255, 255 }, null, 0);
+            try std.testing.expectEqual(renderer.RenderStatus.rendered, target.render(false));
+            const sixel = tmux and mode == .auto and shown >> @intCast(frame) & 1 == 1;
+            const wrapped = target.renderer.terminal.synchronizedOutput() and !sixel;
+            try std.testing.expectEqual(wrapped, std.mem.startsWith(u8, target.lastOutput(), ansi.ANSI.syncSet));
+            try std.testing.expectEqual(wrapped, std.mem.endsWith(u8, target.lastOutput(), ansi.ANSI.syncReset));
+        }
+    };
+}
+
 test "renderer enables focus tracking after late tmux detection without passthrough probes" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
@@ -544,6 +589,25 @@ test "renderer honors global image protocol override for auto placements" {
     try std.testing.expect(try test_renderer.renderer.getNextBuffer().drawImage(value, image_handle, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, .auto));
     try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
     try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), "\x1b_Ga=t") != null);
+
+    // In auto, xterm.js chooses what it would choose without Kitty graphics.
+    const terminal = &test_renderer.renderer.terminal;
+    terminal.image_protocol = .auto;
+    terminal.processCapabilityResponse("\x1bP>|xterm.js(6.1.0)\x1b\\");
+    for ([_]bool{ false, true }) |sixel| {
+        terminal.caps.sixel = sixel;
+        terminal.caps.kitty_graphics = false;
+        const without_kitty = test_renderer.renderer.resolveImageProtocol(.auto);
+        terminal.caps.kitty_graphics = true;
+        try std.testing.expectEqual(without_kitty, test_renderer.renderer.resolveImageProtocol(.auto));
+    }
+
+    // In tmux a Kitty placement lands where the outer terminal's cursor was, so no request or setting gets Kitty.
+    terminal.multiplexer = .tmux;
+    for (std.enums.values(image.RenderProtocol)) |requested| for (std.enums.values(terminal_mod.ImageProtocol)) |configured| {
+        terminal.image_protocol = configured;
+        try std.testing.expect(test_renderer.renderer.resolveImageProtocol(requested) != .kitty);
+    };
 }
 
 test "renderer keeps unresolved Sixel fallback frames as no-ops" {
@@ -680,27 +744,31 @@ test "renderer preserves terminal semantics when replaying cells over Sixel" {
     try std.testing.expect(std.mem.find(u8, replay, "\x1b[0m\x1b[1;3H") != null);
 }
 
-test "renderer explicit width gives OSC 66 at most 7 cells and pads a wider glyph with spaces" {
+test "renderer explicit width gives OSC 66 at most 7 cells, pads a wider glyph with spaces, and skips Kitty placeholders" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
     const family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
     const men = "\u{1f468}" ++ utils.repeat(u8, "\u{200d}\u{1f468}", 7);
+    const placeholder = "\u{10eeee}\u{305}\u{30d}";
     // Kitty clamps w to 7 and foot ignores a larger w, so the spaces keep | at the glyph's last cell + 1.
-    const rows = [_]struct { []const u8, []const u8 }{
-        .{ family, "\x1b]66;w=6;" ++ family ++ "\x1b\\|" },
-        .{ family ++ "\u{200d}\u{1f466}", "\x1b]66;w=7;" ++ family ++ "\u{200d}\u{1f466}\x1b\\ |" },
-        .{ men, "\x1b]66;w=7;" ++ men ++ "\x1b\\" ++ utils.repeat(u8, " ", 9) ++ "|" },
+    // Kitty and Ghostty draw no image for a Kitty Unicode placeholder inside OSC 66; one measured wider keeps it.
+    const rows = [_]struct { @FieldType(terminal_mod.Capabilities, "unicode"), []const u8, []const u8 }{
+        .{ .wcwidth, placeholder ++ "界", placeholder ++ "\x1b]66;w=2;界\x1b\\|" },
+        .{ .unicode, "\u{10eeee}\u{fe0f}", "\x1b]66;w=2;\u{10eeee}\u{fe0f}\x1b\\|" },
+        .{ .wcwidth, family, "\x1b]66;w=6;" ++ family ++ "\x1b\\|" },
+        .{ .wcwidth, family ++ "\u{200d}\u{1f466}", "\x1b]66;w=7;" ++ family ++ "\u{200d}\u{1f466}\x1b\\ |" },
+        .{ .wcwidth, men, "\x1b]66;w=7;" ++ men ++ "\x1b\\" ++ utils.repeat(u8, " ", 9) ++ "|" },
     };
     for (rows) |row| {
         var test_renderer = try TestRenderer.create(std.testing.allocator, 20, 1, &pools.graphemes, &pools.links);
         defer test_renderer.deinit();
-        test_renderer.renderer.terminal.caps.unicode = .wcwidth;
+        test_renderer.renderer.terminal.caps.unicode = row[0];
         test_renderer.renderer.terminal.caps.explicit_width = true;
         test_renderer.renderer.syncWidthMethod();
         var line: [64]u8 = undefined;
-        try test_renderer.renderer.getNextBuffer().drawText(try std.fmt.bufPrint(&line, "{s}|", .{row[0]}), 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
+        try test_renderer.renderer.getNextBuffer().drawText(try std.fmt.bufPrint(&line, "{s}|", .{row[1]}), 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
         try std.testing.expectEqual(renderer.RenderStatus.rendered, test_renderer.render(true));
-        try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), row[1]) != null);
+        try std.testing.expect(std.mem.find(u8, test_renderer.memory.lastWrite(), row[2]) != null);
     }
 }
 
@@ -829,6 +897,29 @@ test "renderer updates text after a default-ignorable code point where Ghostty s
         defer std.testing.allocator.free(screen);
         try std.testing.expectEqualStrings(row[1], std.mem.trimEnd(u8, screen, " "));
     }
+}
+
+test "renderer keeps every glyph under a translucent fill on screen" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    const text = "a界b😀c";
+    var test_renderer = try TestRenderer.create(std.testing.allocator, 7, 1, &pools.graphemes, &pools.links);
+    defer test_renderer.deinit();
+    var terminal: ghostty_vt.vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 7, .rows = 1 });
+    defer terminal.deinit(std.testing.allocator);
+    var stream = terminal.vtStream();
+    defer stream.deinit();
+    // Wherever its edges cut narrow or wide glyphs, a fill with alpha below 255 dims the text and keeps all of it.
+    for (0..7) |x| for (1..8 - x) |width| for ([_]u8{ 1, 150, 254 }) |alpha| {
+        const next = test_renderer.renderer.getNextBuffer();
+        try next.drawText(text, 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
+        next.fillRect(@intCast(x), 0, @intCast(width), 1, ansi.rgbColor(0, 0, 255, alpha));
+        _ = test_renderer.render(false);
+        stream.nextSlice(test_renderer.memory.lastWrite());
+        const screen = try terminal.plainString(std.testing.allocator);
+        defer std.testing.allocator.free(screen);
+        try std.testing.expectEqualStrings(text, screen);
+    };
 }
 
 test "renderer closes each attributed run before the next run starts" {
@@ -1503,9 +1594,9 @@ test "renderer - clipboard allocates one exact encoded sequence" {
     const output = try clipboardSequence(test_renderer.renderer, &payload);
     defer std.testing.allocator.free(output);
 
-    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 9, output.len);
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 8, output.len);
     try std.testing.expect(std.mem.startsWith(u8, output, "\x1b]52;c;QUFB"));
-    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x07"));
 }
 
 test "renderer - clipboard wraps OSC 52 in tmux DCS passthrough" {
@@ -1521,11 +1612,11 @@ test "renderer - clipboard wraps OSC 52 in tmux DCS passthrough" {
     const output = try clipboardSequence(test_renderer.renderer, &payload);
     defer std.testing.allocator.free(output);
 
-    // Envelope: "\x1bPtmux;" (7) + bare sequence (base64 + 9) with both inner
-    // ESC bytes doubled (+2) + "\x1b\\" (2) = base64 + 20.
-    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 20, output.len);
+    // Envelope: "\x1bPtmux;" (7) + bare sequence (base64 + 8) with its one inner
+    // ESC doubled (+1) + "\x1b\\" (2) = base64 + 18.
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(payload.len) + 18, output.len);
     try std.testing.expect(std.mem.startsWith(u8, output, "\x1bPtmux;\x1b\x1b]52;c;QUFB"));
-    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x1b\x1b\\\x1b\\"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "QUE=\x07\x1b\\"));
 }
 
 test "renderer - clipboard chunks OSC 52 in screen DCS passthrough" {
@@ -3107,12 +3198,13 @@ test "renderer - split scrollback emits native Sixel images when placement geome
     defer snapshot.deinit();
     try std.testing.expect(try snapshot.drawImage(value, image_handle, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1, .auto));
     _ = test_renderer.renderer.resetSplitScrollback(2, 2);
+    test_renderer.renderer.image_resolution = .{ .terminal_width = 4, .terminal_height = 3, .pixel_width = 6, .pixel_height = 5 };
 
     const result = test_renderer.commitSplit(snapshot, 1, false, true, 2, false);
     try std.testing.expectEqual(renderer.RenderStatus.rendered, result);
 
     const output = test_renderer.memory.lastWrite();
-    try std.testing.expect(std.mem.find(u8, output, "\x1bP0;1;0q") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1bP0;1;0q\"1;1;1;1#") != null);
     try std.testing.expect(std.mem.find(u8, output, ansi.ANSI.saveCursorState) != null);
     try std.testing.expect(std.mem.find(u8, output, ansi.ANSI.restoreCursorState) != null);
     try std.testing.expect(std.mem.find(u8, output, "█") == null);
@@ -4068,8 +4160,9 @@ test "FeedBackend - skipped frame retries unsent terminal controls" {
 }
 
 // 413: a frame publishes the image uploads that fit it, in placement order, and later frames send
-// the rest; a frame that fits is published byte for byte, and an upload larger than a frame draws
-// as blocks. The limit is the first frame's measured cells plus the uploads in `fit`, plus `delta`.
+// the rest; a frame that fits is published byte for byte, and an upload larger than a frame is sent
+// as a copy that fits one, or draws as blocks when no copy can. The limit is the first frame's
+// measured cells plus the uploads in `fit`, plus `delta`.
 test "FeedBackend - image uploads wait for the frames they fit" {
     const Row = struct {
         name: []const u8,
@@ -4091,13 +4184,18 @@ test "FeedBackend - image uploads wait for the frames they fit" {
         solid_second: bool = false,
         remove_first_at: ?u32 = null,
         retransport: bool = false,
-        // A pixel size for every image, a crop of its middle 16x16, and text the last uploading
-        // frame sends.
+        // A pixel size for every image, a crop of its middle 16x16, and text a frame sends.
         pixels: ?u32 = null,
         crop: bool = false,
         sends: ?[]const u8 = null,
-        // The images move a cell right from this frame on.
+        // The images move a cell right from this frame on; a cell covers the top-left cell.
         move_at: ?u32 = null,
+        cover: bool = false,
+        // The source rectangle, 12 pixels shorter, starts 4 pixels down and moves down 4 pixels on
+        // frames 1 and 2 (a scroll); the upload must be the whole image resized.
+        scroll: bool = false,
+        // From this frame on, the images have no pixel size (a terminal resize clears it).
+        unsized_at: ?u32 = null,
         // The 32x32 image: compressible, noise, noise as a PNG, or two rows of opaque noise
         // repeated, as a PNG (small as a PNG, large as a Sixel).
         big: enum { pixels, noise, png, rows_png } = .pixels,
@@ -4121,25 +4219,40 @@ test "FeedBackend - image uploads wait for the frames they fit" {
         .{ .name = "kitty one a frame in order", .protocol = .kitty, .sizes = &.{ 16, 16, 16, 16 }, .fit = 0b0001, .uploads = &.{ &.{1}, &.{2}, &.{3}, &.{4} } },
         .{ .name = "kitty resize while one waits", .protocol = .kitty, .sizes = &.{ 16, 16, 16 }, .fit = 0b011, .resize = true, .uploads = &.{ &.{ 1, 2 }, &.{3} } },
         .{ .name = "kitty changing image does not starve", .protocol = .kitty, .sizes = &.{ 16, 16, 16 }, .fit = 0b001, .changing = true, .uploads = &.{ &.{1}, &.{2}, &.{1}, &.{3} } },
-        .{ .name = "kitty alone over a frame", .protocol = .kitty, .sizes = &.{16}, .cells = false, .fit = 0b1, .delta = -1, .retransport = true, .uploads = &.{&.{}}, .blocks = 1 },
-        .{ .name = "kitty alone over a frame, size changes twice", .protocol = .kitty, .sizes = &.{16}, .cells = false, .fit = 0b1, .delta = -1, .growing = true, .uploads = &.{ &.{}, &.{}, &.{}, &.{} }, .blocks = 1 },
-        // 419: the full 32x32 image is over the frame, a copy at the placement's 24x24 pixels fits.
-        // The copy follows size changes, and moved later, it is placed again, not sent again.
-        .{ .name = "kitty copy at the placement fits", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .growing = true, .fit = 0, .delta = 3500, .sends = "f=32,s=26,v=26,", .move_at = 3, .uploads = &.{ &.{}, &.{1}, &.{1}, &.{} } },
+        .{ .name = "kitty alone over a frame", .protocol = .kitty, .sizes = &.{16}, .cells = false, .fit = 0b1, .delta = -1, .retransport = true, .sends = "c=4,r=2,x=0,y=0,w=14,h=14,", .uploads = &.{ &.{}, &.{1} } },
+        // Runs around a cover map the copy's pixels.
+        .{ .name = "kitty copy under a cover", .protocol = .kitty, .sizes = &.{16}, .cells = false, .fit = 0b1, .delta = -1, .cover = true, .sends = "x=0,y=7,w=14,h=7,", .uploads = &.{ &.{}, &.{1} } },
+        // A pixel size that grows keeps a copy sized by the frame.
+        .{ .name = "kitty alone over a frame, size changes twice", .protocol = .kitty, .sizes = &.{16}, .cells = false, .fit = 0b1, .delta = -1, .growing = true, .uploads = &.{ &.{}, &.{1}, &.{}, &.{} } },
+        // 419: the full 32x32 image is over the frame by its known size, so its first frame sends a copy
+        // of the whole image that fits. Size changes and a move place it again, not send it again.
+        .{ .name = "kitty whole copy fits", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .growing = true, .fit = 0, .delta = 3500, .sends = "f=32,s=24,v=24,", .move_at = 3, .uploads = &.{ &.{1}, &.{}, &.{}, &.{} } },
         // Another image or opacity, or a copy by the 4x rule that grows out of it, tries the full
         // image again.
+        .{ .name = "kitty whole copy scrolls", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .scroll = true, .fit = 0, .delta = 3500, .sends = "x=0,y=9,w=24,h=15,", .uploads = &.{ &.{1}, &.{}, &.{} } },
         .{ .name = "kitty copy by the rule grows out of it", .protocol = .kitty, .sizes = &.{32}, .pixels = 16, .growing = true, .fit = 0b1, .delta = 6000, .sends = "f=32,s=32,v=32,", .uploads = &.{ &.{1}, &.{1} } },
         .{ .name = "kitty copy by the rule waits, then grows out of it", .protocol = .kitty, .sizes = &.{32}, .pixels = 16, .growing = true, .text = true, .fit = 0, .delta = 500, .sends = "f=32,s=32,v=32,", .uploads = &.{ &.{}, &.{1} } },
-        .{ .name = "kitty copy of a crop, then a crop that fits", .protocol = .kitty, .sizes = &.{32}, .pixels = 16, .crop = true, .swap_at = 2, .fit = 0, .delta = 3500, .sends = "f=32,s=20,v=20,", .uploads = &.{ &.{}, &.{1}, &.{1} } },
-        .{ .name = "kitty copy at half opacity, then the PNG", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .rows_png, .opaque_at = 2, .fit = 0, .delta = 3500, .sends = "f=100,", .uploads = &.{ &.{}, &.{1}, &.{1} } },
+        .{ .name = "kitty copy of a crop, then a crop that fits", .protocol = .kitty, .sizes = &.{32}, .pixels = 16, .crop = true, .swap_at = 2, .fit = 0, .delta = 3500, .sends = "f=32,s=20,v=20,", .uploads = &.{ &.{1}, &.{}, &.{1} } },
+        .{ .name = "kitty copy at half opacity, then the PNG", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .rows_png, .opaque_at = 2, .fit = 0, .delta = 3500, .sends = "f=100,", .uploads = &.{ &.{1}, &.{}, &.{1} } },
         // A copy that waits keeps its image under any transport or source.
-        .{ .name = "kitty zlib copy waits behind a changing image", .protocol = .kitty, .sizes = &.{ 16, 32 }, .pixels = 24, .big = .noise, .changing = true, .transport = 1, .fit = 0b01, .delta = 2000, .uploads = &.{ &.{1}, &.{2}, &.{1}, &.{1} } },
-        .{ .name = "kitty PNG copy waits behind a frame of cells", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .png, .text_rows = 2, .fit = 0, .delta = 3500, .uploads = &.{ &.{}, &.{}, &.{1} } },
-        .{ .name = "kitty zlib copy alone just over a frame", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .noise, .transport = 1, .cells = false, .fit = 0, .delta = 3120, .uploads = &.{ &.{}, &.{}, &.{} }, .blocks = 1 },
+        .{ .name = "kitty zlib copy waits behind a changing image", .protocol = .kitty, .sizes = &.{ 16, 32 }, .pixels = 24, .big = .noise, .changing = true, .transport = 1, .fit = 0b01, .delta = 2200, .uploads = &.{ &.{1}, &.{2}, &.{1}, &.{1} } },
+        .{ .name = "kitty PNG copy waits behind the first frame", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .png, .fit = 0, .delta = 500, .sends = "f=32,", .uploads = &.{ &.{}, &.{1} } },
+        // A copy at the placement's pixels is over a frame too, so a smaller one is sent.
+        .{ .name = "kitty zlib copy shrinks to fit a frame", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .noise, .transport = 1, .cells = false, .fit = 0, .delta = 3120, .sends = "f=32,s=21,v=21,", .uploads = &.{ &.{}, &.{1} } },
         .{ .name = "kitty alone without a pixel size", .protocol = .kitty, .sizes = &.{32}, .pixels = 0, .cells = false, .fit = 0b1, .delta = -1, .uploads = &.{&.{}}, .blocks = 1 },
+        // A live copy whose pixel size drops to 0 tries the full image, then draws blocks.
+        .{ .name = "kitty copy loses its pixel size", .protocol = .kitty, .sizes = &.{16}, .cells = false, .fit = 0b1, .delta = -1, .unsized_at = 2, .uploads = &.{ &.{}, &.{1}, &.{}, &.{} }, .blocks = 1 },
+        // A whole copy that waits behind the first frame needs no pixel size either.
+        .{ .name = "kitty whole copy waits without a pixel size", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .png, .fit = 0, .delta = 500, .unsized_at = 0, .sends = "f=32,", .uploads = &.{ &.{}, &.{1} } },
+        // A whole copy needs no pixel size: it stays on the terminal while the size is unknown.
+        .{ .name = "kitty whole copy without a pixel size", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .png, .fit = 0, .delta = 3500, .unsized_at = 1, .uploads = &.{ &.{1}, &.{} } },
+        // An opaque raw image of 16 chunks that fits its frame exactly is sent whole.
+        .{ .name = "kitty raw image that fits exactly", .protocol = .kitty, .sizes = &.{128}, .fit = 0b1, .uploads = &.{&.{1}} },
+        // A file upload sends a path, so a PNG larger than a frame is sent whole.
+        .{ .name = "kitty file PNG over a frame by its size", .protocol = .kitty, .sizes = &.{32}, .pixels = 24, .big = .png, .transport = 2, .fit = 0b1, .delta = -1, .sends = "s=32,v=32,", .uploads = &.{ &.{}, &.{1} } },
         .{ .name = "kitty waits behind a frame of cells", .protocol = .kitty, .sizes = &.{ 16, 16, 16 }, .fit = 0b011, .text_rows = 2, .uploads = &.{ &.{ 1, 2 }, &.{}, &.{3} } },
         .{ .name = "kitty file transport cells first", .protocol = .kitty, .sizes = &.{ 16, 16 }, .text = true, .fit = 0b01, .delta = -1, .transport = 2, .uploads = &.{ &.{}, &.{ 1, 2 } } },
-        .{ .name = "kitty zlib neighbor of a removed oversize image", .protocol = .kitty, .sizes = &.{ 16, 16 }, .fit = 0b10, .transport = 1, .solid_second = true, .remove_first_at = 2, .uploads = &.{ &.{2}, &.{}, &.{1} } },
+        .{ .name = "kitty zlib neighbor of a removed oversize image", .protocol = .kitty, .sizes = &.{ 16, 16 }, .fit = 0b10, .transport = 1, .solid_second = true, .remove_first_at = 2, .uploads = &.{ &.{2}, &.{1}, &.{1} } },
         .{ .name = "sixel fits", .protocol = .sixel, .sizes = &.{ 16, 16 }, .fit = 0b11, .uploads = &.{&.{ 1, 2 }} },
         .{ .name = "sixel one byte over", .protocol = .sixel, .sizes = &.{ 16, 16 }, .fit = 0b11, .delta = -1, .uploads = &.{ &.{1}, &.{2} } },
         .{ .name = "sixel later waits behind a waiting one", .protocol = .sixel, .sizes = &.{ 16, 32, 16 }, .fit = 0b101, .uploads = &.{ &.{1}, &.{}, &.{3} }, .blocks = 1 },
@@ -4166,11 +4279,14 @@ test "FeedBackend - image uploads wait for the frames they fit" {
                 const value = if (swapped) swap else first;
                 const size = if (swapped) value.width() else first_size;
                 const handle: u32 = @intCast(index + 1 + if (row.changing and index == 0) frame * 16 else if (swapped) @as(u32, 64) else 0);
-                const pixels = (row.pixels orelse size) + @intFromBool(row.kittyFrom(frame)) + if (row.growing) @min(frame, 2) else 0;
+                const sized = row.unsized_at == null or frame < row.unsized_at.?;
+                const pixels = if (!sized) 0 else (row.pixels orelse size) + @intFromBool(row.kittyFrom(frame)) + if (row.growing) @min(frame, 2) else 0;
                 const crop: u32 = if (row.crop) (size - 16) / 2 else 0;
+                const top: u32 = if (row.scroll) (@as(u32, @min(frame, 2)) + 1) * 4 else crop;
                 const moved: i32 = if (row.move_at != null and frame >= row.move_at.?) 1 else 0;
-                _ = try next.drawImage(value, handle, moved + if (row.overlap) 0 else @as(i32, @intCast(index * 9)), 0, size / 4, size / 8, pixels, pixels, crop, crop, size - 2 * crop, size - 2 * crop, if (row.kittyFrom(frame)) .kitty else row.protocol);
+                _ = try next.drawImage(value, handle, moved + if (row.overlap) 0 else @as(i32, @intCast(index * 9)), 0, size / 4, size / 8, pixels, pixels, crop, top, size - 2 * crop, size - 2 * crop - if (row.scroll) @as(u32, 12) else 0, if (row.kittyFrom(frame)) .kitty else row.protocol);
             }
+            if (row.cover) next.set(0, 0, .{ .char = 'c', .fg = ansi.rgbColor(255, 255, 255, 255), .bg = ansi.rgbColor(0, 0, 0, 255), .attributes = 0 });
         }
     };
     var pools = TestPools.init(std.testing.allocator);
@@ -4190,6 +4306,11 @@ test "FeedBackend - image uploads wait for the frames they fit" {
     random.random().bytes(&pixels);
     const twenty = try image.createFromRgba(std.testing.allocator, pixels[0 .. 20 * 20 * 4], 20, 20, 20 * 4);
     defer twenty.deinit();
+    const wide_bytes = try std.testing.allocator.alloc(u8, 128 * 128 * 4);
+    defer std.testing.allocator.free(wide_bytes);
+    for (wide_bytes, 0..) |*byte, index| byte.* = if (index % 4 == 3) 255 else @truncate((index *% 2654435761) >> 11);
+    const wide = try image.createFromRgba(std.testing.allocator, wide_bytes, 128, 128, 128 * 4);
+    defer wide.deinit();
     var bigs = [_]*image.Image{ big, undefined, undefined, undefined };
     for (bigs[1..], 1..) |*value, kind| {
         if (kind == 3) for (0..32 * 32) |index| {
@@ -4204,7 +4325,7 @@ test "FeedBackend - image uploads wait for the frames they fit" {
         errdefer std.debug.print("row: {s}\n", .{row.name});
         var drawn: [4]*image.Image = undefined;
         if (row.transport == 2 and @import("builtin").os.tag == .windows) continue;
-        for (row.sizes, 0..) |size, index| drawn[index] = if (size == 32) bigs[@backingInt(row.big)] else if (row.solid_second) (if (index == 1) solid else noisy) else small;
+        for (row.sizes, 0..) |size, index| drawn[index] = if (size == 128) wide else if (size == 32) bigs[@backingInt(row.big)] else if (row.solid_second) (if (index == 1) solid else noisy) else small;
         // Measure the first frame and each upload without a limit.
         var roomy = try TestRenderer.create(std.testing.allocator, 40, 6, &pools.graphemes, &pools.links);
         defer roomy.deinit();
@@ -4264,8 +4385,17 @@ test "FeedBackend - image uploads wait for the frames they fit" {
             try std.testing.expectEqualSlices(u32, expected, kept[0..count]);
             const escapes = std.mem.count(u8, output.items, if (row.protocol == .kitty or row.kittyFrom(frame)) "\x1b_Ga=t" else "\x1bP");
             try std.testing.expectEqual(count, escapes);
-            if (count != 0) sent = std.mem.find(u8, output.items, row.sends orelse "") != null;
-            if (frame == 0 and count == row.sizes.len) try std.testing.expectEqualStrings(roomy.lastOutput(), output.items);
+            if (row.sends) |text| sent = sent or std.mem.find(u8, output.items, text) != null;
+            if (row.scroll and count != 0) {
+                const start = std.mem.find(u8, output.items, "\x1b_Ga=t").?;
+                const end = std.mem.findPos(u8, output.items, std.mem.findPos(u8, output.items, start, "m=0").?, "\x1b\\").? + 2;
+                const uploaded = try terminal_image_test.decodeKittyChunks(output.items[start..end]);
+                defer std.testing.allocator.free(uploaded);
+                const resized = try image.resize(std.testing.allocator, drawn[0], 24, 24, .area);
+                defer resized.deinit();
+                try std.testing.expectEqualSlices(u8, try resized.ensurePixels(), uploaded);
+            }
+            if (frame == 0 and count == row.sizes.len and row.fit + 1 == @as(u32, 1) << @intCast(row.sizes.len)) try std.testing.expectEqualStrings(roomy.lastOutput(), output.items);
             // Trimming uploads keeps the frame's own controls.
             if (output.items.len != 0) try std.testing.expect(std.mem.find(u8, output.items, ansi.ANSI.hideCursor) != null);
             // A frame keeps nothing it left out: a file upload's lease goes too.

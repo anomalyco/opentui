@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { createTestRenderer, type TestRendererSetup } from "../testing/test-renderer.js"
 import { KeyEvent } from "../lib/KeyHandler.js"
 import { parseKeypress, terminalNamedSingleStrokeKeys } from "../lib/parse.keypress.js"
-import { RGBA } from "../lib/RGBA.js"
+import { RGBA, rgbToHex } from "../lib/RGBA.js"
+import { ManualClock } from "../testing/manual-clock.js"
 import { resolveRenderLib } from "../zig.js"
 import { nativeSymbols, withStubbedSymbols } from "../tests/native-symbol-stubs.js"
 import { EmbeddedTerminalRenderable } from "./EmbeddedTerminal.js"
+import { TextRenderable } from "./Text.js"
 
 class MissingFramebufferTerminal extends EmbeddedTerminalRenderable {
   protected createFrameBuffer(): void {
@@ -54,6 +56,44 @@ describe("EmbeddedTerminalRenderable", () => {
 
     await setup.renderOnce()
     expect(setup.captureCharFrame()).toBe(first)
+  })
+
+  test("paints configured defaults where the child sets no color, and each child reset returns to them", async () => {
+    const terminal = new EmbeddedTerminalRenderable(setup.renderer, { width: 20, height: 4 })
+    setup.renderer.root.add(terminal)
+    // Palette 4 as background, palette 200 as foreground, then the default foreground and background.
+    const paint = async (bytes = "") => {
+      terminal.write(`${bytes}\x1b[H\x1b[44mA\x1b[49;38;5;200mB\x1b[0mC`)
+      await setup.renderOnce()
+      const [indexedBg, indexedFg, plain] = setup.captureSpans().lines[0]!.spans
+      return [indexedBg.bg, indexedFg.fg, plain.fg, plain.bg].map(rgbToHex)
+    }
+    const builtin = await paint()
+    const defaults = ["#112233", "#334455", "#abcdef", "#123456"]
+    const configure = () => {
+      const palette = Array<string | null>(201).fill(null)
+      ;[palette[4], palette[200]] = defaults
+      terminal.setDefaultColors({ palette, defaultForeground: defaults[2], defaultBackground: defaults[3] })
+    }
+    configure()
+    expect(await paint()).toEqual(defaults)
+    // A child's colors stay when the defaults change, and the child's reset returns to the new defaults.
+    const red = "\x1b]4;4;#ff0000\x07"
+    const own = red + "\x1b]10;#00ff00\x07\x1b]11;#0000ff\x07"
+    for (const [child, reset] of [
+      [own, "\x1b]104\x07\x1b]110\x07\x1b]111\x07"],
+      [red, "\x1b[!p"],
+      [red, "\x1bc"],
+    ]) {
+      terminal.write(child)
+      defaults.reverse()
+      configure()
+      const kept = child === own ? ["#00ff00", "#0000ff"] : defaults.slice(2)
+      expect(await paint()).toEqual(["#ff0000", defaults[1], ...kept])
+      expect(await paint(reset)).toEqual(defaults)
+    }
+    terminal.setDefaultColors({})
+    expect(await paint()).toEqual(builtin)
   })
 
   test("toggles the pane background between the configured color and the terminal default", async () => {
@@ -176,6 +216,64 @@ describe("EmbeddedTerminalRenderable", () => {
       expect(setup.captureSpans().lines).not.toEqual(original)
       await setup.mockMouse.release(point.x, point.y)
     }
+  })
+
+  test("a drag held above or below the pane scrolls the history and keeps the pressed text selected", async () => {
+    // Rule: while a drag that started in the pane holds the pointer outside, the history scrolls toward it at 72 rows
+    // a second, and not otherwise; the selection runs from the pressed cell's text to the pointer's row, or the pane's
+    // edge row on the pointer's side.
+    const clock = new ManualClock()
+    const own = await createTestRenderer({ width: 30, height: 8, clock })
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`)
+    const terminal = new EmbeddedTerminalRenderable(own.renderer, { cols: 20, rows: 4, position: "absolute", top: 2 })
+    own.renderer.root.add(terminal)
+    terminal.write(lines.join("\r\n"))
+    const max = lines.length - 4
+    const text = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+      const [s, e] = a.y < b.y || (a.y === b.y && a.x <= b.x) ? [a, b] : [b, a]
+      const rows = lines.slice(s.y, e.y + 1)
+      return rows.map((row, i) => row.slice(i === 0 ? s.x : 0, i === rows.length - 1 ? e.x + 1 : undefined)).join("\n")
+    }
+    // The text below the pane is pressed first (row 4): a selection that starts outside never scrolls the history.
+    own.renderer.root.add(new TextRenderable(own.renderer, { content: "below", position: "absolute", top: 6 }))
+    for (const frame of [16, 100])
+      for (const row of [4, 0, 1, 2, 3])
+        for (const _ of [0, 1]) {
+          clock.advance(1000)
+          await own.renderOnce()
+          const anchor = { x: 2, y: max - terminal.getScroll().offset + row }
+          await own.mockMouse.pressDown(2, 2 + row)
+          const [toward, away] = terminal.getScroll().offset === 0 ? [0, 7] : [7, 0]
+          for (const [y, ms] of [
+            [toward, 160],
+            [4, 160],
+            [toward, 1000],
+            [away, 1000],
+            [toward, 1000],
+          ]) {
+            await own.mockMouse.moveTo(2, y)
+            const from = terminal.getScroll().offset
+            const speed = row > 3 || y === 4 ? 0 : y < 2 ? 72 : -72
+            for (let t = frame; t <= ms; t += frame) {
+              clock.advance(frame)
+              await own.renderOnce()
+              const offset = terminal.getScroll().offset
+              expect(Math.abs(offset - Math.max(0, Math.min(max, from + (speed * t) / 1000)))).toBeLessThan(1)
+              const top = max - offset
+              const focus = y < 2 ? { x: 0, y: top } : y > 5 ? { x: 19, y: top + 3 } : { x: 2, y: top + 2 }
+              if (row < 4) expect(terminal.getSelectedText()).toBe(text(anchor, focus))
+              if (speed !== 0 && offset === (speed > 0 ? max : 0)) break
+            }
+          }
+          // A release ends the scroll, even with the pointer outside on the side that could still move.
+          const end = terminal.getScroll().offset
+          await own.mockMouse.moveTo(2, end === 0 ? 0 : 7)
+          await own.mockMouse.release(2, end === 0 ? 0 : 7)
+          clock.advance(frame)
+          await own.renderOnce()
+          expect(terminal.getScroll().offset).toBe(end)
+        }
+    own.renderer.destroy()
   })
 
   test("does not delay word or line selection gestures", async () => {
@@ -346,6 +444,10 @@ describe("EmbeddedTerminalRenderable", () => {
     ["Kitty Caps Lock in legacy mode", 0, "\x1b[57358u", ""],
     ["Kitty Shift+Left Shift", 31, "\x1b[57441;2u", "\x1b[57441;2u"],
     ["Kitty Left Shift in legacy mode", 0, "\x1b[57441u", ""],
+    // Shift that changed the text is consumed, so a Kitty child gets the text; Shift+Space stays a modified Space.
+    ...[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((c) => [`legacy ${c} into a Kitty child`, 1, c, c] as const),
+    ...[...")!@#$%^&*("].map((c, d) => [`Kitty Shift+${d}`, 1, `\x1b[${48 + d}:${c.codePointAt(0)};2u`, c] as const),
+    ["Kitty Shift+Space", 1, "\x1b[32;2u", "\x1b[32;2u"],
     ["plain Dvorak u", 1, "\x1b[117::102;1u", "u"],
     ["plain Dvorak d", 1, "\x1b[100::104;1u", "d"],
     ["Dvorak Ctrl+U", 1, "\x1b[117::102;5u", "\x1b[117;5u"],

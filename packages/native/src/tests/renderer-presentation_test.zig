@@ -161,7 +161,9 @@ test "renderer presentation publishes only on completion" {
     try std.testing.expectEqual(@as(u64, 0), fixture.feed.getStats().outstanding_bytes);
     try std.testing.expectEqual(@as(u64, 22), cli.presented_hits_frame);
     try std.testing.expectEqualDeep(completed_stats, cli.getRenderStats());
+    cli.loseKittyImages();
     try cli.completePresentation(.presented);
+    try std.testing.expect(cli.currentImages.items[0].lost);
     try std.testing.expectEqual(@as(u64, 33), cli.presented_hits_frame);
     try std.testing.expectEqual(@as(u32, 0), cli.getRenderStats().cellsUpdated);
     try cli.resize(8, 4);

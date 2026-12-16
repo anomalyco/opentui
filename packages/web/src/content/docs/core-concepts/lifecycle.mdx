@@ -168,6 +168,8 @@ The built-in signal handlers call `renderer.destroy()`. With `OTUI_DUMP_CAPTURES
 
 Ctrl+C also has a separate parsed-key path. Set `exitOnCtrlC: false` and remove `SIGINT` from `exitSignals` when your application handles both paths itself.
 
+A renderer on `process.stdout` also handles a `SIGTSTP` sent from outside, such as `kill -TSTP` or a shell's job control. In raw mode, Ctrl+Z is a key, not a signal. The renderer awaits `suspend()`, stops its process group, and calls `resume()` when the process continues, or at once when the system drops the stop because nothing could continue it. An application that suspends the renderer before it stops the process keeps that stop as it is. An application with its own `SIGTSTP` listener handles the signal alone. `exitSignals` does not change this: `SIGTSTP` is not an exit signal. Windows has no `SIGTSTP`.
+
 `SIGKILL` cannot be caught or handled. OpenTUI cannot restore terminal state or run service cleanup after it. A direct `process.exit()` can also bypass application cleanup.
 
 The renderer's `uncaughtException` and `unhandledRejection` listeners report errors and can open the console overlay. They do not destroy the renderer. Keep failure handling in a `try` and `finally`, or install an application-level handler that starts the same shutdown path.

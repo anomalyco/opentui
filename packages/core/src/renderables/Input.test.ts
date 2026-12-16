@@ -65,8 +65,6 @@ describe("InputRenderable", () => {
     it("should initialize properly with default options", () => {
       const { input, root } = createInputRenderable({ width: 20 })
 
-      expect(input.x).toBeDefined()
-      expect(input.y).toBeDefined()
       expect(input.width).toBeGreaterThan(0)
       expect(input.height).toBeGreaterThan(0)
       expect(input.value).toBe("")
@@ -602,21 +600,12 @@ describe("InputRenderable", () => {
       expect(input.cursorOffset).toBe("world".length) // Cursor should move to end
     })
 
-    // Controls take notation cells, so the cursor offset is a cell count, not the string length. maxLength counts the
-    // string length of the value, controls included.
-    it.each([
-      ["constructor", "a\fb\u0085c", "a\fb\u0085c!"],
-      ["value", "a\fb\u0085c", "a\fb\u0085c!"],
-      ["constructor", "日本", "日本!"],
-      ["value", "\u0000日本", "\u0000日本!"],
-      ["value", "a\fb\u0085c\u007f", "a\fb\u0085c\u007f"],
-      // A lone surrogate under the limit is not cut; the buffer stores it as U+FFFD.
-      ["value", "A\uD800", "A�!"],
-    ] as const)("%s keeps %j and puts the cursor after it", (path, text, expected) => {
-      const { input } = createInputRenderable({ width: 20, maxLength: 6, value: path === "constructor" ? text : "" })
-      if (path === "value") input.value = text
+    // Controls are shared with Rust in editor-controls.conformance.json; a Rust string cannot hold a lone surrogate.
+    it("value keeps a lone surrogate under the limit as U+FFFD and puts the cursor after it", () => {
+      const { input } = createInputRenderable({ width: 20, maxLength: 6, value: "" })
+      input.value = "A\uD800"
       input.insertText("!")
-      expect(input.value).toBe(expected)
+      expect(input.value).toBe("A�!")
       input.destroy()
     })
 
@@ -1309,6 +1298,18 @@ describe("InputRenderable", () => {
       // Right should now move to end
       mockInput.pressArrow("right")
       expect(input.cursorOffset).toBe(5)
+
+      // Replaced bindings keep every Enter key's submit, except on a key they bind themselves.
+      let submits = 0
+      input.on(InputRenderableEvents.ENTER, () => submits++)
+      for (const bindings of [[], null, undefined, [{ name: "return", action: "line-home" as const }]]) {
+        input.keyBindings = bindings
+        for (const [name, sequence] of Object.entries({ return: "\r", linefeed: "\n", kpenter: "\x1b[57414u" })) {
+          const before = submits
+          renderer.stdin.emit("data", Buffer.from(sequence))
+          expect([name, submits - before]).toEqual([name, bindings?.some((b) => b.name === name) ? 0 : 1])
+        }
+      }
     })
 
     it("should allow updating key aliases dynamically", () => {

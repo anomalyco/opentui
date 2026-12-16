@@ -124,6 +124,9 @@ const table = new TextTableRenderable(renderer, {
 
 Selection starts only within cell content, not on border glyphs. Selection within one cell can be partial. A vertical drag in the anchor column selects that column. Moving into another column changes to grid selection.
 
+A double or triple click selects the word or logical line under the pointer within its cell. A drag after it extends by
+words or lines only in the cell under the pointer.
+
 `getSelectedText()` joins nonempty selected cells in a row with tabs. It joins selected rows with newlines and excludes
 table borders. A selected blank cell does not add an empty tab field.
 

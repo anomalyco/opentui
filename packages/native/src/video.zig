@@ -35,7 +35,6 @@ pub const State = extern struct {
     frame_pts_us: i64 = -1,
     frame_serial: u64 = 0,
     has_frame: u32 = 0,
-    ended: u32 = 0,
     playing: u32 = 0,
     buffering: u32 = 0,
     audio_active: u32 = 0,
@@ -150,7 +149,6 @@ const ProduceRequest = struct {
 
 const ProduceOutcome = struct {
     frame: ?PreparedFrame = null,
-    reached_end: bool = false,
     failed: ?anyerror = null,
     elapsed_us: u32 = 0,
 };
@@ -165,7 +163,7 @@ extern fn otv_open(
     error_cap: u32,
 ) c_int;
 extern fn otv_close(decoder: *?*Decoder) void;
-extern fn otv_seek(decoder: *Decoder, target_us: i64) c_int;
+extern fn otv_seek(decoder: *Decoder, target_us: i64, video_target_us: i64) c_int;
 extern fn otv_set_output_size(decoder: *Decoder, width: u32, height: u32, cover: u32, crop: image.Region) c_int;
 extern fn otv_decode_frame(
     decoder: *Decoder,
@@ -240,7 +238,7 @@ pub const Video = struct {
     prepared_serial: u64 = 0,
     last_produced_pts_us: i64 = -1,
     // Set when the media position no longer follows production stepping
-    // (start, seek, reconfiguration, or a dropped stale frame); the next
+    // (start, seek, reconfiguration, or a late frame); the next
     // preparation then re-anchors to the clock instead of stepping.
     resync_pending: bool = true,
     preparation_latency: LatencyWindow = .{},
@@ -396,7 +394,8 @@ pub const Video = struct {
         self.quiesceWorker();
         self.clearError();
         self.audio_decode_lock.lockUncancelable(io);
-        const sought = otv_seek(self.decoder, target_us) == 0;
+        // Video must not start past the frame due; a positive offset decodes forward to it.
+        const sought = otv_seek(self.decoder, target_us, @min(target_us, self.frameTarget(target_us))) == 0;
         if (sought and self.audio_engine != null) {
             // The audio thread replaces the stream, dropping the queued PCM of the old position.
             self.audio_lock.lockUncancelable(io);
@@ -415,7 +414,6 @@ pub const Video = struct {
         self.audio_base_us = target_us;
         self.state.current_time_us = target_us;
         self.state.frame_pts_us = -1;
-        self.state.ended = 0;
         self.state.frame_serial = 0;
         self.state.has_frame = 0;
         self.current_image = null;
@@ -424,29 +422,25 @@ pub const Video = struct {
         self.resync_pending = true;
     }
 
+    // Media time of the frame due at clock time_us: the clock plus the A/V offset within the source.
+    fn frameTarget(self: *const Video, time_us: i64) i64 {
+        const target = @max(0, time_us +| self.av_sync_offset_us);
+        const total = self.info.duration_us;
+        if (total <= 0) return target;
+        return if (time_us >= total) total else @min(target, total - 1);
+    }
+
     /// Synchronously produces the frame for target_us (first frame, seek preview).
     pub fn update(self: *Video, target_us: i64) !bool {
         if (target_us < 0) return error.InvalidArgument;
         const effective_target = self.clockTime(target_us);
-        var frame_target: i64 = @max(0, effective_target +| self.av_sync_offset_us);
-        if (self.info.duration_us > 0) {
-            frame_target = if (effective_target >= self.info.duration_us)
-                self.info.duration_us
-            else
-                @min(frame_target, self.info.duration_us - 1);
-        }
         self.state.current_time_us = effective_target;
-        const outcome = self.produceBlocking(frame_target);
+        const outcome = self.produceBlocking(self.frameTarget(effective_target));
         self.state.prepare_time_us = outcome.elapsed_us;
         if (outcome.failed) |err| {
             self.captureVideoError();
             return err;
         }
-        if (outcome.reached_end) {
-            self.state.ended = 1;
-            return false;
-        }
-        self.state.ended = 0;
         const decoded = outcome.frame orelse return false;
         self.last_produced_pts_us = decoded.pts_us;
         self.resync_pending = false;
@@ -536,8 +530,7 @@ pub const Video = struct {
         var pts_us: i64 = -1;
         var serial: u64 = 0;
         const result = otv_decode_frame(self.decoder, request.target_us, &pixels, &width, &height, &stride, &pts_us, &serial);
-        if (result == otv_cancelled) return .{};
-        if (result == otv_eof) return .{ .reached_end = true };
+        if (result == otv_cancelled or result == otv_eof) return .{};
         if (result != 0 or pixels == null) return .{ .failed = error.DecodeFailed };
         if (serial == request.known_frame_serial or serial == request.known_prepared_serial) return .{};
         const required = @as(usize, stride) * height;
@@ -631,7 +624,7 @@ pub const Video = struct {
         self.setError(std.mem.span(otv_stream_error(self.decoder, 0)));
     }
 
-    /// Presents the prepared frame once the clock reaches its deadline, or drops it when stale.
+    /// Presents the prepared frame once the clock reaches its deadline.
     pub fn schedule(self: *Video, fallback_time_us: i64, presentation_interval_us: u32) !void {
         if (fallback_time_us < 0 or presentation_interval_us == 0) return error.InvalidArgument;
         self.state.current_time_us = self.clockTime(fallback_time_us);
@@ -639,11 +632,9 @@ pub const Video = struct {
         self.updateSyncLead();
         const prepared = self.prepared_image orelse return;
         const prepared_pts = self.state.prepared_pts_us;
-        if (prepared_pts < self.state.current_time_us -| presentation_interval_us) {
-            self.clearPrepared();
-            self.resync_pending = true;
-            return;
-        }
+        // A frame more than an interval behind the one due is still newer than the one on screen,
+        // and past its deadline: it goes out, and production re-anchors to the clock.
+        if (prepared_pts < self.frameTarget(self.state.current_time_us) -| presentation_interval_us) self.resync_pending = true;
         // Output takes a frame cost to reach the screen, so frames go out that much early.
         const deadline = prepared_pts -| @as(i64, self.output_latency.maximum()) -| self.av_sync_offset_us;
         if (self.state.current_time_us < deadline) return;
@@ -787,7 +778,6 @@ pub const Video = struct {
 
     pub fn play(self: *Video) void {
         self.wants_playback = true;
-        self.state.ended = 0;
         self.updateControl(.{ .playing = true });
         if (self.audio_engine != null and self.audio_thread == null) {
             self.audio_thread = std.Thread.spawn(.{}, audioMain, .{self}) catch blk: {

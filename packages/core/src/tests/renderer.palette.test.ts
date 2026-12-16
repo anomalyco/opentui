@@ -72,6 +72,8 @@ function schedule(clock: ManualClock | undefined, fn: () => void): void {
 
 function createMockStreams(clock?: ManualClock, options: { emitSpecialColors?: boolean } = {}) {
   const emitSpecialColors = options.emitSpecialColors ?? true
+  // The color every OSC 4 entry reports.
+  const terminal = { paletteColor: "rgb:1000/2000/3000" }
   const mockStdin = new Readable({ read() {} }) as tty.ReadStream
   mockStdin.isTTY = true
   mockStdin.setRawMode = () => mockStdin
@@ -96,7 +98,7 @@ function createMockStreams(clock?: ManualClock, options: { emitSpecialColors?: b
       if (dataStr.includes("\x1b]4;")) {
         schedule(clock, () => {
           for (let i = 0; i < 16; i++) {
-            mockStdin.emit("data", Buffer.from(`\x1b]4;${i};rgb:1000/2000/3000\x07`))
+            mockStdin.emit("data", Buffer.from(`\x1b]4;${i};${terminal.paletteColor}\x07`))
           }
         })
       }
@@ -120,7 +122,11 @@ function createMockStreams(clock?: ManualClock, options: { emitSpecialColors?: b
     },
   } as any
 
-  return { mockStdin, mockStdout, writes }
+  return { mockStdin, mockStdout, writes, terminal }
+}
+
+function paletteQueries(writes: string[]): number {
+  return writes.filter((write) => write.includes("\x1b]4;")).length
 }
 
 async function advancePaletteClock(clock: ManualClock, ms: number): Promise<void> {
@@ -156,9 +162,11 @@ async function createPaletteRenderer(
   options: Partial<PaletteRendererOptions> & { emitSpecialColors?: boolean; primeTheme?: boolean } = {},
 ) {
   const clock = options.clock instanceof ManualClock ? options.clock : new ManualClock()
-  const { mockStdin, mockStdout, writes } = createMockStreams(clock, { emitSpecialColors: options.emitSpecialColors })
+  const { mockStdin, mockStdout, writes, terminal } = createMockStreams(clock, {
+    emitSpecialColors: options.emitSpecialColors,
+  })
   const { emitSpecialColors, ...rendererOptions } = options
-  const { renderer } = await createTestRenderer({
+  const { renderer, renderOnce } = await createTestRenderer({
     stdin: mockStdin,
     stdout: mockStdout,
     ...rendererOptions,
@@ -174,9 +182,11 @@ async function createPaletteRenderer(
   }
   writes.length = 0
 
-  return { renderer, mockStdin, mockStdout, writes, clock }
+  return { renderer, renderOnce, mockStdin, mockStdout, writes, clock, terminal }
 }
 
+// Answers only the OSC 4 probe: no startup query gets a reply, so startup replies stay pending (and the renderer
+// stays in sentinel mode) until the clock reaches the startup backstop.
 async function createSilentFollowUpPaletteRenderer(environment: Record<string, string> = { COLORTERM: "truecolor" }) {
   const clock = new ManualClock()
   const mockStdin = new EventEmitter() as any
@@ -281,27 +291,6 @@ describe("Palette caching behavior", () => {
     expect(palette256.palette).toHaveLength(256)
     expect(palette16).not.toBe(palette256)
     expect(writes.filter((write) => write.includes("\x1b]4;255;?"))).toHaveLength(1)
-
-    renderer.destroy()
-  })
-
-  test("palette detector is released after detection and cached calls do not create another", async () => {
-    const { renderer, clock, mockStdin, mockStdout } = await createPaletteRenderer()
-
-    // @ts-expect-error - accessing private property for testing
-    expect(renderer._paletteDetector).toBeNull()
-
-    await detectPaletteAndAdvanceClock(renderer, clock, { timeout: 300 })
-
-    // @ts-expect-error - accessing private property for testing
-    const detector1 = renderer._paletteDetector
-    expect(detector1).toBeNull()
-
-    await detectPaletteAndAdvanceClock(renderer, clock, { timeout: 300 })
-
-    // @ts-expect-error - accessing private property for testing
-    const detector2 = renderer._paletteDetector
-    expect(detector1).toBe(detector2)
 
     renderer.destroy()
   })
@@ -533,36 +522,44 @@ describe("Palette cache invalidation", () => {
     renderer.destroy()
   })
 
-  test("getPalette syncs native palette state again after cache invalidation and refetch", async () => {
-    const { renderer, clock } = await createPaletteRenderer({
+  test("getPalette maps colors through the terminal's palette again after cache invalidation and refetch", async () => {
+    const { renderer, renderOnce, clock, writes, terminal } = await createPaletteRenderer({
       environment: { TERM: "xterm-256color", TERM_PROGRAM: "Apple_Terminal" },
       emitSpecialColors: false,
     })
     expect(renderer.capabilities?.rgb).toBe(false)
-    // @ts-expect-error - spying on private method for native palette publishing behavior
-    const sync = spyOn(renderer, "syncNativePaletteState")
+    renderer.root.add(new TextRenderable(renderer, { content: "probe", fg: "#102030" }))
+    // The ANSI-256 index the next frame paints "probe" with.
+    const probeIndex = async () => {
+      renderer.requestRender()
+      await renderOnce()
+      await flushAsync()
+      const painted = [...writes.join("").matchAll(/38;5;(\d+)m(?:\x1b\[49m)?probe/g)].at(-1)?.[1]
+      writes.length = 0
+      return painted
+    }
 
+    const fallback = await probeIndex()
+    expect(fallback).not.toBe("0")
     await detectPaletteAndAdvanceClock(renderer, clock, { timeout: 300 })
-    expect(sync).toHaveBeenCalledTimes(1)
+    // Every entry now reports #102030; the first one matches exactly.
+    expect(await probeIndex()).toBe("0")
 
+    terminal.paletteColor = "rgb:3000/2000/1000"
     renderer.clearPaletteCache()
     await detectPaletteAndAdvanceClock(renderer, clock, { timeout: 300 })
+    expect(await probeIndex()).toBe(fallback)
 
-    expect(sync).toHaveBeenCalledTimes(2)
-
-    sync.mockRestore()
     renderer.destroy()
   })
 
   test("theme mode changes clear palette cache and schedule native palette refresh when native palette is needed", async () => {
-    const { renderer } = await createPaletteRenderer({
+    const { renderer, writes, clock } = await createPaletteRenderer({
       environment: { TERM: "xterm-256color", TERM_PROGRAM: "Apple_Terminal" },
       primeTheme: false,
     })
     expect(renderer.capabilities?.rgb).toBe(false)
     const clear = spyOn(renderer, "clearPaletteCache")
-    // @ts-expect-error - spying on private method for native palette refresh scheduling
-    const refresh = spyOn(renderer, "refreshPalette")
 
     renderer.stdin.emit("data", Buffer.from("\x1b]10;#ffffff\x07"))
     renderer.stdin.emit("data", Buffer.from("\x1b]11;#000000\x07"))
@@ -570,18 +567,17 @@ describe("Palette cache invalidation", () => {
 
     expect(renderer.themeMode).toBe("dark")
     expect(clear).toHaveBeenCalledTimes(1)
-    expect(refresh).toHaveBeenCalledTimes(1)
+    // The refresh waits for the startup detection, which the cleared cache keeps from publishing, then asks again.
+    await advancePaletteClock(clock, 300)
+    expect(paletteQueries(writes)).toBe(1)
 
     clear.mockRestore()
-    refresh.mockRestore()
     renderer.destroy()
   })
 
   test("theme mode changes schedule palette refresh for truecolor terminals with palette listeners", async () => {
-    const { renderer } = await createPaletteRenderer({ primeTheme: false })
+    const { renderer, writes } = await createPaletteRenderer({ primeTheme: false })
     expect(renderer.capabilities?.rgb).toBe(true)
-    // @ts-expect-error - spying on private method for palette refresh scheduling
-    const refresh = spyOn(renderer, "refreshPalette")
     renderer.on(CliRenderEvents.PALETTE, () => {})
 
     renderer.stdin.emit("data", Buffer.from("\x1b]10;#ffffff\x07"))
@@ -589,71 +585,50 @@ describe("Palette cache invalidation", () => {
     await flushAsync()
 
     expect(renderer.themeMode).toBe("dark")
-    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(paletteQueries(writes)).toBe(1)
 
-    refresh.mockRestore()
     renderer.destroy()
   })
 
   test("theme mode changes skip palette refresh for truecolor terminals without palette listeners", async () => {
-    const { renderer } = await createPaletteRenderer({ primeTheme: false })
+    const { renderer, writes } = await createPaletteRenderer({ primeTheme: false })
     expect(renderer.capabilities?.rgb).toBe(true)
-    // @ts-expect-error - spying on private method for palette refresh scheduling
-    const refresh = spyOn(renderer, "refreshPalette")
 
     renderer.stdin.emit("data", Buffer.from("\x1b]10;#ffffff\x07"))
     renderer.stdin.emit("data", Buffer.from("\x1b]11;#000000\x07"))
     await flushAsync()
 
     expect(renderer.themeMode).toBe("dark")
-    expect(refresh).not.toHaveBeenCalled()
-
-    refresh.mockRestore()
-    renderer.destroy()
-  })
-
-  test("startup palette refresh is skipped for truecolor terminals", async () => {
-    const { renderer, writes } = await createPaletteRenderer()
-    expect(renderer.capabilities?.rgb).toBe(true)
-
-    // Startup only calls refresh when native palette state is useful.
-    // @ts-expect-error - exercising private startup palette gate
-    if (renderer.shouldSyncNativePaletteState()) renderer.refreshPalette()
-
-    expect(writes).toEqual([])
+    expect(paletteQueries(writes)).toBe(0)
 
     renderer.destroy()
   })
 
   test("setupTerminal does not refresh palette on truecolor startup", async () => {
-    const { renderer } = await createPaletteRenderer({ useMouse: false, setup: false, primeTheme: false })
-    // @ts-expect-error - spying on private method for startup palette gate
-    const refresh = spyOn(renderer, "refreshPalette")
+    const { renderer, writes } = await createPaletteRenderer({ useMouse: false, setup: false, primeTheme: false })
 
     await renderer.setupTerminal()
+    await flushAsync()
     expect(renderer.capabilities?.rgb).toBe(true)
-    expect(refresh).not.toHaveBeenCalled()
+    expect(paletteQueries(writes)).toBe(0)
 
-    refresh.mockRestore()
     renderer.destroy()
   })
 
   test("setupTerminal refreshes palette on ANSI-256 non-truecolor startup", async () => {
-    const { renderer } = await createPaletteRenderer({
+    const { renderer, writes } = await createPaletteRenderer({
       useMouse: false,
       setup: false,
       primeTheme: false,
       environment: { TERM: "xterm-256color", TERM_PROGRAM: "Apple_Terminal" },
     })
-    // @ts-expect-error - spying on private method for startup palette gate
-    const refresh = spyOn(renderer, "refreshPalette").mockImplementation(() => {})
 
     await renderer.setupTerminal()
+    await flushAsync()
     expect(renderer.capabilities?.rgb).toBe(false)
     expect(renderer.capabilities?.ansi256).toBe(true)
-    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(paletteQueries(writes)).toBe(1)
 
-    refresh.mockRestore()
     renderer.destroy()
   })
 
@@ -700,13 +675,9 @@ describe("Capability repaint handling", () => {
     await renderer.nativeScene!.driver.idle()
     writes.length = 0
 
-    // @ts-expect-error - testing private renderer state
-    expect(renderer.forceFullRepaintRequested).toBe(false)
-
+    // An XTVERSION reply changes the capabilities; the next frame repaints the unchanged text.
     renderer.stdin.emit("data", Buffer.from("\x1bP>|wezterm\x1b\\"))
 
-    // @ts-expect-error - testing private renderer state
-    expect(renderer.forceFullRepaintRequested).toBe(true)
     expect(renderer.getSchedulerState().hasScheduledRender).toBe(true)
 
     await renderOnce()
@@ -748,14 +719,11 @@ describe("Palette detector cleanup", () => {
 
     await detectPaletteAndAdvanceClock(renderer, clock, { timeout: 300 })
 
+    expect(renderer.paletteDetectionStatus).toBe("cached")
+
     renderer.destroy()
 
-    // @ts-expect-error - accessing private property for testing
-    expect(renderer._paletteDetector).toBeNull()
-    // @ts-expect-error - accessing private property for testing
-    expect(renderer._paletteDetectionPromise).toBeNull()
-    // @ts-expect-error - accessing private property for testing
-    expect(renderer._paletteCache.size).toBe(0)
+    expect(renderer.paletteDetectionStatus).toBe("idle")
   })
 
   test("destroy ignores pending native palette publish", async () => {
@@ -767,44 +735,31 @@ describe("Palette detector cleanup", () => {
 
     await detectPaletteAndAdvanceClock(renderer, clock, { size: 16, timeout: 300 })
     await detectPaletteAndAdvanceClock(renderer, clock, { size: 256, timeout: 300 })
-    // @ts-expect-error - spying on private method for testing
-    const sync = spyOn(renderer, "syncNativePaletteState")
     const requestRender = spyOn(renderer, "requestRender")
 
-    // @ts-expect-error - accessing private method for testing
+    // Every public refresh clears the cache first; only a direct call settles one from the cache after destroy.
+    // @ts-expect-error - a refresh that resolves from the cache
     renderer.refreshPalette()
     renderer.destroy()
     await flushAsync()
 
-    expect(sync).not.toHaveBeenCalled()
     expect(requestRender).not.toHaveBeenCalled()
 
-    sync.mockRestore()
     requestRender.mockRestore()
   })
 
-  test("destroy during render ignores pending palette detection publish", async () => {
-    const { renderer, clock } = await createPaletteRenderer()
+  test("destroy during a frame ignores the pending palette detection", async () => {
+    const { renderer, renderOnce, clock } = await createPaletteRenderer()
+    const published: TerminalColors[] = []
+    renderer.on(CliRenderEvents.PALETTE, (colors) => published.push(colors))
+    const cancelled = renderer.getPalette({ size: 256, timeout: 300 }).catch((error) => error)
 
-    // @ts-expect-error - spying on private method for testing
-    const sync = spyOn(renderer, "syncNativePaletteState")
-    const palettePromise = renderer.getPalette({ size: 256, timeout: 300 })
-    const cancelled = palettePromise.catch((error) => error)
-
-    // @ts-expect-error - simulating destroy while a frame is unwinding
-    renderer.rendering = true
-    renderer.destroy()
+    renderer.setFrameCallback(async () => renderer.destroy())
+    await renderOnce()
     await advancePaletteClock(clock, 300)
+
     expect(await cancelled).toEqual(new Error("Cannot detect palette after renderer destruction"))
-
-    expect(sync).not.toHaveBeenCalled()
-
-    sync.mockRestore()
-
-    // @ts-expect-error - finish deferred destroy cleanup for the test renderer
-    renderer.rendering = false
-    // @ts-expect-error - finish deferred destroy cleanup for the test renderer
-    renderer.finalizeDestroy()
+    expect(published).toEqual([])
     await renderer.closed
   })
 
@@ -813,9 +768,8 @@ describe("Palette detector cleanup", () => {
     const palettePromise = renderer.getPalette({ size: 16, timeout: 300 })
     const cancelled = palettePromise.catch((error) => error)
 
+    // Sentinel mode wrote its one packet.
     await flushAsync()
-    // In clock mode the probe's reply makes the detector write its queries next. Sentinel mode wrote its one packet.
-    if (!(renderer as any).replySentinel) clock.advance(0)
     renderer.destroy()
     await flushAsync()
     clock.advance(300)
@@ -862,8 +816,6 @@ describe("Palette detection while capabilities are unsettled", () => {
 
     let palettePromise: Promise<TerminalColors> | undefined
     try {
-      expect((renderer as any).startupRepliesPending).toBe(true)
-
       expect(renderer.capabilities?.multiplexer).toBe("none")
 
       palettePromise = renderer.getPalette({ size: 16 })
@@ -885,8 +837,6 @@ describe("Palette detection while capabilities are unsettled", () => {
 
     let palettePromise: Promise<TerminalColors> | undefined
     try {
-      expect((renderer as any).startupRepliesPending).toBe(true)
-
       expect(renderer.capabilities?.multiplexer).toBe("tmux")
       expect(renderer.capabilities?.terminal?.from_xtversion).toBe(false)
 
@@ -897,9 +847,8 @@ describe("Palette detection while capabilities are unsettled", () => {
       expect(writes).toEqual([])
       expect(renderer.paletteDetectionStatus).toBe("idle")
 
-      // The startup batch end releases it: the DA1 reply in sentinel mode, otherwise the backstop.
-      if ((renderer as any).replySentinel) renderer.stdin.emit("data", Buffer.from("\x1b[?62c"))
-      else clock.advance(5000)
+      // The startup batch's DA1 reply releases it.
+      renderer.stdin.emit("data", Buffer.from("\x1b[?62c"))
       await flushAsync()
       expect(writes.some((write) => write.includes("]4;0;?"))).toBe(true)
     } finally {
@@ -917,8 +866,6 @@ describe("Palette detection while capabilities are unsettled", () => {
 
     let palettePromise: Promise<TerminalColors> | undefined
     try {
-      expect((renderer as any).startupRepliesPending).toBe(true)
-
       palettePromise = renderer.getPalette({ size: 16 })
       void palettePromise.catch(() => {})
       await flushAsync()
@@ -938,8 +885,6 @@ describe("Palette detection while capabilities are unsettled", () => {
 
     let palettePromise: Promise<TerminalColors> | undefined
     try {
-      expect((renderer as any).startupRepliesPending).toBe(true)
-
       palettePromise = renderer.getPalette({ size: 16 })
       void palettePromise.catch(() => {})
       await flushAsync()
@@ -965,8 +910,6 @@ describe("Palette detection while capabilities are unsettled", () => {
 
     let palettePromise: Promise<TerminalColors> | undefined
     try {
-      expect((renderer as any).startupRepliesPending).toBe(true)
-
       palettePromise = renderer.getPalette({ size: 16 })
       void palettePromise.catch(() => {})
       await flushAsync()
@@ -989,8 +932,6 @@ describe("Palette detection while capabilities are unsettled", () => {
 
     let palettePromise: Promise<TerminalColors> | undefined
     try {
-      expect((renderer as any).startupRepliesPending).toBe(true)
-
       palettePromise = renderer.getPalette({ size: 16 })
       void palettePromise.catch(() => {})
       await flushAsync()

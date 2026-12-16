@@ -97,6 +97,8 @@ Sizing uses terminal pixel resolution when available and a 2:1 cell-height fallb
 | `sixel`    | Force Sixel. Falls back to blocks without terminal pixel resolution |
 | `blocks`   | Portable Unicode quadrant-block rendering                           |
 
+In terminals built on xterm.js, such as VS Code's, `auto` skips Kitty, because xterm.js does not show Kitty images the way OpenTUI places them.
+
 The `blocks` protocol renders generated RGBA pixels as terminal cells:
 
 ```text terminal=image-blocks
@@ -110,7 +112,7 @@ The `blocks` protocol renders generated RGBA pixels as terminal cells:
 ████████████████████████
 ```
 
-With global and per-image protocols set to `auto`, tmux uses blocks. Explicit Kitty, or Sixel with pixel resolution, uses tmux passthrough.
+In tmux, `auto` and `kitty` use blocks: tmux does not move the outer terminal's cursor for a Kitty placement, so the image would land at the wrong cells. Explicit Sixel with pixel resolution uses tmux passthrough.
 
 Overlapping images must use the same effective protocol. OpenTUI does not support layering or alpha composition across different effective protocols. Leave overlapping images on `auto` or give them the same explicit `protocol`. Non-overlapping images can use different protocols.
 
