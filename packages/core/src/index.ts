@@ -120,6 +120,7 @@ export type {
   NativeRenderStats,
   NativeSceneArrowOptions,
   NativeSceneBoxDetails,
+  NativeSceneBoxSides,
   NativeSceneEditorOptions,
   NativeSceneFrameOptions,
   NativeSceneFrameRequest,
