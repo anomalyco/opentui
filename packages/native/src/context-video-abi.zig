@@ -4,6 +4,10 @@ const abi = @import("context-abi.zig");
 const video = @import("video.zig");
 const ContextHandle = abi.ContextHandle;
 
+comptime {
+    std.debug.assert(c.OT_VIDEO_DECODER_ABI_VERSION == video.decoder_abi_version);
+}
+
 fn failure(owner: *ContextHandle, err: anyerror) c.ot_status {
     const status: c.ot_status = switch (err) {
         error.InvalidArgument => c.OT_INVALID_ARGUMENT,
@@ -139,7 +143,26 @@ pub fn ot_video_get_error(context: ?*ContextHandle, node: ?*const c.ot_handle, b
     return c.OT_OK;
 }
 
+pub fn ot_video_register_decoder(vtable: ?*const anyopaque) callconv(.c) c.ot_status {
+    video.registerDecoder(vtable) catch |err| return switch (err) {
+        error.InvalidArgument => c.OT_INVALID_ARGUMENT,
+        error.UnsupportedVersion => c.OT_UNSUPPORTED_VERSION,
+    };
+    return c.OT_OK;
+}
+
+pub fn ot_video_load_decoder(path: ?[*]const u8, path_length: u32) callconv(.c) c.ot_status {
+    if (path_length == 0 or path == null) return c.OT_INVALID_ARGUMENT;
+    video.loadDecoder(path.?[0..path_length]) catch |err| return switch (err) {
+        error.InvalidArgument => c.OT_INVALID_ARGUMENT,
+        error.UnsupportedVersion => c.OT_UNSUPPORTED_VERSION,
+        error.LoadFailed => c.OT_VIDEO_FAILED,
+    };
+    return c.OT_OK;
+}
+
 test "Context video ABI checks nodes arguments and reports failures" {
+    try @import("tests/video-test-decoder.zig").requireFfmpeg();
     const context: ?*ContextHandle = try abi.createTestContext(.{ .object_capacity = 16, .render_cells_max = 16 });
     defer std.testing.expectEqual(c.OT_OK, abi.ot_context_destroy(context)) catch unreachable;
     const core = context.?.core;

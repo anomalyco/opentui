@@ -2355,6 +2355,16 @@ ot_status ot_video_get_state(ot_context *, const ot_handle *node, ot_video_state
  * out_count. bytes may be NULL only for zero capacity. No terminating NUL is added. */
 ot_status ot_video_get_error(ot_context *, const ot_handle *node, uint8_t *bytes, uint32_t capacity,
     uint32_t *out_count);
+/* Registers a process-wide video decoder vtable (see opentui-video.h). The struct is
+ * copied during the call; its function pointers must remain valid while any player
+ * opened from it is alive. Pass NULL to clear the active decoder for future opens.
+ * Returns OT_OK, OT_INVALID_ARGUMENT, or OT_UNSUPPORTED_VERSION. */
+#define OT_VIDEO_DECODER_ABI_VERSION UINT32_C(1)
+ot_status ot_video_register_decoder(const void *vtable);
+/* Loads a shared video decoder library exporting ot_video_decoder_vtable_get and
+ * registers its vtable. Successfully registered libraries stay loaded for the process.
+ * Returns OT_OK, OT_INVALID_ARGUMENT, OT_UNSUPPORTED_VERSION, or OT_VIDEO_FAILED. */
+ot_status ot_video_load_decoder(const uint8_t *path, uint32_t path_length);
 
 /* An audio engine decodes sounds into Context memory and mixes up to 32 voices at
  * 48 kHz. ot_audio_create opens no device. ot_audio_start opens the default playback
