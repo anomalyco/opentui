@@ -7,6 +7,8 @@ import { ScrollBoxRenderable } from "../renderables/ScrollBox.js"
 import { TextRenderable } from "../renderables/Text.js"
 import { TextareaRenderable } from "../renderables/Textarea.js"
 import { TextTableRenderable } from "../renderables/TextTable.js"
+import type { Renderable } from "../Renderable.js"
+import type { SelectionBehavior } from "../types.js"
 
 let renderer: TestRenderer
 let renderOnce: () => Promise<void>
@@ -196,6 +198,48 @@ test("double-click then drag onto the next word selects both", async () => {
   await mockMouse.drag(text.x + 6, text.y, text.x + 12, text.y)
   await renderOnce()
   expect(text.getSelectedText()).toBe("beta gamma")
+})
+
+// In a table cell, a double or triple click selects what it selects in a text holding the cell's text alone. A word or
+// line drag held across every cell selects what a plain drag between the outer ends of its words or lines selects.
+test("multi-clicks and their drags in a table select as in a text, cell by cell", async () => {
+  const text = await addSelectableText()
+  const chunk = [{ __isChunk: true as const, text: text.plainText }]
+  const table = new TextTableRenderable(renderer, { content: Array(2).fill([chunk, chunk]), border: false, width: 40 })
+  renderer.root.add(table)
+  await renderOnce()
+  const select = (target: Renderable, how: SelectionBehavior, x: number, y: number, to = { x, y }) => {
+    renderer.startSelection(target, x, y, how)
+    renderer.updateSelection(target, to.x, to.y)
+    return renderer.getSelection()?.getSelectedText()
+  }
+  const span = (how: SelectionBehavior, k: number) => {
+    select(text, how, text.x + k, text.y)
+    return text.getSelection() ?? { start: k, end: k + 1 }
+  }
+  const points = Array.from({ length: 80 }, (_, i) => ({
+    x: table.x + (i % 40),
+    y: table.y + (i < 40 ? 0 : 1),
+    k: i % 20,
+  }))
+  for (const { x, y, k } of points) {
+    for (const how of ["word", "line"] as const)
+      expect(select(table, how, x, y)).toBe(select(text, how, text.x + k, text.y))
+  }
+  const anchor = points[27]
+  for (const how of ["word", "line"] as const) {
+    const [first, last] = [span(how, anchor.k).start, span(how, anchor.k).end - 1].map((at) => anchor.x - anchor.k + at)
+    const expected = points.map(({ x, y, k }) =>
+      y > anchor.y || (y === anchor.y && x >= anchor.x)
+        ? select(table, "cell", first, anchor.y, { x: x - k + span(how, k).end - 1, y })
+        : select(table, "cell", last, anchor.y, { x: x - k + span(how, k).start, y }),
+    )
+    renderer.startSelection(table, anchor.x, anchor.y, how)
+    for (const [i, { x, y }] of points.entries()) {
+      renderer.updateSelection(table, x, y)
+      expect(renderer.getSelection()?.getSelectedText()).toBe(expected[i])
+    }
+  }
 })
 
 const highlight = RGBA.fromHex("#3366ff")
