@@ -1672,11 +1672,14 @@ test.each([
     result.resize(nextWidth, nextHeight)
     await renderer.nativeScene!.driver.idle()
 
-    expect(result.output()).toBe(ANSI.moveCursorAndClear(clearStart, 1))
-    // The scrub replaced the deferred cleanup: the next frame clears no row.
-    result.writes.length = 0
+    expect(result.output()).toBe("")
+    // The scrub lands inside the next synchronized frame and replaces the deferred row cleanup.
     await result.renderOnce()
-    expect(result.output()).not.toContain("\x1b[2K")
+    const frame = result.output()
+    const scrub = ANSI.moveCursorAndClear(clearStart, 1)
+    expect(frame.startsWith("\x1b[?2026h\x1b[?25l" + scrub)).toBe(true)
+    expect(frame.endsWith("\x1b[?2026l")).toBe(true)
+    expect(frame).not.toContain("\x1b[2K")
   },
 )
 

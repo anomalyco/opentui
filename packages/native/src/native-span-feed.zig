@@ -403,25 +403,33 @@ pub const Stream = struct {
         self.finish(notify, 0);
     }
 
+    /// Publish two slices back-to-back as one atomic sequence without allocating a merged copy.
+    pub fn writeAtomicPair(self: *Stream, prefix: []const u8, data: []const u8) StreamError!void {
+        const notify = try self.publishAtomic(&.{ prefix, data }, .ordinary);
+        self.finish(notify, 0);
+    }
+
     /// The caller finishes its publication state before delivering DataAvailable.
     pub fn writeAtomicUnnotified(self: *Stream, data: []const u8) StreamError!bool {
-        return self.publishAtomic(data, .ordinary);
+        return self.publishAtomic(&.{data}, .ordinary);
     }
 
     /// Publish one packet using reusable control storage and sequence headroom.
     /// Only success consumes the packet's bytes and spans from the reservation.
     /// All prior control spans must be released before the next packet.
     pub fn writeReservedControlAtomic(self: *Stream, data: []const u8) StreamError!void {
-        const notify = try self.publishAtomic(data, .reserved_control);
+        const notify = try self.publishAtomic(&.{data}, .reserved_control);
         self.finish(notify, 0);
     }
 
-    fn publishAtomic(self: *Stream, data: []const u8, comptime kind: Admission) StreamError!bool {
+    fn publishAtomic(self: *Stream, parts: []const []const u8, comptime kind: Admission) StreamError!bool {
         std.debug.assert(kind != .control_capacity);
         const control = kind != .ordinary;
         if (self.producing) return StreamError.Busy;
         if (self.closed) return StreamError.Invalid;
-        if (data.len == 0) return false;
+        var total_len: usize = 0;
+        for (parts) |part| total_len = std.math.add(usize, total_len, part.len) catch return StreamError.NoSpace;
+        if (total_len == 0) return false;
         if (self.reserved_active or self.pending_len != 0) return StreamError.Busy;
         if (control) {
             if (self.control_chunks == 0) return StreamError.Invalid;
@@ -431,23 +439,23 @@ pub const Stream = struct {
         defer self.producing = false;
 
         const chunk_size = @as(usize, self.options.chunk_size);
-        const required_chunks_usize = std.math.divCeil(usize, data.len, chunk_size) catch return StreamError.Invalid;
+        const required_chunks_usize = std.math.divCeil(usize, total_len, chunk_size) catch return StreamError.Invalid;
         const required_chunks = std.math.cast(u32, required_chunks_usize) orelse return StreamError.NoSpace;
         if (kind == .reserved_control) {
-            if (data.len > self.control_sequence.bytes or required_chunks > self.control_sequence.spans) {
+            if (total_len > self.control_sequence.bytes or required_chunks > self.control_sequence.spans) {
                 return StreamError.NoSpace;
             }
         }
         if (control) {
             if (required_chunks > self.control_chunks) return StreamError.NoSpace;
             self.control_spans = required_chunks;
-            self.control_bytes = data.len;
+            self.control_bytes = total_len;
         }
         errdefer if (control) {
             self.control_spans = 0;
             self.control_bytes = 0;
         };
-        try self.checkAdmission(data.len, required_chunks, kind);
+        try self.checkAdmission(total_len, required_chunks, kind);
         try self.span_ring.ensureAdditionalCapacity(self, required_chunks);
 
         if (!control) {
@@ -464,13 +472,26 @@ pub const Stream = struct {
 
         var notify = false;
         var source_offset: usize = 0;
+        var part_index: usize = 0;
+        var part_offset: usize = 0;
         var last_chunk_index: usize = self.current_chunk_index;
         for (self.chunks.items, 0..) |chunk, index| {
             if (control) {
                 std.debug.assert(index < self.control_chunks and chunk.refcount == 0);
             } else if (!self.isChunkFree(index)) continue;
-            const len = @min(chunk_size, data.len - source_offset);
-            @memcpy(chunk.ptr[0..len], data[source_offset .. source_offset + len]);
+            const len = @min(chunk_size, total_len - source_offset);
+            var written: usize = 0;
+            while (written < len) {
+                while (part_offset == parts[part_index].len) {
+                    part_index += 1;
+                    part_offset = 0;
+                }
+                const part = parts[part_index];
+                const step = @min(len - written, part.len - part_offset);
+                @memcpy(chunk.ptr[written .. written + step], part[part_offset .. part_offset + step]);
+                written += step;
+                part_offset += step;
+            }
             const info: SpanInfo = .{
                 .chunk_ptr = @intFromPtr(chunk.ptr),
                 .offset = 0,
@@ -483,9 +504,9 @@ pub const Stream = struct {
             self.stats.spans_committed += 1;
             source_offset += len;
             last_chunk_index = index;
-            if (source_offset == data.len) break;
+            if (source_offset == total_len) break;
         }
-        std.debug.assert(source_offset == data.len);
+        std.debug.assert(source_offset == total_len);
         if (!control) {
             self.current_chunk_index = last_chunk_index;
             self.write_offset = @as(usize, self.chunks.items[last_chunk_index].len);
@@ -493,9 +514,9 @@ pub const Stream = struct {
             self.pending_offset = self.write_offset;
             self.pending_len = 0;
         }
-        self.stats.bytes_written += data.len;
+        self.stats.bytes_written += total_len;
         if (kind == .reserved_control) {
-            self.control_sequence.bytes -= data.len;
+            self.control_sequence.bytes -= total_len;
             self.control_sequence.spans -= required_chunks;
         }
         return notify;

@@ -113,7 +113,7 @@ const Op = union(enum) {
     screen: struct { mode: Mode, footer: u8 },
     output: u8,
     pause,
-    clear,
+    clear: bool, // true: staged split_control command 6 (when in split mode); false: raw ot_session_write
     frame: bool,
 };
 
@@ -489,7 +489,7 @@ const Harness = struct {
                 57...62 => .{ .screen = .{ .mode = random.enumValue(Mode), .footer = random.uintLessThan(u8, footers.len) } },
                 63...66 => .{ .output = random.uintLessThan(u8, lines.len) },
                 67...68 => .pause,
-                69...70 => .clear,
+                69...70 => .{ .clear = random.boolean() },
                 else => .{ .frame = random.uintLessThan(u8, 8) == 0 },
             };
         }
@@ -855,19 +855,27 @@ const Run = struct {
                 try self.pump(c.OT_TERMINAL_ACTIVE);
                 self.invalidated = true;
             },
-            .clear => {
+            .clear => |staged| {
                 // In a split footer, the replay reset (renderer.ts applySplitFooterReplayReset),
                 // which waits for pending output.
                 if (self.mode == .split and self.pending.items.len > 0) return null;
-                const bytes = "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H";
-                try ok(ot.ot_session_write(self.context, self.sessionHandle(), bytes, bytes.len));
-                try self.drain();
-                if (self.mode == .split) {
+                if (self.mode == .split and staged) {
+                    try self.splitControl(6, &.{ 1, 0 });
                     try self.splitControl(0, &.{ 0, self.pinned() });
                     self.published = 0;
                     self.tail = false;
-                    model.count("replay");
-                } else model.count("clear");
+                    model.count("replay-staged");
+                } else {
+                    const bytes = "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H";
+                    try ok(ot.ot_session_write(self.context, self.sessionHandle(), bytes, bytes.len));
+                    try self.drain();
+                    if (self.mode == .split) {
+                        try self.splitControl(0, &.{ 0, self.pinned() });
+                        self.published = 0;
+                        self.tail = false;
+                        model.count("replay");
+                    } else model.count("clear");
+                }
                 self.cleared = true;
             },
             .frame => |force| return self.frame(force),
@@ -1225,9 +1233,9 @@ test "Image placement: a frame after a clear or a split replay reset sends the i
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const split: Op = .{ .screen = .{ .mode = .split, .footer = 1 } };
-    for ([_]Op{ .{ .frame = false }, split }) |start| for ([_]bool{ false, true }) |force| {
+    for ([_]Op{ .{ .frame = false }, split }) |start| for ([_]bool{ false, true }) |staged| for ([_]bool{ false, true }) |force| {
         var harness: Harness = .{ .protocol = .kitty };
-        const commands = [_]Op{ start, .{ .frame = false }, .clear, .{ .frame = force } };
+        const commands = [_]Op{ start, .{ .frame = false }, .{ .clear = staged }, .{ .frame = force } };
         try std.testing.expectEqual(null, try harness.run(arena_state.allocator(), &commands));
     };
 }

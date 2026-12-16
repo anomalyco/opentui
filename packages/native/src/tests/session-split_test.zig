@@ -298,3 +298,139 @@ test "Session painted snapshot copy returns allocation failures without leaking 
 test "Session split snapshot copy returns allocation failures without leaking trackers" {
     try testing.checkAllAllocationFailures(testing.allocator, copyWithAllocationFailures, .{true});
 }
+
+test "Session staged split clears coalesce, emit inside frames, and stay ordered with writes and lifecycle" {
+    const Fixture = @import("session-terminal_test.zig").Fixture;
+    const f = try Fixture.init(testing.allocator, testing.io, 8, 4);
+    defer f.deinit();
+    var now: u64 = 0;
+    var buf: [16 * 1024]u8 = undefined;
+    try f.owner.setupSessionTerminal(f.id, .{ .use_alternate_screen = false });
+    _ = try f.drive(&now, .active);
+    _ = try f.drain(&buf);
+    // Lattice coalescing across seeds, plus empty setScreen/write preservation and control non-flush.
+    var prng = std.Random.DefaultPrng.init(0x1631);
+    const random = prng.random();
+    for (0..8) |_| {
+        var want_replay = false;
+        var want_saved = false;
+        var want_row: u32 = 0;
+        for (0..6) |_| {
+            const next: renderer.PendingSplitClear = switch (random.uintAtMost(u8, 2)) {
+                0 => .{ .kind = .from_row, .from_row = random.intRangeAtMost(u32, 1, 20) },
+                1 => .{ .kind = .replay, .clear_saved_lines = false },
+                else => .{ .kind = .replay, .clear_saved_lines = true },
+            };
+            _ = try f.value.splitControl(.{ .clear = next });
+            if (next.kind == .replay) {
+                want_replay = true;
+                want_saved = want_saved or next.clear_saved_lines;
+                want_row = 0;
+            } else if (!want_replay) {
+                want_row = if (want_row == 0) next.from_row else @min(want_row, next.from_row);
+            }
+        }
+        try f.value.setScreen(false, 8, 4, &.{});
+        try f.value.write(&.{});
+        try f.value.control(.{ .query_pixel_resolution = false });
+        try testing.expectEqualStrings(ansi.ANSI.queryPixelSize, try f.drain(&buf));
+        try testing.expectEqual(@as(u32, if (want_replay) 2 else 1), try f.value.splitControl(.clear_state));
+        try testing.expectEqual(session.RenderStatus.pending, try f.value.renderSplit(null, &.{}, 0, false));
+        try testing.expectEqual(@as(u32, 0), try f.value.splitControl(.clear_state));
+        try f.value.write("tail");
+        const out = try f.drain(&buf);
+        var expected_buf: [32]u8 = undefined;
+        const expected = if (want_replay)
+            (if (want_saved) "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H" else "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H")
+        else
+            try std.fmt.bufPrint(&expected_buf, "\x1b[{d};1H\x1b[J", .{want_row});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, expected));
+        try testing.expectEqualStrings(ansi.ANSI.syncSet ++ ansi.ANSI.hideCursor, out[0 .. ansi.ANSI.syncSet.len + ansi.ANSI.hideCursor.len]);
+        try testing.expect(std.mem.endsWith(u8, out, ansi.ANSI.syncReset ++ "tail"));
+        try testing.expectEqual(renderer.PendingSplitClearKind.none, f.cli.pendingSplitClear.kind);
+    }
+    // Direct Zig call validates from_row bounds; idle write prepends once; same-screen non-empty setScreen prepends too.
+    try testing.expectError(error.InvalidOptions, f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 0 } }));
+    try testing.expectError(error.InvalidOptions, f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 65536 } }));
+    _ = try f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 3 } });
+    _ = try f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 9 } });
+    try f.value.write("raw");
+    try f.value.write("more");
+    try testing.expectEqualStrings("\x1b[3;1H\x1b[Jrawmore", try f.drain(&buf));
+    _ = try f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 2 } });
+    try f.value.setScreen(false, 8, 4, "!");
+    try testing.expectEqualStrings("\x1b[2;1H\x1b[J!", try f.drain(&buf));
+    _ = try f.value.splitControl(.{ .clear = .{ .kind = .replay, .clear_saved_lines = false } });
+    try f.value.setScreen(true, 8, 4, "!");
+    const switched = try f.drain(&buf);
+    try testing.expect(std.mem.startsWith(u8, switched, "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H" ++ ansi.ANSI.switchToAlternateScreen));
+    try testing.expect(std.mem.endsWith(u8, switched, "!"));
+    // Ordinary render (split == null) holds staged clear until presentation completes, then clears it.
+    _ = try f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 2 } });
+    try testing.expectEqual(session.RenderStatus.pending, try f.value.render(false));
+    try testing.expectEqual(renderer.PendingSplitClearKind.from_row, f.cli.pendingSplitClear.kind);
+    try testing.expect(std.mem.startsWith(u8, try f.drain(&buf), ansi.ANSI.syncSet ++ ansi.ANSI.hideCursor ++ "\x1b[2;1H\x1b[J"));
+    try testing.expectEqual(renderer.PendingSplitClearKind.none, f.cli.pendingSplitClear.kind);
+    // Suspend and beginClose discard an undrained staged clear; suspending rejects staging.
+    _ = try f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 1 } });
+    try f.owner.suspendSession(f.id);
+    try testing.expectEqual(renderer.PendingSplitClearKind.none, f.cli.pendingSplitClear.kind);
+    try testing.expectError(error.Busy, f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 1 } }));
+    try f.drive(&now, .suspended);
+    _ = try f.value.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 1 } });
+    try f.value.beginClose();
+    try testing.expectEqual(renderer.PendingSplitClearKind.none, f.cli.pendingSplitClear.kind);
+    // Pressure skip and oversize atomic write rejection preserve staged clear; dropped_content hold is bypassed.
+    var owner = try context.Context.init(testing.allocator, testing.io, .{});
+    defer owner.deinit() catch unreachable;
+    const h = try owner.createSession(.{ .chunk_size = 4096, .chunk_count = 2, .span_capacity = 2 });
+    defer owner.cancelSession(h) catch unreachable;
+    try owner.attachSessionRenderer(h, 8, 2, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    const s = try owner.raw().getSession(h);
+    const cli = s.renderer.?;
+    try s.write(&@as([8192]u8, @splat('x')));
+    _ = try s.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 4 } });
+    try testing.expectError(error.NoSpace, s.write("y"));
+    try testing.expectEqual(session.RenderStatus.skipped, try s.renderSplit(null, &.{}, 0, false));
+    try testing.expectEqual(@as(u32, 4), cli.pendingSplitClear.from_row);
+    while (try owner.readOutput(h, &buf)) |ticket| try owner.completeOutput(h, ticket, .written);
+    try testing.expectEqual(session.RenderStatus.pending, try s.renderSplit(null, &.{}, 0, false));
+    var out_len: usize = 0;
+    while (try owner.readOutput(h, buf[out_len..])) |ticket| {
+        out_len += ticket.len;
+        try owner.completeOutput(h, ticket, .written);
+    }
+    try testing.expectEqualStrings(ansi.ANSI.syncSet ++ ansi.ANSI.hideCursor ++ "\x1b[4;1H\x1b[J" ++ ansi.ANSI.syncReset, buf[0..out_len]);
+    // Oversize write (clear + payload > 8192) rejects atomically; cross-chunk write (4096 + clear) merges in order.
+    _ = try s.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 5 } });
+    try testing.expectError(error.NoSpace, s.write(&@as([8192]u8, @splat('z'))));
+    try testing.expectEqual(@as(u32, 5), cli.pendingSplitClear.from_row);
+    try s.write(&@as([4096]u8, @splat('z')));
+    out_len = 0;
+    while (try owner.readOutput(h, buf[out_len..])) |ticket| {
+        out_len += ticket.len;
+        try owner.completeOutput(h, ticket, .written);
+    }
+    try testing.expectEqual(@as(usize, 4096 + "\x1b[5;1H\x1b[J".len), out_len);
+    try testing.expect(std.mem.startsWith(u8, buf[0..out_len], "\x1b[5;1H\x1b[Jzzz"));
+    // Oversized painted frames are held by (content, clear); a new clear or footerless clear drain still runs.
+    const tiny = try owner.createSession(.{ .chunk_size = 64, .chunk_count = 1, .span_capacity = 1 });
+    defer owner.cancelSession(tiny) catch unreachable;
+    try owner.attachSessionRenderer(tiny, 8, 2, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    const ts = try owner.raw().getSession(tiny);
+    try testing.expectEqual(session.RenderStatus.failed, try ts.render(true));
+    try testing.expectEqual(@as(u32, 1), ts.renderer.?.dropped_frames);
+    try testing.expectEqual(session.RenderStatus.failed, try ts.renderSplit(null, &.{}, 0, false));
+    _ = try ts.splitControl(.{ .clear = .{ .kind = .from_row, .from_row = 1 } });
+    try testing.expectEqual(session.RenderStatus.failed, try ts.render(false));
+    try testing.expectEqual(@as(u32, 2), ts.renderer.?.dropped_frames);
+    for (0..2) |_| {
+        try testing.expectEqual(session.RenderStatus.failed, try ts.render(false));
+        try testing.expectEqual(@as(u32, 2), ts.renderer.?.dropped_frames);
+    }
+    try testing.expectEqual(session.RenderStatus.pending, try ts.renderSplit(null, &.{}, 0, false));
+    // Output completion failure discards the restored staged clear.
+    const ticket = (try owner.readOutput(tiny, &buf)).?;
+    try owner.completeOutput(tiny, ticket, .failed);
+    try testing.expectEqual(renderer.PendingSplitClearKind.none, ts.renderer.?.pendingSplitClear.kind);
+}

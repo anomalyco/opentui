@@ -286,6 +286,8 @@ pub const SplitControl = union(enum) {
     render_offset: u32,
     transition: renderer.SplitFooterTransition,
     clear_transition,
+    clear: renderer.PendingSplitClear,
+    clear_state,
 };
 
 /// Declaration order is step order; Lifecycle.assertValid relies on it.
@@ -409,13 +411,34 @@ pub const Session = struct {
         self.output.destroy();
     }
 
+    fn discardPendingSplitClear(self: *Session) void {
+        if (self.frame_end_offset != null) return;
+        if (self.renderer) |value| value.pendingSplitClear = .{};
+    }
+
     /// Copies a complete write or rejects it without publishing any bytes.
     pub fn write(self: *Session, bytes: []const u8) Error!void {
         try self.checkWriting();
-        try self.output.writeAtomic(bytes);
+        // While a frame is pending, renderFrame temporarily restores start_split_state,
+        // so its staged clear is already queued ahead of this write.
+        var flushed = false;
+        if (bytes.len != 0 and self.frame_end_offset == null) {
+            if (self.renderer) |value| {
+                if (value.pendingSplitClear.kind != .none) {
+                    var clear_buf: [renderer.PendingSplitClear.max_bytes]u8 = undefined;
+                    var clear_writer: std.Io.Writer = .fixed(&clear_buf);
+                    value.pendingSplitClear.write(&clear_writer) catch unreachable;
+                    try self.output.writeAtomicPair(clear_writer.buffered(), bytes);
+                    value.pendingSplitClear = .{};
+                    flushed = true;
+                }
+            }
+        }
+        if (!flushed) try self.output.writeAtomic(bytes);
         // kitty and Ghostty free the images a screen clear leaves without a placement.
-        const clears = std.mem.find(u8, bytes, "\x1b[2J") != null or std.mem.find(u8, bytes, "\x1b[3J") != null;
-        if (clears) if (self.renderer) |value| value.loseKittyImages();
+        if (std.mem.find(u8, bytes, "\x1b[2J") != null or std.mem.find(u8, bytes, "\x1b[3J") != null) {
+            if (self.renderer) |value| value.loseKittyImages();
+        }
     }
 
     fn checkWriting(self: *const Session) Error!void {
@@ -592,6 +615,7 @@ pub const Session = struct {
         try self.checkOpen();
         const value = self.renderer orelse return error.RendererNotAttached;
         if (command == .output_offset) return value.getSplitOutputOffset(command.output_offset);
+        if (command == .clear_state) return if (self.frame_end_offset != null) 0 else @backingInt(value.pendingSplitClear.kind);
         try self.checkFrameIdle();
         if (self.frame_end_offset != null) return error.PresentationPending;
         switch (command) {
@@ -614,7 +638,15 @@ pub const Session = struct {
                 value.pendingSplitFooterTransition = transition;
             },
             .clear_transition => value.clearPendingSplitFooterTransition(),
-            .output_offset => unreachable,
+            .clear => |clear| {
+                try self.checkWriting();
+                if (clear.kind == .from_row and (clear.from_row == 0 or clear.from_row > std.math.maxInt(u16))) {
+                    return error.InvalidOptions;
+                }
+                value.pendingSplitClear.merge(clear);
+                if (clear.kind == .replay) value.loseKittyImages();
+            },
+            .output_offset, .clear_state => unreachable,
         }
         return value.renderOffset;
     }
@@ -630,26 +662,30 @@ pub const Session = struct {
         var packet: std.Io.Writer.Allocating = .init(value.allocator);
         defer packet.deinit();
         switch (self.lifecycle.phase) {
-            .uninitialized, .suspended => {},
-            .active => {
-                if (value.useAlternateScreen != alternate) {
-                    // Each screen keeps its own Kitty images, and later deletes reach only the new one.
-                    for (0..value.currentImages.items.len) |index| {
-                        value.writeShutdownImage(&packet.writer, index) catch return error.OutOfMemory;
-                    }
-                    const keyboard_flags = candidate.state.kitty_keyboard_flags;
-                    const keyboard_enabled = candidate.state.kitty_keyboard;
-                    try candidate.setKittyKeyboard(&writer, false, 0);
-                    if (alternate) try candidate.enterAltScreen(&writer) else try candidate.exitAltScreen(&writer);
-                    if (keyboard_enabled) try candidate.setKittyKeyboard(&writer, true, keyboard_flags);
-                }
-            },
+            .uninitialized, .suspended, .active => {},
             else => return error.TerminalInactive,
+        }
+        const switches_screen = self.lifecycle.phase == .active and value.useAlternateScreen != alternate;
+        const emits = switches_screen or trailing_output.len != 0;
+        if (emits and value.pendingSplitClear.kind != .none) {
+            value.pendingSplitClear.write(&packet.writer) catch return error.OutOfMemory;
+        }
+        if (switches_screen) {
+            // Each screen keeps its own Kitty images, and later deletes reach only the new one.
+            for (0..value.currentImages.items.len) |index| {
+                value.writeShutdownImage(&packet.writer, index) catch return error.OutOfMemory;
+            }
+            const keyboard_flags = candidate.state.kitty_keyboard_flags;
+            const keyboard_enabled = candidate.state.kitty_keyboard;
+            try candidate.setKittyKeyboard(&writer, false, 0);
+            if (alternate) try candidate.enterAltScreen(&writer) else try candidate.exitAltScreen(&writer);
+            if (keyboard_enabled) try candidate.setKittyKeyboard(&writer, true, keyboard_flags);
         }
         if (trailing_output.len > bytes.len - writer.buffered().len) return error.InvalidOptions;
         try writer.writeAll(trailing_output);
         packet.writer.writeAll(writer.buffered()) catch return error.OutOfMemory;
         try value.resizeWithOutput(width, height, packet.written());
+        if (emits) value.pendingSplitClear = .{};
         self.queueSwitch(value);
         candidate.state.cursor = value.terminal.state.cursor;
         value.terminal.state = candidate.state;
@@ -746,6 +782,7 @@ pub const Session = struct {
             .active => {},
             else => return error.InvalidTerminalState,
         }
+        self.discardPendingSplitClear();
         const value = self.renderer.?;
         value.terminalSuspended = true;
         value.cancelKittyImageTransport(false);
@@ -1566,6 +1603,7 @@ pub const Session = struct {
         self.lifecycle.step = .idle;
         self.lifecycle.deadline_ns = null;
         self.finishPresentation(.failed);
+        self.discardPendingSplitClear();
     }
 
     fn completeOutputBytes(self: *Session, count: u32) void {
@@ -1614,6 +1652,7 @@ pub const Session = struct {
             },
             .restored, .closing, .failed, .cancelled => unreachable,
         }
+        self.discardPendingSplitClear();
     }
 
     /// Writes stdout from a native thread (`W` is `stdout_writer.Writer(Sink, Runner)`).
@@ -1681,6 +1720,7 @@ pub const Session = struct {
         const step = self.lifecycle.step;
         if (step != .idle and (step != .delete_images or self.lifecycle.image_index != 0)) return;
         self.finishPresentation(.failed);
+        self.discardPendingSplitClear();
         const kept: u32 = if (self.pending) |ticket| ticket.len else 0;
         if (self.releaseQueued(kept)) {
             // Dropped packets may have changed the terminal model without reaching the terminal: take the screen
@@ -1730,6 +1770,7 @@ pub const Session = struct {
         self.abandonStdout();
         self.cancelSceneFrame();
         self.finishPresentation(.failed);
+        self.discardPendingSplitClear();
         _ = self.releaseQueued(0);
         self.output.close() catch unreachable;
         self.pending = null;

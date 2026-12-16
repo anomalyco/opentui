@@ -40,6 +40,15 @@ pub struct SplitTransition {
     pub scroll_rows: u32,
 }
 
+/// A clear staged until the next frame or immediate non-empty write/screen switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitClear {
+    /// Full-screen replay reset, optionally clearing terminal scrollback as well.
+    Replay { clear_saved_lines: bool },
+    /// Clear from the one-based terminal row through the end of the display.
+    FromRow { row: u32 },
+}
+
 /// A command for [`Session::split_control`]. Each returns a row offset; see the variants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SplitControl {
@@ -57,6 +66,10 @@ pub enum SplitControl {
     Transition(SplitTransition),
     /// Drops a deferred transition.
     ClearTransition,
+    /// Merges a clear into the next frame's output.
+    Clear(SplitClear),
+    /// Queries the unsubmitted staged clear kind (0 = none, 1 = from-row, 2 = replay); 0 while a frame is pending.
+    ClearState,
 }
 
 impl SplitControl {
@@ -81,6 +94,9 @@ impl SplitControl {
                 ],
             ),
             Self::ClearTransition => (5, [0; 6]),
+            Self::Clear(SplitClear::Replay { clear_saved_lines }) => (6, [1, u32::from(clear_saved_lines), 0, 0, 0, 0]),
+            Self::Clear(SplitClear::FromRow { row }) => (6, [2, row, 0, 0, 0, 0]),
+            Self::ClearState => (7, [0; 6]),
         };
         sys::ot_split_control { command, arguments, ..Default::default() }
     }

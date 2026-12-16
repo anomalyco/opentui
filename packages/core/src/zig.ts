@@ -548,6 +548,9 @@ export type NativeSessionSplitControl =
       scrollLines?: number
     }
   | { kind: "clear-transition" }
+  | { kind: "clear"; mode: "replay"; clearSavedLines?: boolean }
+  | { kind: "clear"; mode: "from-row"; row: number }
+  | { kind: "clear-state" }
 
 export interface NativeSceneTextOptions {
   fg: RGBA
@@ -4057,6 +4060,24 @@ export class FFIRenderLib {
       }
       case "clear-transition":
         record[layout.fields.command.offset / 4] = 5
+        break
+      case "clear":
+        record[layout.fields.command.offset / 4] = 6
+        if (command.mode === "replay") {
+          record[layout.fields.arguments.offset / 4] = 1
+          record[(layout.fields.arguments.offset + 4) / 4] = toFFIBool(
+            command.clearSavedLines ?? false,
+            "Split clear saved lines",
+          )
+        } else if (command.mode === "from-row") {
+          record[layout.fields.arguments.offset / 4] = 2
+          record[(layout.fields.arguments.offset + 4) / 4] = toSafeFFIU32Length(command.row, "Split clear row")
+        } else {
+          throw new TypeError("Unknown split clear mode")
+        }
+        break
+      case "clear-state":
+        record[layout.fields.command.offset / 4] = 7
         break
       default:
         throw new TypeError("Unknown split control")

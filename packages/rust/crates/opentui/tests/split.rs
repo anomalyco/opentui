@@ -31,9 +31,21 @@ impl Harness {
     /// Core's test terminal: remote, without environment, mouse, or the alternate screen, cleared on close.
     /// With `early`, the footer height changes after the Session exists and before the terminal is set up.
     fn start_with(width: u16, height: u16, footer_height: u16, cursor_row: u16, early: Option<u16>) -> Self {
+        Self::start_with_session(width, height, footer_height, cursor_row, early, Default::default())
+    }
+
+    fn start_with_session(
+        width: u16,
+        height: u16,
+        footer_height: u16,
+        cursor_row: u16,
+        early: Option<u16>,
+        session_options: opentui::native::SessionOptions,
+    ) -> Self {
         let remote = RemoteOptions { width, height, environment: Vec::new() };
         let (terminal, link) = RemoteTerminal::new(remote, || {}).expect("create a terminal");
         let options = HostOptions {
+            session: session_options,
             terminal: TerminalOptions {
                 alternate_screen: false,
                 mouse: MouseTracking::Off,
@@ -496,4 +508,124 @@ fn an_app_that_grows_its_footer_before_running_starts_at_that_height() {
     link.send_input(b"q");
     app.join().expect("the app thread").expect("the app runs");
     assert_eq!(screen, "\ntop\n\n\n\nbottom\n\n\n\n");
+}
+
+#[test]
+fn replay_and_narrow_resize_clears_stay_synced_coalesce_and_batch_replay() {
+    let mut h = Harness::start_with(40, 12, 3, 1, None);
+    h.frame();
+    h.link.take_output(usize::MAX);
+    // Bare reset requests a frame; repeated reset preserves clear_saved_lines; up to 64 rows ride the clear frame.
+    h.footer.reset_for_replay(true).unwrap();
+    h.footer.reset_for_replay(false).unwrap();
+    assert!(h.host().wants_frame());
+    assert!(h.link.take_output(usize::MAX).is_empty());
+    for i in 0..80 {
+        h.write(&format!("row{i}"));
+    }
+    h.frame();
+    let first = String::from_utf8(h.link.take_output(usize::MAX)).unwrap();
+    assert!(first.starts_with("\x1b[?2026h\x1b[?25l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H"));
+    assert!(first.ends_with("\x1b[?2026l"));
+    assert!(first.contains("row63") && !first.contains("row64"));
+    // Subsequent frames return to 8 commits per frame.
+    h.frame();
+    let second = String::from_utf8(h.link.take_output(usize::MAX)).unwrap();
+    assert!(second.contains("row71") && !second.contains("row72"));
+    h.frame();
+    assert!(String::from_utf8(h.link.take_output(usize::MAX)).unwrap().contains("row79"));
+    // Narrow resize + height-only shrink + footer height change coalesce into one sync frame (min row 2 from 8 - 3*2).
+    h.resize(30, 12);
+    h.resize(30, 8);
+    h.footer.set_footer_height(4).unwrap();
+    assert!(h.link.take_output(usize::MAX).is_empty());
+    h.frame();
+    let resized = String::from_utf8(h.link.take_output(usize::MAX)).unwrap();
+    assert!(resized.starts_with("\x1b[?2026h\x1b[?25l\x1b[2;1H\x1b[J"));
+    assert!(resized.ends_with("\x1b[?2026l"));
+    assert_eq!(resized.matches("\x1b[J").count(), 1);
+    // Immediate Session::write consumes replay clear and resets next frame batch back to 8.
+    h.footer.reset_for_replay(false).unwrap();
+    h.host().session().write(b"raw!").unwrap();
+    h.host().poll(Some(Instant::now()), &mut Vec::new()).unwrap();
+    let raw = String::from_utf8(h.link.take_output(usize::MAX)).unwrap();
+    assert!(raw.contains("\x1b[2J\x1b[Hraw!"));
+    for i in 0..40 {
+        h.write(&format!("after{i}"));
+    }
+    h.frame();
+    let batch = String::from_utf8(h.link.take_output(usize::MAX)).unwrap();
+    assert!(batch.contains("after7") && !batch.contains("after8"));
+    // Queued double reset keeps clear_saved_lines; leave + shutdown flushes clear inside sync before teardown.
+    h.write("pre");
+    h.footer.reset_for_replay(true).unwrap();
+    h.footer.reset_for_replay(false).unwrap();
+    h.footer.leave().unwrap();
+    h.shutdown();
+    let tail = String::from_utf8(h.link.take_output(usize::MAX)).unwrap();
+    assert!(tail.contains("\x1b[?2026h\x1b[?25l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H\x1b[?2026l"));
+}
+
+#[test]
+fn oversized_footer_holds_clear_and_keeps_backoff_across_replay() {
+    let opts = opentui::native::SessionOptions {
+        chunk_size: 4096,
+        span_capacity: 16,
+        max_bytes: 16_384,
+        control_capacity: 4096,
+    };
+    let mut h = Harness::start_with_session(40, 12, 10, 1, None, opts);
+    let mut packed = Vec::with_capacity(400 * 48);
+    for i in 0..400u32 {
+        let c = |k: u32| (i.wrapping_mul(k) & 255) as f32 / 255.0;
+        for ch in [c(5), c(11), c(17), 1.0, c(1), c(3), c(7), 1.0] {
+            packed.extend_from_slice(&ch.to_ne_bytes());
+        }
+        packed.extend_from_slice(&(b'X' as u32).to_ne_bytes());
+        packed.extend_from_slice(&[0u8; 12]);
+    }
+    let paint_big = |h: &mut Harness| {
+        let draft = h.host().session().paint(Color::TRANSPARENT, false, 0).unwrap();
+        draft.draw_packed(&packed, 0, 0, 40, 10).unwrap();
+        let _ = h.host().present(draft).unwrap();
+    };
+    h.frame();
+    h.link.take_output(usize::MAX);
+    // Oversized footer with staged replay counts once and suppresses wants_frame; shutdown still drains the clear.
+    h.footer.reset_for_replay(false).unwrap();
+    let before = h.host().session().renderer_state().unwrap().dropped_frames;
+    for _ in 0..3 {
+        paint_big(&mut h);
+        assert_eq!(h.host().session().renderer_state().unwrap().dropped_frames, before + 1);
+        assert!(!h.host().wants_frame());
+    }
+    assert!(h.link.take_output(usize::MAX).is_empty());
+    // Dropping 2 rows before replay preserves commit_limit=1 until a frame succeeds: 1, 8, 8, 3 (matching Core).
+    h.frame();
+    h.link.take_output(usize::MAX);
+    h.write("a");
+    h.write("b");
+    h.footer.reset_for_replay(false).unwrap();
+    for i in 0..20 {
+        h.write(&format!("k{i}"));
+    }
+    for _ in 0..3 {
+        paint_big(&mut h);
+    }
+    assert_eq!(h.footer.queued(), 20);
+    let mut admitted = Vec::new();
+    while h.footer.queued() > 0 {
+        let q = h.footer.queued();
+        h.frame();
+        h.link.take_output(usize::MAX);
+        admitted.push(q - h.footer.queued());
+    }
+    assert_eq!(admitted, vec![1, 8, 8, 3]);
+    h.footer.reset_for_replay(false).unwrap();
+    paint_big(&mut h);
+    assert!(!h.host().wants_frame());
+    h.footer.leave().unwrap();
+    assert!(!h.host().wants_frame());
+    h.shutdown();
+    assert!(String::from_utf8(h.link.take_output(usize::MAX)).unwrap().contains("\x1b[2J\x1b[H\x1b[?2026l"));
 }

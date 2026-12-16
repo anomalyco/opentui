@@ -52,10 +52,10 @@ pub fn ot_session_split_control(context: ?*abi.ContextHandle, id: ?*const c.ot_h
     const record = transport.record(c.ot_split_control, options) catch |err| return fail(context, err);
     if (id == null or out == null) return fail(context, error.InvalidOptions);
     const used: usize = switch (record.command) {
-        0 => 2,
+        0, 6 => 2,
         1, 2, 3 => 1,
         4 => 6,
-        5 => 0,
+        5, 7 => 0,
         else => return fail(context, error.InvalidOptions),
     };
     for (record.arguments[used..]) |argument| if (argument != 0) return fail(context, error.InvalidOptions);
@@ -78,6 +78,18 @@ pub fn ot_session_split_control(context: ?*abi.ContextHandle, id: ?*const c.ot_h
             .scroll_lines = args[5],
         } },
         5 => .clear_transition,
+        6 => .{ .clear = switch (args[0]) {
+            1 => blk: {
+                if (args[1] > 1) return fail(context, error.InvalidOptions);
+                break :blk .{ .kind = .replay, .clear_saved_lines = args[1] == 1 };
+            },
+            2 => blk: {
+                if (args[1] == 0 or args[1] > std.math.maxInt(u16)) return fail(context, error.InvalidOptions);
+                break :blk .{ .kind = .from_row, .from_row = args[1] };
+            },
+            else => return fail(context, error.InvalidOptions),
+        } },
+        7 => .clear_state,
         else => unreachable,
     };
     const value = owner.core.raw().getSession(abi.handleFromC(id.?.*)) catch |err| return fail(context, err);
@@ -237,7 +249,7 @@ test "Context split control decodes every command and rejects out-of-range argum
         .{ .command = 4, .arguments = .{ 2, max, 1, 0, 0, 0 }, .status = c.OT_INVALID_ARGUMENT },
         .{ .command = 4, .arguments = .{ 1, 0, 0, 0, 0, max + 1 }, .status = c.OT_INVALID_ARGUMENT },
         .{ .command = 5, .out = 7 },
-        .{ .command = 6, .status = c.OT_INVALID_ARGUMENT },
+        .{ .command = 8, .status = c.OT_INVALID_ARGUMENT },
     };
     for (rows) |row| {
         control.command = row.command;
@@ -250,8 +262,30 @@ test "Context split control decodes every command and rejects out-of-range argum
         if (row.command == 4 and row.out != null) try std.testing.expectEqual(.viewport_scroll, cli.pendingSplitFooterTransition.mode);
         if (row.command == 5) try std.testing.expectEqual(.none, cli.pendingSplitFooterTransition.mode);
     }
+    var seen_saved = false;
+    for ([_]u32{ 0, 2, 3, 1 }) |mode| for ([_]u32{ 0, 1, 2, max, max + 1 }) |arg1| for ([_]usize{ 0, 2, 3, 4, 5 }) |slot| {
+        const before = cli.pendingSplitClear;
+        const valid = slot == 0 and ((mode == 1 and arg1 <= 1) or (mode == 2 and arg1 >= 1 and arg1 <= max));
+        control = .{ .struct_size = @sizeOf(c.ot_split_control), .abi_version = c.OT_CONTEXT_ABI_VERSION, .command = 6, .arguments = .{ mode, arg1, 0, 0, 0, 0 } };
+        if (slot != 0) control.arguments[slot] = 1;
+        out = 99;
+        try std.testing.expectEqual(if (valid) c.OT_OK else c.OT_INVALID_ARGUMENT, ot_session_split_control(context, &id, &control, &out));
+        try std.testing.expectEqual(if (valid) @as(u32, 7) else 99, out);
+        if (!valid) try std.testing.expectEqual(before, cli.pendingSplitClear) else if (mode == 1) {
+            seen_saved = seen_saved or arg1 == 1;
+            try std.testing.expectEqual(seen_saved, cli.pendingSplitClear.clear_saved_lines);
+        }
+    };
+    for (0..7) |slot| {
+        control.command = 7;
+        control.arguments = @splat(0);
+        if (slot < 6) control.arguments[slot] = 1;
+        out = 99;
+        try std.testing.expectEqual(if (slot == 6) c.OT_OK else c.OT_INVALID_ARGUMENT, ot_session_split_control(context, &id, &control, &out));
+        try std.testing.expectEqual(if (slot == 6) @as(u32, @backingInt(cli.pendingSplitClear.kind)) else 99, out);
+    }
 
-    // A pending presentation allows only the output-offset query.
+    // A pending presentation allows only the output-offset and clear-state queries.
     var status: u32 = 99;
     var snapshot = std.mem.zeroes(c.ot_split_snapshot);
     snapshot.buffer = abi.handleToC(try core.createBuffer(8, 1, .{}));
@@ -266,12 +300,17 @@ test "Context split control decodes every command and rejects out-of-range argum
     try std.testing.expectEqual(c.OT_OK, ot_session_render_split(context, &id, null, @ptrCast(&snapshot), 1, 3, 0, &status));
     try std.testing.expectEqual(c.OT_RENDER_PENDING, status);
     control.arguments = @splat(0);
-    for ([_]u32{ 0, 1, 3, 5 }) |command| {
+    for ([_]u32{ 0, 1, 3, 5, 6 }) |command| {
         control.command = command;
+        control.arguments = if (command == 6) .{ 1, 0, 0, 0, 0, 0 } else @splat(0);
         try std.testing.expectEqual(c.OT_OUTPUT_BUSY, ot_session_split_control(context, &id, &control, &out));
     }
-    control.command = 2;
-    try std.testing.expectEqual(c.OT_OK, ot_session_split_control(context, &id, &control, &out));
+    for ([_]u32{ 2, 7 }) |command| {
+        control.command = command;
+        control.arguments = @splat(0);
+        try std.testing.expectEqual(c.OT_OK, ot_session_split_control(context, &id, &control, &out));
+        if (command == 7) try std.testing.expectEqual(@as(u32, 0), out);
+    }
     try core.cancelSession(native_id);
 }
 

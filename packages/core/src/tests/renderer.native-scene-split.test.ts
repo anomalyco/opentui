@@ -420,6 +420,7 @@ test.each(["frames", "suspend", "destroy"] as const)(
     const terminal = await setupTerminal()
     terminal.stdout.write(lines(10).join("\n") + "\npartial")
     terminal.renderer.resetSplitFooterForReplay({ clearSavedLines: true })
+    terminal.renderer.resetSplitFooterForReplay({ clearSavedLines: false })
     let tailColumn = -1
     terminal.renderer.writeToScrollback(({ renderContext, tailColumn: tail }) => {
       tailColumn = tail
@@ -429,6 +430,7 @@ test.each(["frames", "suspend", "destroy"] as const)(
     expect(tailColumn).toBe(0)
     await drains[drain](terminal, "after")
     const replay = "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H"
+    expect(terminal.stdout.text()).toContain("\x1b[?2026h\x1b[?25l" + replay)
     expect(terminal.printed(/line \d+|partial|after|\x1b\[r\x1b\[0m\x1b\[H\x1b\[2J\x1b\[3J\x1b\[H/g)).toEqual([
       ...lines(10),
       "partial",
@@ -439,6 +441,136 @@ test.each(["frames", "suspend", "destroy"] as const)(
     if (drain !== "destroy") expect((terminal.renderer as unknown as { renderOffset: number }).renderOffset).toBe(2)
   },
 )
+
+test("split-footer replay and resize clears stay inside one sync update and batch up to 64 on the replay frame", async () => {
+  const outsideSync = (text: string) => text.replace(/\x1b\[\?2026h[\s\S]*?\x1b\[\?2026l/g, "")
+  const rowCount = (s: string) => s.replace(/\x1b\[[0-9;?]*[@-~]/g, "").match(/\br\d+\b/g)?.length ?? 0
+  for (const sync of ["always", "never"] as const) {
+    for (const count of [0, 40, 80] as const) {
+      const terminal = await setupTerminal({ columns: 40, height: 12, footerHeight: 3, synchronizedOutput: sync })
+      terminal.renderer.root.add(new TextRenderable(terminal.renderer, { content: "FOOT" }))
+      await terminal.frame()
+      terminal.stdout.clear()
+      terminal.renderer.resetSplitFooterForReplay({ clearSavedLines: true })
+      terminal.renderer.resetSplitFooterForReplay({ clearSavedLines: false })
+      expect(terminal.stdout.text()).toBe("")
+      for (let i = 0; i < count; i++) writeRow(terminal, `r${i}`)
+      // One skipped frame must retain both the staged clear and the 64-writer replay batch.
+      const driver = terminal.renderer.nativeScene.driver
+      const orig = driver.renderSplit.bind(driver)
+      let skipOnce = true
+      const spy = spyOn(driver, "renderSplit").mockImplementation((...args) => {
+        if (skipOnce) {
+          skipOnce = false
+          terminal.renderer.nativeScene.cancelFrame()
+          return { status: 2 }
+        }
+        return orig(...args)
+      })
+      await terminal.frame()
+      expect(terminal.stdout.text()).toBe("")
+      await terminal.frame()
+      spy.mockRestore()
+      const first = terminal.stdout.text()
+      const replay = "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H"
+      expect(first).toContain(replay)
+      expect(first.indexOf(replay, first.indexOf(replay) + 1)).toBe(-1)
+      if (sync === "always") {
+        expect(outsideSync(first)).toBe("")
+        expect(first.startsWith("\x1b[?2026h\x1b[?25l" + replay)).toBe(true)
+      } else {
+        expect(first).not.toContain("\x1b[?2026")
+      }
+      expect(rowCount(first)).toBe(Math.min(count, 64))
+      if (count > 64) {
+        terminal.stdout.clear()
+        await terminal.frame()
+        expect(rowCount(terminal.stdout.text())).toBe(8)
+        await terminal.drainUntil(`r${count - 1}`)
+        expect(rowCount(terminal.stdout.text())).toBe(count - 64)
+      }
+    }
+  }
+  // Narrowing resize + footerHeight change in RESIZE listener coalesce into one sync frame; passthrough/alt defer; empty replay drains on suspend/destroy.
+  const t = await setupTerminal({ columns: 40, height: 12, footerHeight: 3 })
+  t.renderer.root.add(new TextRenderable(t.renderer, { content: "FOOT" }))
+  await t.frame()
+  t.stdout.clear()
+  t.renderer.once("resize", () => (t.renderer.footerHeight = 5))
+  t.renderer.resize(24, 12)
+  await t.renderer.nativeScene.driver.idle()
+  expect(t.stdout.text()).toBe("")
+  await t.frame()
+  const resized = t.stdout.text()
+  expect(outsideSync(resized)).toBe("")
+  expect(resized).toMatch(/^\x1b\[\?2026h\x1b\[\?25l\x1b\[\d+;1H\x1b\[J/)
+  t.stdout.clear()
+  t.renderer.resetSplitFooterForReplay()
+  t.renderer.externalOutputMode = "passthrough"
+  t.renderer.screenMode = "alternate-screen"
+  expect(t.stdout.text()).toBe("")
+  await t.drainUntil("\x1b[?1049h")
+  const modeOut = t.stdout.text()
+  expect(modeOut.indexOf("\x1b[?2026h\x1b[?25l\x1b[r")).toBe(0)
+  expect(modeOut.indexOf("\x1b[?1049h")).toBeGreaterThan(modeOut.indexOf("\x1b[?2026l"))
+  // Clear-only drain preserves pending footerHeight transition across suspend -> resume; destroy also drains clear.
+  for (const kind of ["replay", "narrow", "destroy"] as const) {
+    const u = await setupTerminal({ columns: 40, height: 12, footerHeight: 3 })
+    await u.frame()
+    u.stdout.clear()
+    if (kind === "narrow") u.renderer.resize(30, 12)
+    else u.renderer.resetSplitFooterForReplay()
+    if (kind === "destroy") {
+      u.renderer.destroy()
+      await u.renderer.closed
+    } else {
+      u.renderer.footerHeight = 4
+      await u.renderer.suspend()
+      // A suspended snapshot drain does not apply native transitions; a second suspend must still resume cleanly.
+      writeRow(u, "while-suspended")
+      await u.renderer.suspend()
+      await u.renderer.resume()
+      await u.frame()
+    }
+    const text = u.stdout.text()
+    expect(text).toContain(
+      kind === "narrow" ? "\x1b[J" : "\x1b[?2026h\x1b[?25l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H\x1b[?2026l",
+    )
+    expect(text.lastIndexOf("\x1b[?25h")).toBeGreaterThan(text.indexOf(kind === "narrow" ? "\x1b[J" : "\x1b[2J"))
+  }
+  // Failed 0-commit flush during suspend keeps staged clear for retry; idle driver.write resets replay batch to 8.
+  const v = await setupTerminal({ columns: 40, height: 12, footerHeight: 3 })
+  v.renderer.resetSplitFooterForReplay()
+  const vorig = v.renderer.nativeScene.driver.renderSplit.bind(v.renderer.nativeScene.driver)
+  let failOnce = true
+  const vspy = spyOn(v.renderer.nativeScene.driver, "renderSplit").mockImplementation((...a) =>
+    failOnce ? ((failOnce = false), { status: 3 }) : vorig(...a),
+  )
+  await expect(v.renderer.suspend()).rejects.toThrow("Native split output frame failed")
+  vspy.mockRestore()
+  expect(v.stdout.text()).toBe("")
+  await v.renderer.suspend()
+  expect(v.stdout.text()).toContain("\x1b[?2026h\x1b[?25l\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H\x1b[?2026l")
+  await v.renderer.resume()
+  v.stdout.clear()
+  v.renderer.resetSplitFooterForReplay()
+  expect(v.renderer.nativeScene.driver.write(new TextEncoder().encode("raw!"))).toBe(true)
+  await v.renderer.nativeScene.driver.idle()
+  expect(v.stdout.text()).toContain("\x1b[2J\x1b[Hraw!")
+  v.stdout.clear()
+  for (let i = 0; i < 40; i++) writeRow(v, `r${i}`)
+  await v.frame()
+  expect(rowCount(v.stdout.text())).toBe(8)
+  await v.drainUntil("r39")
+  v.renderer.resetSplitFooterForReplay()
+  expect(v.renderer.nativeScene.driver.write(new TextEncoder().encode("raw2"))).toBe(true)
+  await v.renderer.nativeScene.driver.idle()
+  v.stdout.clear()
+  for (let i = 0; i < 40; i++) writeRow(v, `r${i}`)
+  await v.renderer.suspend()
+  const syncChunks = v.stdout.text().match(/\x1b\[\?2026h[\s\S]*?\x1b\[\?2026l/g) ?? []
+  expect(syncChunks.map(rowCount)).toEqual([8, 8, 8, 8, 8])
+})
 
 // A wide grapheme that does not fit the row starts the next one; native must count the rows the terminal uses.
 // A row that fills the width keeps its last cell (#1580). The footer starts below the empty row after the newline.

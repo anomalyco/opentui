@@ -46,5 +46,5 @@ mod scrollback;
 
 pub(crate) use footer::Drain;
 pub use footer::SplitFooter;
-pub use native::{SPLIT_SNAPSHOTS_MAX, SplitControl, SplitSnapshot, SplitTransition, TransitionMode};
+pub use native::{SPLIT_SNAPSHOTS_MAX, SplitClear, SplitControl, SplitSnapshot, SplitTransition, TransitionMode};
 pub use scrollback::{Scrollback, ScrollbackSurface, SnapshotOptions};

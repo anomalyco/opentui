@@ -1290,11 +1290,18 @@ typedef struct ot_split_snapshot {
 } ot_split_snapshot;
 
 /* command: reset=0, sync=1, output-offset=2, render-offset=3, transition=4,
- * clear-transition=5. Reset uses seed rows/pinned offset; sync and offset commands
- * use argument 0. Transition uses mode (viewport-scroll=1, clear=2), source top,
- * source height, target top, target height, scroll rows. Unused arguments are zero.
- * Until a split frame applies it or clear-transition drops it, a pending transition
- * makes ordinary frames, setup, and resume return OT_OUTPUT_BUSY. Controls, clipboard
+ * clear-transition=5, clear=6, clear-state=7. Reset uses seed rows/pinned offset;
+ * sync and offset commands use argument 0. Transition uses mode (viewport-scroll=1,
+ * clear=2), source top, source height, target top, target height, scroll rows.
+ * Clear uses mode (replay=1, from-row=2) and argument 1 (clear-saved-lines 0/1 for
+ * replay; one-based row 1..65535 for from-row), merging into any staged clear until
+ * the next frame or immediate non-empty write/screen-switch output emits it; replay
+ * also marks Kitty images lost. Clear-state queries the unsubmitted staged clear
+ * kind (none=0, from-row=1, replay=2), returning 0 while a presentation is pending.
+ * Hosts that want a staged clear written before suspend or close submit a
+ * null-frame ot_session_render_split first. Unused arguments are zero. Until a
+ * split frame applies it or clear-transition drops it, a pending transition makes
+ * ordinary frames, setup, and resume return OT_OUTPUT_BUSY. Controls, clipboard
  * writes, and notifications do not move the cursor and do not wait for it. */
 typedef struct ot_split_control {
     uint32_t struct_size;

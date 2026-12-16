@@ -477,6 +477,7 @@ type QueuedCommit = ExternalOutputCommit & {
 // About 9,700 queued 80-column rows: 40 s of output at 8 rows per frame and 30 frames per second. A queued captured row
 // costs about 3 KiB plus 48 bytes per cell (RSS measured on Linux x64).
 const CAPTURED_STDOUT_MAX_BYTES = 64 * 1024 * 1024
+const SPLIT_WRITERS_PER_FRAME = 8
 const CAPTURED_STDOUT_HIGH_WATER_BYTES = CAPTURED_STDOUT_MAX_BYTES / 2
 const capturedRowBytes = (cells: number) => 3072 + 48 * cells
 
@@ -620,9 +621,10 @@ class ExternalOutputQueue {
     return { markers, removed, boundary: boundary < 0 ? kept.length : boundary }
   }
 
-  // The head commits, at most `limit` and 8 writer snapshots, that fit one native split render; never empty unless the
-  // queue is. Writer snapshots can style every cell: more of them delay the footer repaint behind them on a slow link.
-  batch(limit: number): readonly QueuedCommit[] {
+  // The head commits, at most `limit` and `maxWriters` writer snapshots, that fit one native split render; never empty
+  // unless the queue is. Ordinary frames stay at 8 writer snapshots so styled rows do not delay the footer on a slow
+  // link; the single frame carrying a replay clear may take up to OT_SPLIT_SNAPSHOTS_MAX.
+  batch(limit: number, maxWriters: number = SPLIT_WRITERS_PER_FRAME): readonly QueuedCommit[] {
     // An empty batch would never drain the queue.
     if (!(limit >= 1)) throw new RangeError("ExternalOutputQueue.batch requires a limit of at least 1")
     let count = 0
@@ -631,7 +633,7 @@ class ExternalOutputQueue {
     while (count < Math.min(limit, this.commits.length)) {
       cells += this.commits[count]!.cells
       writers += this.commits[count]!.bytes === 0 ? 1 : 0
-      if (cells > this.maxCells || writers > 8) break
+      if (cells > this.maxCells || writers > maxWriters) break
       count += 1
     }
     return this.commits.slice(0, count)
@@ -1270,11 +1272,13 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   // The tail after the last queued commit, so each captured write reads it in O(1); a reset or a resize voids it.
   private queuedSplitTail: { column: number; width: number } | null = null
   private pendingSplitFooterTransition: PendingSplitFooterTransition | null = null
+  private pendingSplitClear = false
   // One-shot latch used to request a full split repaint after transitions
   // (resize/mode/output-path changes). Cleared after completed presentation.
   private forceFullRepaintRequested: boolean = false
   // Scrollback commits per frame: as many as one native split render takes; 1 after a batch too large for one frame.
   private splitCommitLimit: number = nativeConstants.OT_SPLIT_SNAPSHOTS_MAX
+  private splitWriterLimit: number = SPLIT_WRITERS_PER_FRAME
   // The renderer state's dropped frame count already reported.
   private droppedFrames = 0
   // A frame was dropped since the last rendered one; native counts a partial frame only when its full repaint fails.
@@ -2147,10 +2151,22 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     }
     // A held stdout row is queued output: it was written before the mode changed.
     if (mode === "passthrough" && this.stdoutRow) this.captureStdout("", false)
-    if (mode === "passthrough" && !this.rendering && !this.pendingNativeMode && this.externalOutputQueue.size === 0) {
+    const pendingClear = this.syncPendingSplitClear()
+    if (
+      mode === "passthrough" &&
+      !this.rendering &&
+      !this.pendingNativeMode &&
+      this.externalOutputQueue.size === 0 &&
+      !pendingClear
+    ) {
       this.flushStdoutDecoder()
     }
-    if (this.rendering || this.pendingNativeMode || this.externalOutputQueue.size > 0) {
+    if (
+      this.rendering ||
+      this.pendingNativeMode ||
+      this.externalOutputQueue.size > 0 ||
+      (mode === "passthrough" && pendingClear)
+    ) {
       this.pendingExternalOutputMode = mode
       this.requestRender()
       return
@@ -2226,7 +2242,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     const pendingMode = this.pendingExternalOutputMode
     if (
       pendingMode === null ||
-      (this.externalOutputQueue.size > 0 && !(pendingMode === "capture-stdout" && this._screenMode === "split-footer"))
+      ((this.externalOutputQueue.size > 0 || this.syncPendingSplitClear()) &&
+        !(pendingMode === "capture-stdout" && this._screenMode === "split-footer"))
     ) {
       return
     }
@@ -2829,24 +2846,39 @@ export class CliRenderer extends EventEmitter implements RenderContext {
 
     this.flushStdoutDecoder()
     if (this.rendering || this.externalOutputQueue.size > 0) {
-      this.pendingNativeReplay = { options, remaining: this.externalOutputQueue.size }
+      this.pendingNativeReplay = {
+        options: {
+          clearSavedLines: Boolean(this.pendingNativeReplay?.options.clearSavedLines || options.clearSavedLines),
+        },
+        remaining: this.externalOutputQueue.size,
+      }
       this.requestRender()
       return
     }
     this.applySplitFooterReplayReset(options)
   }
 
+  private syncPendingSplitClear(): boolean {
+    if (!this.pendingSplitClear) return false
+    const kind =
+      this.nativeSession.open && !this.nativeSession.disposed
+        ? this.lib.sessionSplitControl(this.nativeSession.context, this.nativeSession.session, { kind: "clear-state" })
+        : 0
+    if (kind === 0) this.pendingSplitClear = false
+    if (kind !== 2) this.splitWriterLimit = SPLIT_WRITERS_PER_FRAME
+    return this.pendingSplitClear
+  }
+
+  private queueSplitClear(
+    command: { mode: "replay"; clearSavedLines?: boolean } | { mode: "from-row"; row: number },
+  ): void {
+    this.lib.sessionSplitControl(this.nativeSession.context, this.nativeSession.session, { kind: "clear", ...command })
+    this.pendingSplitClear = true
+  }
+
   private applySplitFooterReplayReset(options: SplitFooterReplayResetOptions): void {
-    const bytes = this.lib.encoder.encode(
-      ANSI.resetScrollRegion +
-        ANSI.reset +
-        ANSI.home +
-        ANSI.clearScreen +
-        (options.clearSavedLines ? ANSI.clearSavedLines : "") +
-        ANSI.home,
-    )
-    if (!this.nativeSession.write(bytes))
-      throw new NativeError("Native terminal output", NativeStatus.OutputBackpressure)
+    this.queueSplitClear({ mode: "replay", clearSavedLines: Boolean(options.clearSavedLines) })
+    this.splitWriterLimit = nativeConstants.OT_SPLIT_SNAPSHOTS_MAX
     this.clearSplitStartupCursorSeed()
     this.clearPendingSplitFooterTransition()
     this.resetSplitScrollback()
@@ -3333,7 +3365,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     }
     if (
       this.rendering ||
-      (this._screenMode === "split-footer" && this.externalOutputQueue.size > 0) ||
+      (this._screenMode === "split-footer" &&
+        (this.externalOutputQueue.size > 0 || (this.syncPendingSplitClear() && screenMode !== "split-footer"))) ||
       this.nativeTerminalTransition
     ) {
       this.pendingNativeMode = { screenMode, footerHeight }
@@ -3459,6 +3492,10 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       nextGeometry.renderHeight,
       this.lib.encoder.encode(scrollOutput + clearOutput),
     )
+    if (terminalScreenModeChanged || scrollOutput || clearOutput) {
+      this.pendingSplitClear = false
+      this.splitWriterLimit = SPLIT_WRITERS_PER_FRAME
+    }
 
     // Custom stdout writes can synchronously inspect the renderer and its buffers.
     this._screenMode = screenMode
@@ -3524,10 +3561,15 @@ export class CliRenderer extends EventEmitter implements RenderContext {
         this.applyPendingExternalOutputModeIfReady()
       }
       if (this._screenMode === "split-footer" && this.externalOutputQueue.size > 0) return
-      if (this.pendingExternalOutputMode === "passthrough") this.applyPendingExternalOutputModeIfReady()
+      const pendingClear = this.syncPendingSplitClear()
+      if (this.pendingExternalOutputMode === "passthrough" && !pendingClear) {
+        this.applyPendingExternalOutputModeIfReady()
+      }
       const mode = this.pendingNativeMode
-      if (mode) this.applyScreenMode(mode.screenMode, true, true, mode.footerHeight)
-      if (!this.pendingNativeMode) this.applyPendingExternalOutputModeIfReady()
+      if (mode && (!pendingClear || mode.screenMode === "split-footer")) {
+        this.applyScreenMode(mode.screenMode, true, true, mode.footerHeight)
+      }
+      if (!this.pendingNativeMode && !this.syncPendingSplitClear()) this.applyPendingExternalOutputModeIfReady()
     } catch (error) {
       if (
         error instanceof NativeError &&
@@ -4534,9 +4576,20 @@ export class CliRenderer extends EventEmitter implements RenderContext {
             ? pendingSplitFooterTransition.sourceTopLine
             : Math.min(clearStart, pendingSplitFooterTransition.sourceTopLine)
       }
+      if (this.syncPendingSplitClear() && height < previousTerminalHeight && visiblePreviousSplitHeight > 0) {
+        const shrunk = Math.max(height - visiblePreviousSplitHeight * 2, 1)
+        clearStart = clearStart === null ? shrunk : Math.min(clearStart, shrunk)
+      }
     }
     if (clearStart === null) this.nativeSession.resize(nextGeometry.renderWidth, nextGeometry.renderHeight)
-    else {
+    else if (this._externalOutputMode === "capture-stdout") {
+      this.nativeSession.setScreen(
+        this._screenMode === "alternate-screen",
+        nextGeometry.renderWidth,
+        nextGeometry.renderHeight,
+      )
+      this.queueSplitClear({ mode: "from-row", row: clearStart })
+    } else {
       this.nativeSession.setScreen(
         this._screenMode === "alternate-screen",
         nextGeometry.renderWidth,
@@ -4955,7 +5008,8 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     this.flushStdoutDecoder()
     const { context, session } = this.nativeSession
     const restored = this.lib.sessionGetTerminalState(context, session) === NativeSessionTerminalPhase.Suspended
-    const flushNativeSplit = this.externalOutputQueue.size > 0 || this.pendingNativeReplay
+    const pendingClear = this.syncPendingSplitClear()
+    const flushNativeSplit = this.externalOutputQueue.size > 0 || this.pendingNativeReplay || pendingClear
     if (flushNativeSplit) this.lib.getYogaHost().assertMutable()
     let nativeTransition: Promise<void>
     if (flushNativeSplit) {
@@ -5150,11 +5204,18 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     // scopes still unwind before this microtask releases the Context.
     queueMicrotask(async () => {
       try {
-        if (splitFlush || this.externalOutputQueue.size > 0 || this.pendingNativeReplay) {
+        if (
+          splitFlush ||
+          this.externalOutputQueue.size > 0 ||
+          this.pendingNativeReplay ||
+          this.syncPendingSplitClear()
+        ) {
           this.nativeSession.armCloseTimeout()
           if (splitFlush) await splitFlush
           else if (terminalTransition) await terminalTransition
-          if (this.externalOutputQueue.size > 0 || this.pendingNativeReplay) await this.flushNativeSplitOutput()
+          if (this.syncPendingSplitClear() || this.externalOutputQueue.size > 0 || this.pendingNativeReplay) {
+            await this.flushNativeSplitOutput()
+          }
         }
         void this.nativeSession.close()
       } catch (error) {
@@ -5664,12 +5725,14 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     if (this.isSplitCursorSeedFrameBlocked()) return "blocked"
     // A row a post-process hook wrote after paint goes out with this frame too.
     if (this.stdoutRow) this.captureStdout("", false)
+    this.syncPendingSplitClear()
     const commits =
       this._splitHeight > 0 && this._externalOutputMode === "capture-stdout"
         ? this.pendingNativeReplay?.remaining === 0
           ? []
           : this.externalOutputQueue.batch(
               Math.min(this.splitCommitLimit, this.pendingNativeReplay?.remaining ?? Infinity),
+              this.splitWriterLimit,
             )
         : null
     const split =
@@ -5681,8 +5744,10 @@ export class CliRenderer extends EventEmitter implements RenderContext {
             this.forceFullRepaintRequested,
           )
     const status = split?.status ?? this.nativeScene.commit(this.forceFullRepaintRequested)
-    if (commits && (status === NativeSessionRenderStatus.Pending || status === NativeSessionRenderStatus.Presented)) {
-      this.nativeSplitAcceptedCount = commits.length
+    if (status === NativeSessionRenderStatus.Pending || status === NativeSessionRenderStatus.Presented) {
+      if (commits) this.nativeSplitAcceptedCount = commits.length
+      this.pendingSplitClear = false
+      this.splitWriterLimit = SPLIT_WRITERS_PER_FRAME
     }
     switch (status) {
       case NativeSessionRenderStatus.Pending:
@@ -5717,7 +5782,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     return "rendered"
   }
 
-  private completeNativeSplitCommits(commits: readonly QueuedCommit[]): void {
+  private completeNativeSplitCommits(commits: readonly QueuedCommit[], consumeTransition: boolean = true): void {
     if (!this._isDestroyed) {
       this.syncSplitScrollback()
       for (const commit of commits) this.recordSplitCommit(commit)
@@ -5726,7 +5791,7 @@ export class CliRenderer extends EventEmitter implements RenderContext {
     if (this.pendingNativeReplay) this.pendingNativeReplay.remaining -= commits.length
     this.splitCommitLimit = nativeConstants.OT_SPLIT_SNAPSHOTS_MAX
     this.nativeSplitAcceptedCount = 0
-    this.pendingSplitFooterTransition = null
+    if (consumeTransition) this.pendingSplitFooterTransition = null
   }
 
   private async flushNativeSplitOutput(remaining: number = this.externalOutputQueue.size): Promise<void> {
@@ -5737,26 +5802,39 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       remaining -= this.nativeSplitAcceptedCount
       this.completeNativeSplitCommits(this.externalOutputQueue.peek(this.nativeSplitAcceptedCount))
     }
-    while (remaining > 0 || this.pendingNativeReplay?.remaining === 0) {
+    while (remaining > 0 || this.pendingNativeReplay?.remaining === 0 || this.syncPendingSplitClear()) {
       if (this.pendingNativeReplay?.remaining === 0) {
         try {
           this.applySplitFooterReplayReset(this.pendingNativeReplay.options)
         } catch (error) {
-          if (!(error instanceof NativeError) || error.status !== NativeStatus.OutputBackpressure) throw error
+          if (
+            !(error instanceof NativeError) ||
+            (error.status !== NativeStatus.OutputBackpressure && error.status !== NativeStatus.OutputBusy)
+          ) {
+            throw error
+          }
           await driver.idle()
           continue
         }
       }
       // A collapse during the flush can shorten the queue below the count.
       remaining = Math.min(remaining, this.externalOutputQueue.size)
-      if (remaining === 0) break
-      const commits = this.externalOutputQueue.batch(
-        Math.min(remaining, this.splitCommitLimit, this.pendingNativeReplay?.remaining ?? Infinity),
-      )
+      if (!this.syncPendingSplitClear() && remaining === 0) break
+      const commits =
+        remaining === 0
+          ? []
+          : this.externalOutputQueue.batch(
+              Math.min(remaining, this.splitCommitLimit, this.pendingNativeReplay?.remaining ?? Infinity),
+              this.splitWriterLimit,
+            )
       // A null-frame render also reports PENDING for an earlier frame, which would complete unsent commits.
       if (this.lib.sessionGetRendererState(driver.context, driver.session).framePending) {
         throw new Error("Native split output flush requires no pending frame presentation")
       }
+      // Native skips deferred footer transitions during suspended snapshot drains.
+      const consumeTransition =
+        commits.length > 0 &&
+        this.lib.sessionGetTerminalState(driver.context, driver.session) !== NativeSessionTerminalPhase.Suspended
       const result = driver.renderSplit(
         null,
         commits.map((commit) => ({ ...commit, snapshot: commit.nativeSnapshot! })),
@@ -5764,7 +5842,9 @@ export class CliRenderer extends EventEmitter implements RenderContext {
         false,
       )
       if (result.status === NativeSessionRenderStatus.Failed) {
-        if (!this.handleDroppedFrame(commits)) throw new Error("Native split output frame failed")
+        if (commits.length === 0 || !this.handleDroppedFrame(commits)) {
+          throw new Error("Native split output frame failed")
+        }
         if (commits.length === 1) remaining -= 1
         continue
       }
@@ -5773,9 +5853,11 @@ export class CliRenderer extends EventEmitter implements RenderContext {
         continue
       }
       this.nativeSplitAcceptedCount = commits.length
+      this.pendingSplitClear = false
+      this.splitWriterLimit = SPLIT_WRITERS_PER_FRAME
       await driver.whenPresented()
       remaining -= commits.length
-      this.completeNativeSplitCommits(commits)
+      this.completeNativeSplitCommits(commits, consumeTransition)
     }
     if (!this._isDestroyed) this.applyPendingExternalOutputModeIfReady()
   }

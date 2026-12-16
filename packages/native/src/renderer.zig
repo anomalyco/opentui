@@ -88,10 +88,10 @@ fn frameContentHash(frame: *const OptimizedBuffer) u64 {
     hasher.update(std.mem.asBytes(&[2]u32{ frame.width, frame.height }));
     for (frame.image_placements.items) |placement| {
         const fields = [_]u32{
-            placement.image_handle,           @bitCast(placement.x),   @bitCast(placement.y),
-            placement.width,                  placement.height,        placement.pixel_width,
-            placement.pixel_height,           placement.source_x,      placement.source_y,
-            placement.source_width,           placement.source_height, placement.opacity,
+            placement.image_handle,          @bitCast(placement.x),   @bitCast(placement.y),
+            placement.width,                 placement.height,        placement.pixel_width,
+            placement.pixel_height,          placement.source_x,      placement.source_y,
+            placement.source_width,          placement.source_height, placement.opacity,
             @backingInt(placement.protocol),
         };
         hasher.update(std.mem.asBytes(&fields));
@@ -186,10 +186,57 @@ pub const SplitFooterTransition = struct {
     }
 };
 
+pub const PendingSplitClearKind = enum(u8) {
+    none = 0,
+    from_row = 1,
+    replay = 2,
+};
+
+/// Bounded clear staged until the next frame or immediate non-empty write/screen switch.
+pub const PendingSplitClear = struct {
+    pub const max_bytes: usize = 21;
+
+    kind: PendingSplitClearKind = .none,
+    clear_saved_lines: bool = false,
+    from_row: u32 = 0,
+
+    pub fn merge(self: *PendingSplitClear, next: PendingSplitClear) void {
+        switch (next.kind) {
+            .none => {},
+            .from_row => switch (self.kind) {
+                .none => self.* = next,
+                .from_row => self.from_row = @min(self.from_row, next.from_row),
+                .replay => {},
+            },
+            .replay => {
+                self.kind = .replay;
+                self.clear_saved_lines = self.clear_saved_lines or next.clear_saved_lines;
+                self.from_row = 0;
+            },
+        }
+    }
+
+    pub fn write(self: PendingSplitClear, writer: anytype) !void {
+        switch (self.kind) {
+            .none => {},
+            .from_row => {
+                std.debug.assert(self.from_row >= 1 and self.from_row <= std.math.maxInt(u16));
+                try writer.print("\x1b[{d};1H\x1b[J", .{self.from_row});
+            },
+            .replay => {
+                try writer.writeAll("\x1b[r\x1b[0m\x1b[H\x1b[2J");
+                if (self.clear_saved_lines) try writer.writeAll("\x1b[3J");
+                try writer.writeAll("\x1b[H");
+            },
+        }
+    }
+};
+
 const SplitFrameState = struct {
     scrollback: split_scrollback.SplitScrollback,
     render_offset: u32,
     transition: SplitFooterTransition,
+    clear: PendingSplitClear = .{},
     /// Only `rollbackSplitFrame` restores this: queued bytes own their image IDs
     /// while their presentation is pending.
     kitty_history_next_image_id: ?u32 = null,
@@ -342,6 +389,7 @@ pub const CliRenderer = struct {
 
     splitScrollback: split_scrollback.SplitScrollback = .{},
     pendingSplitFooterTransition: SplitFooterTransition = .{},
+    pendingSplitClear: PendingSplitClear = .{},
 
     /// Output transport. Owned by the renderer; destroyed in `destroyStorage()`.
     backend: FeedBackend,
@@ -363,7 +411,7 @@ pub const CliRenderer = struct {
     /// until it changes.
     dropped_frames: u32 = 0,
     dropped_frame_bytes: u32 = 0,
-    dropped_content: ?struct { hash: u64, bytes: u32 } = null,
+    dropped_content: ?struct { hash: u64, bytes: u32, clear: PendingSplitClear = .{} } = null,
     /// Set by a Session only while it commits a scene draft.
     scene_work: ?FrameWork = null,
     /// The draft's rows that can differ from the presented frame, or null for all rows.
@@ -922,6 +970,7 @@ pub const CliRenderer = struct {
             .scrollback = self.splitScrollback,
             .render_offset = self.renderOffset,
             .transition = self.pendingSplitFooterTransition,
+            .clear = self.pendingSplitClear,
             .kitty_history_next_image_id = self.kittyHistoryNextImageId,
         };
     }
@@ -930,6 +979,7 @@ pub const CliRenderer = struct {
         self.splitScrollback = state.scrollback;
         self.renderOffset = state.render_offset;
         self.pendingSplitFooterTransition = state.transition;
+        self.pendingSplitClear = state.clear;
     }
 
     /// Undo an unpublished frame, including the Kitty history image IDs it reserved.
@@ -998,15 +1048,16 @@ pub const CliRenderer = struct {
 
     fn renderFrame(self: *CliRenderer, force: bool, split: ?SplitRender) RenderStatus {
         std.debug.assert(self.pendingPresentation == null and !self.presentationFailed);
-        // A dropped scrollback commit is not held: the host drops the commit instead.
-        const holds = split == null or split.?.snapshots.len == 0;
+        const has_snapshots = split != null and split.?.snapshots.len != 0;
         // The overlay is part of the frame that the hold compares.
         const paint_footer = if (split) |options| options.paint_footer else true;
+        // Scrollback commits and footerless clear drains are never held; painted frames hold by content and clear.
+        const holds = !has_snapshots and (paint_footer or self.pendingSplitClear.kind == .none);
         if (paint_footer) self.renderDebugOverlay();
         // Before the hold's hash, the dirty checks and the Sixel cache, so all of them see the size that is sent.
         self.fitSixelPlacements(self.nextRenderBuffer);
         if (self.dropped_content) |content| {
-            if (holds and frameContentHash(self.nextRenderBuffer) == content.hash) {
+            if (holds and frameContentHash(self.nextRenderBuffer) == content.hash and std.meta.eql(self.pendingSplitClear, content.clear)) {
                 self.clearSkippedFrameState();
                 self.dropped_frame_bytes = content.bytes;
                 return .failed;
@@ -1033,6 +1084,13 @@ pub const CliRenderer = struct {
         const writer = &w.interface;
         var frame_started = false;
         var redraw_footer = force;
+        if (self.pendingSplitClear.kind != .none) {
+            self.beginRenderFrame(writer);
+            frame_started = true;
+            self.pendingSplitClear.write(writer) catch b.failFrame();
+            self.pendingSplitClear = .{};
+            redraw_footer = true;
+        }
         if (split) |options| {
             const previous_offset = self.renderOffset;
             const transition = if (options.suspended) SplitFooterTransition{} else self.pendingSplitFooterTransition;
@@ -1042,8 +1100,10 @@ pub const CliRenderer = struct {
                 self.clampSplitSurfaceOffset(previous_offset, options.pinned_render_offset);
             redraw_footer = redraw_footer or previous_offset != self.renderOffset;
             if (options.snapshots.len != 0) {
-                self.beginRenderFrame(writer);
-                frame_started = true;
+                if (!frame_started) {
+                    self.beginRenderFrame(writer);
+                    frame_started = true;
+                }
                 if (!options.suspended) self.applyPendingSplitFooterTransition(writer, &frame_started);
                 for (options.snapshots) |commit| {
                     const redraw = self.appendSplitFooterSnapshotCommit(writer, commit.snapshot, commit.row_columns, commit.start_on_new_line, commit.trailing_newline, options.pinned_render_offset, force) catch blk: {
@@ -1081,7 +1141,7 @@ pub const CliRenderer = struct {
                 const full = self.renderStats.cellsUpdated == self.width * self.height;
                 if (full or !holds) self.dropped_frames +%= 1;
                 self.dropped_frame_bytes = @intCast(@min(b.oversizeBytes, std.math.maxInt(u32)));
-                if (holds and full) self.dropped_content = .{ .hash = frameContentHash(self.currentRenderBuffer), .bytes = self.dropped_frame_bytes };
+                if (holds and full) self.dropped_content = .{ .hash = frameContentHash(self.currentRenderBuffer), .bytes = self.dropped_frame_bytes, .clear = start_split_state.clear };
             }
             self.renderStats = previous_stats;
             self.rollbackSplitFrame(start_split_state);
@@ -1091,16 +1151,17 @@ pub const CliRenderer = struct {
         self.markUploads();
         // A Session hands over scene work only for frames that paint the footer.
         std.debug.assert(self.scene_work == null or paint_footer);
+        const save_split = split != null or start_split_state.clear.kind != .none;
         self.pendingPresentation = .{
             .timestamp_us = now,
             .cells_updated = if (paint_footer) self.renderStats.cellsUpdated else 0,
             .render_time = if (paint_footer) self.renderStats.renderTime else null,
-            .split_state = if (split != null) self.splitFrameState() else null,
+            .split_state = if (save_split) self.splitFrameState() else null,
             .snapshot_only = !paint_footer,
             .work = if (self.scene_work) |work| work.merge(self.encode_work) else null,
             .retain = self.next_scene_retained,
         };
-        if (split != null) self.restoreSplitFrameState(start_split_state);
+        if (save_split) self.restoreSplitFrameState(start_split_state);
         self.renderStats = previous_stats;
         return status;
     }

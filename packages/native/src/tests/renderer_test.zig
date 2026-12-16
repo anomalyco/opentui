@@ -3010,10 +3010,11 @@ test "renderer - frames carry the sync envelope unless a remote endpoint lacks 2
         const envelope = mode == .always or (mode == .auto and !dropped);
         _ = test_renderer.renderer.resetSplitScrollback(1, 1);
         try test_renderer.renderer.getNextBuffer().drawText("ab", 0, 0, .{ 255, 255, 255, 255 }, null, 0);
-        // A full frame and a split frame without footer paint close the envelope in different places.
-        for (0..2) |frame| {
+        // Full frame, split snapshot frame, and 0-snapshot staged-clear frame all share the sync envelope policy.
+        for (0..3) |frame| {
+            if (frame == 2) test_renderer.renderer.pendingSplitClear = .{ .kind = .replay, .clear_saved_lines = sentinel };
             const status = if (frame == 0) test_renderer.render(true) else test_renderer.renderSplit(.{
-                .snapshots = &snapshots,
+                .snapshots = if (frame == 1) &snapshots else &.{},
                 .pinned_render_offset = 1,
                 .paint_footer = false,
                 .suspended = false,
@@ -3025,6 +3026,11 @@ test "renderer - frames carry the sync envelope unless a remote endpoint lacks 2
             try std.testing.expectEqual(envelope, std.mem.endsWith(u8, output, ansi.ANSI.syncReset));
             try std.testing.expectEqual(@intFromBool(envelope), std.mem.count(u8, output, ansi.ANSI.syncSet));
             try std.testing.expectEqual(@intFromBool(envelope), std.mem.count(u8, output, ansi.ANSI.syncReset));
+            if (frame == 2) {
+                const expected: []const u8 = if (sentinel) ansi.ANSI.hideCursor ++ "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H" else ansi.ANSI.hideCursor ++ "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[H";
+                const body = if (envelope) output[ansi.ANSI.syncSet.len .. output.len - ansi.ANSI.syncReset.len] else output;
+                try std.testing.expectEqualStrings(expected, body);
+            }
         }
     };
 }

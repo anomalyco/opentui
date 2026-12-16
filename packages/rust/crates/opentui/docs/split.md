@@ -14,12 +14,12 @@ the Rust side ports Core's host-side state machine from `renderer.ts`.
 1. **Native calls** (`split/native.rs`). `Session::render_split` presents a
    footer draft and up to 64 `SplitSnapshot`s in one frame, or snapshots
    alone. `Session::split_control` takes a `SplitControl` (reset, sync,
-   output offset, render offset, transition, clear transition).
+   output offset, render offset, transition, clear transition, clear, clear state).
    `Session::set_screen`, `Session::sync_detached`, and `Draft::copy_to`
    wrap the calls the footer and the writer need.
 2. **`SplitFooter`** (`split/footer.rs`). Core's split bookkeeping: footer
-   geometry, the snapshot queue (8 per frame, bounded by the write limit at
-   24 bytes a cell), the tail column, deferred footer transitions, the
+   geometry, the snapshot queue (8 per frame, or up to 64 on the frame carrying
+   a replay clear, bounded by the write limit at 24 bytes a cell), the tail column, deferred footer transitions, the
    startup cursor seed, replay resets, resize, and leaving for the main
    screen. Each method follows the Core function it names in a comment.
 3. **`Host` integration** (`host.rs`). `HostOptions::split_footer = Some(rows)`

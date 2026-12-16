@@ -1,7 +1,7 @@
 //! The split-footer state machine, ported from Core's `CliRenderer` in `screenMode: "split-footer"` with
 //! `externalOutputMode: "capture-stdout"`.
 
-use super::native::{SplitControl, SplitSnapshot, SplitTransition, TransitionMode};
+use super::native::{SPLIT_SNAPSHOTS_MAX, SplitClear, SplitControl, SplitSnapshot, SplitTransition, TransitionMode};
 use crate::error::{Error, Result, Status};
 use crate::native::{Draft, Lease, RenderOutcome, Session};
 use crate::sys;
@@ -92,11 +92,14 @@ struct State {
     queue: VecDeque<Queued>,
     /// The column where the last appended row ended.
     tail_column: u32,
-    /// Snapshots an accepted split frame took, waiting for its presentation.
-    accepted: Option<usize>,
+    /// Accepted split frame waiting for presentation: snapshot count and whether it painted the footer.
+    accepted: Option<(usize, bool)>,
     commit_limit: usize,
+    writer_limit: usize,
     max_cells: u64,
     transition: Option<SplitTransition>,
+    pending_clear: bool,
+    clear_held: bool,
     pending_mode: Option<Mode>,
     replay: Option<Replay>,
     /// A late cursor report can still place the footer after the first frame's wait ends.
@@ -125,9 +128,12 @@ impl SplitFooter {
             queue: VecDeque::new(),
             tail_column: 0,
             accepted: None,
-            commit_limit: COMMITS_PER_FRAME,
+            commit_limit: SPLIT_SNAPSHOTS_MAX,
+            writer_limit: COMMITS_PER_FRAME,
             max_cells,
             transition: None,
+            pending_clear: false,
+            clear_held: false,
             pending_mode: None,
             replay: None,
             seed_pending: false,
@@ -264,8 +270,9 @@ impl SplitFooter {
         if !state.writable {
             return Err(Error::Usage("reset_for_replay needs an active terminal"));
         }
+        let clear_saved_lines = state.replay.is_some_and(|replay| replay.clear_saved_lines) || clear_saved_lines;
         state.replay = Some(Replay { clear_saved_lines, remaining: state.queue.len() });
-        if state.queue.is_empty() {
+        if state.queue.is_empty() && state.accepted.is_none() {
             state.apply_replay()?;
         }
         Ok(())
@@ -309,8 +316,13 @@ impl SplitFooter {
 
     /// Whether a frame should be painted: snapshots wait, or a replay reset waits for one.
     pub(crate) fn wants_frame(&self) -> bool {
-        let state = self.0.borrow();
-        !state.queue.is_empty() || state.replay.is_some() || state.pending_mode.is_some()
+        let mut state = self.0.borrow_mut();
+        state.sync_pending_clear();
+        let mode_blocked = state.pending_clear && state.clear_held && state.pending_mode == Some(Mode::Main);
+        !state.queue.is_empty()
+            || state.replay.is_some()
+            || (state.pending_mode.is_some() && !mode_blocked)
+            || (state.pending_clear && !state.clear_held)
     }
 
     pub(crate) fn take_resized(&self) -> Option<(u16, u16)> {
@@ -320,6 +332,7 @@ impl SplitFooter {
     /// Presents a footer frame with the queued snapshots that fit it.
     pub(crate) fn present(&self, mut draft: Draft, force: bool) -> Result<RenderOutcome> {
         let mut state = self.0.borrow_mut();
+        state.sync_pending_clear();
         // Take the footer's own request even when the host forces the frame anyway.
         let requested = std::mem::take(&mut state.force);
         let force = force || requested;
@@ -342,12 +355,13 @@ impl SplitFooter {
             }
         };
         if outcome.accepted() {
-            state.accepted = Some(count);
+            state.accepted = Some((count, true));
+            state.clear_held = false;
         } else {
             state.force |= force;
         }
-        if outcome == RenderOutcome::Failed {
-            state.dropped(count)?;
+        if outcome == RenderOutcome::Failed && state.dropped(count)? && count == 0 && state.pending_clear {
+            state.clear_held = true;
         }
         Ok(outcome)
     }
@@ -358,8 +372,8 @@ impl SplitFooter {
         if state.session.renderer_state()?.frame_pending {
             return Ok(());
         }
-        if let Some(count) = state.accepted.take() {
-            state.complete(count)?;
+        if let Some((count, painted)) = state.accepted.take() {
+            state.complete(count, painted)?;
         }
         state.apply_pending()
     }
@@ -370,17 +384,20 @@ impl SplitFooter {
         if state.session.renderer_state()?.frame_pending {
             return Ok(Drain::Wait);
         }
-        if let Some(count) = state.accepted.take() {
-            state.complete(count)?;
+        if let Some((count, painted)) = state.accepted.take() {
+            state.complete(count, painted)?;
         }
+        state.sync_pending_clear();
         if state.replay.is_some_and(|replay| replay.remaining == 0) {
             match state.apply_replay() {
                 Ok(()) => {}
-                Err(error) if error.status() == Some(Status::OutputBackpressure) => return Ok(Drain::Wait),
+                Err(error) if matches!(error.status(), Some(Status::OutputBackpressure | Status::OutputBusy)) => {
+                    return Ok(Drain::Wait);
+                }
                 Err(error) => return Err(error),
             }
         }
-        if state.queue.is_empty() || state.split_height == 0 {
+        if (state.queue.is_empty() && !state.pending_clear) || state.split_height == 0 {
             return Ok(Drain::Done);
         }
         let count = state.batch(state.replay.map_or(usize::MAX, |replay| replay.remaining));
@@ -389,14 +406,14 @@ impl SplitFooter {
         let pinned = state.pinned_render_offset();
         match state.session.render_split(None, &snapshots, pinned, false)? {
             RenderOutcome::Failed => {
-                if !state.dropped(count)? {
+                if count == 0 || !state.dropped(count)? {
                     return Err(Error::Usage("native split output frame failed"));
                 }
                 Ok(Drain::Submitted)
             }
             RenderOutcome::Skipped => Ok(Drain::Wait),
             RenderOutcome::Presented | RenderOutcome::Pending => {
-                state.accepted = Some(count);
+                state.accepted = Some((count, false));
                 Ok(Drain::Submitted)
             }
         }
@@ -499,9 +516,23 @@ impl State {
         Ok(())
     }
 
-    /// The head snapshots, at most `limit` and this frame's commit limit, that fit one frame of output.
+    fn sync_pending_clear(&mut self) {
+        if !self.pending_clear || self.accepted.is_some() {
+            return;
+        }
+        let kind = self.session.split_control(SplitControl::ClearState).unwrap_or(0);
+        if kind == 0 {
+            self.pending_clear = false;
+            self.clear_held = false;
+        }
+        if kind != 2 {
+            self.writer_limit = COMMITS_PER_FRAME;
+        }
+    }
+
+    /// The head snapshots, at most `limit`, the drop backoff, and the writer limit, that fit one frame of output.
     fn batch(&self, limit: usize) -> usize {
-        let limit = limit.min(self.commit_limit).min(self.queue.len());
+        let limit = limit.min(self.commit_limit).min(self.writer_limit).min(self.queue.len());
         let mut cells = 0;
         let mut count = 0;
         while count < limit {
@@ -514,7 +545,7 @@ impl State {
         count
     }
 
-    fn complete(&mut self, count: usize) -> Result<()> {
+    fn complete(&mut self, count: usize, painted: bool) -> Result<()> {
         self.sync()?;
         let width = self.terminal.0.max(1);
         for queued in self.queue.drain(..count.min(self.queue.len())) {
@@ -523,8 +554,13 @@ impl State {
         if let Some(replay) = &mut self.replay {
             replay.remaining = replay.remaining.saturating_sub(count);
         }
-        self.commit_limit = COMMITS_PER_FRAME;
-        self.transition = None;
+        self.commit_limit = SPLIT_SNAPSHOTS_MAX;
+        self.writer_limit = COMMITS_PER_FRAME;
+        if painted || (count > 0 && self.writable) {
+            self.transition = None;
+        }
+        self.pending_clear = false;
+        self.clear_held = false;
         Ok(())
     }
 
@@ -558,13 +594,19 @@ impl State {
     }
 
     fn apply_pending(&mut self) -> Result<()> {
+        self.sync_pending_clear();
         if self.replay.is_some_and(|replay| replay.remaining == 0) {
             match self.apply_replay() {
-                Err(error) if error.status() == Some(Status::OutputBackpressure) => return Ok(()),
+                Err(error) if matches!(error.status(), Some(Status::OutputBackpressure | Status::OutputBusy)) => {
+                    return Ok(());
+                }
                 result => result?,
             }
         }
-        if !self.queue.is_empty() || self.accepted.is_some() {
+        if !self.queue.is_empty()
+            || self.accepted.is_some()
+            || (self.pending_clear && self.pending_mode == Some(Mode::Main))
+        {
             return Ok(());
         }
         let Some(mode) = self.pending_mode else { return Ok(()) };
@@ -580,12 +622,11 @@ impl State {
 
     fn apply_replay(&mut self) -> Result<()> {
         let Some(replay) = self.replay else { return Ok(()) };
-        let mut bytes = b"\x1b[r\x1b[0m\x1b[H\x1b[2J".to_vec();
-        if replay.clear_saved_lines {
-            bytes.extend_from_slice(b"\x1b[3J");
-        }
-        bytes.extend_from_slice(b"\x1b[H");
-        self.session.write(&bytes)?;
+        self.session
+            .split_control(SplitControl::Clear(SplitClear::Replay { clear_saved_lines: replay.clear_saved_lines }))?;
+        self.pending_clear = true;
+        self.clear_held = false;
+        self.writer_limit = SPLIT_SNAPSHOTS_MAX;
         self.seed_pending = false;
         self.seed_until = None;
         self.clear_transition()?;
@@ -664,6 +705,11 @@ impl State {
         let output = if writable && leaving { format!("\x1b[{source_top};1H\x1b[J") } else { String::new() };
         let render_height = if leaving { terminal_height } else { next_split };
         self.session.set_screen(false, terminal_width, render_height, output.as_bytes())?;
+        self.clear_held = false;
+        if !output.is_empty() {
+            self.pending_clear = false;
+            self.writer_limit = COMMITS_PER_FRAME;
+        }
         self.footer_height = footer_height;
         self.split_height = next_split;
         self.resized = Some((terminal_width, render_height));
@@ -703,7 +749,7 @@ impl State {
             return Ok(Some(self.renderer_size()));
         }
         let seed_blocks = self.seed_blocks(Instant::now());
-        if self.writable && !seed_blocks && !self.queue.is_empty() {
+        if self.writable && !seed_blocks && (!self.queue.is_empty() || self.accepted.is_some()) {
             return Ok(None);
         }
         let (previous_width, previous_height) = self.terminal;
@@ -719,11 +765,19 @@ impl State {
             if let Some(transition) = self.transition {
                 clear_start = Some(clear_start.map_or(transition.source_top, |start| start.min(transition.source_top)));
             }
+            self.sync_pending_clear();
+            if self.pending_clear && height < previous_height && visible_previous > 0 {
+                let shrunk = height.saturating_sub(visible_previous * 2).max(1);
+                clear_start = Some(clear_start.map_or(shrunk, |start| start.min(shrunk)));
+            }
         }
         match clear_start {
             None => self.session.resize(width, render_height)?,
             Some(start) => {
-                self.session.set_screen(false, width, render_height, format!("\x1b[{start};1H\x1b[J").as_bytes())?
+                self.session.set_screen(false, width, render_height, &[])?;
+                self.session.split_control(SplitControl::Clear(SplitClear::FromRow { row: start }))?;
+                self.pending_clear = true;
+                self.clear_held = false;
             }
         }
         self.terminal = (width, height);
@@ -804,5 +858,56 @@ mod tests {
         assert_eq!(advance(10, 3, 10), 3);
         assert_eq!(advance(8, 5, 10), 3);
         assert_eq!(advance(4, 0, 10), 4);
+    }
+
+    #[test]
+    fn clear_only_drain_preserves_transition_across_resume() {
+        use crate::native::{
+            Context, ContextOptions, Node, NodeKind, Remote, Session, SessionOptions, TerminalOptions, TerminalState,
+        };
+        for replay in [true, false] {
+            let mut tick = 0u64;
+            let mut drive = |session: &Session, target: TerminalState| {
+                for _ in 0..128 {
+                    tick += 10_000_000;
+                    let _ = session.pump(tick, 16).unwrap();
+                    let _ = session.drain_output(65_536, |b| Ok(b.len())).unwrap();
+                    if session.terminal_state().unwrap() == target {
+                        break;
+                    }
+                }
+                assert_eq!(session.terminal_state().unwrap(), target);
+            };
+            let ctx = Context::new(ContextOptions::default()).unwrap();
+            let session = Session::new(&ctx, SessionOptions::default()).unwrap();
+            session.attach_renderer(40, 3, Remote::Remote, &[]).unwrap();
+            let _root = Node::new(&session, NodeKind::Root, 1).unwrap();
+            let footer = super::SplitFooter::new(&session, (40, 12), 3).unwrap();
+            session.setup_terminal(TerminalOptions { alternate_screen: false, ..Default::default() }).unwrap();
+            drive(&session, TerminalState::Active);
+            footer.setup_done(std::time::Instant::now());
+            footer.cursor_reported().unwrap();
+            if replay {
+                footer.reset_for_replay(false).unwrap();
+            } else {
+                footer.resize(30, 12).unwrap();
+            }
+            footer.set_footer_height(4).unwrap();
+            while !matches!(footer.drain().unwrap(), super::Drain::Done) {
+                let _ = session.drain_output(65_536, |b| Ok(b.len())).unwrap();
+            }
+            footer.suspended();
+            session.suspend().unwrap();
+            drive(&session, TerminalState::Suspended);
+            footer.before_resume().unwrap();
+            session.resume().unwrap();
+            drive(&session, TerminalState::Active);
+            footer.resumed().unwrap();
+            let draft = session.paint(crate::prelude::Color::TRANSPARENT, false, 0).unwrap();
+            assert!(footer.present(draft, false).unwrap().accepted());
+            let _ = session.drain_output(65_536, |b| Ok(b.len())).unwrap();
+            footer.settle().unwrap();
+            assert!(footer.0.borrow().transition.is_none());
+        }
     }
 }
