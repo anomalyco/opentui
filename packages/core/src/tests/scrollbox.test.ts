@@ -407,6 +407,27 @@ describe("ScrollBoxRenderable - facade", () => {
     expect(trace).toEqual([8, "a 231", "row 230 ", "b", "shown", "hidden"])
   })
 
+  // scrollBy moves before a frame land where the same moves a frame apart do: each stops at the start and the end.
+  test("scrollBy moves before a frame land where moves a frame apart do", async () => {
+    const box = new ScrollBoxRenderable(testRenderer, { width: 20, height: 10 })
+    for (let i = 0; i < 30; i++) box.add(new TextRenderable(testRenderer, { content: `row ${i}` }))
+    testRenderer.root.add(box)
+    const land = async (moves: number[], frames: boolean) => {
+      box.scrollTop = 10
+      await renderOnce()
+      for (const move of moves) {
+        box.scrollBy(move)
+        if (frames) await renderOnce()
+      }
+      await renderOnce()
+      return box.scrollTop
+    }
+    const steps = [-25, -2, 0, 3, 25]
+    for (const moves of steps.flatMap((a) => steps.flatMap((b) => steps.map((c) => [a, b, c])))) {
+      expect([moves, await land(moves, false)]).toEqual([moves, await land(moves, true)])
+    }
+  })
+
   // Each step records `scrollTop` and the top line after its frame (and the host requests where they matter): a sticky
   // box's deliberate position before layout lands; without sticky, a callback's scroll to the end with growth lands at
   // the new end in its frame;
