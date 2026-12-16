@@ -159,6 +159,18 @@ function ensureBuildArtifacts(): void {
   if (!existsSync(join(nativePackageDir, "LICENSE-GHOSTTY"))) {
     throw new Error("Native package is missing the Ghostty and Unicode license notices")
   }
+  const nativeManifest = JSON.parse(readFileSync(join(nativePackageDir, "package.json"), "utf8")) as {
+    license?: string
+  }
+  if (nativeManifest.license !== "MIT") {
+    throw new Error(`Expected MIT license on core native package, got ${JSON.stringify(nativeManifest.license)}`)
+  }
+  const leakedFfmpegNotices = ["LICENSE-FFMPEG", "FFMPEG-SOURCE.md", "LICENSE-ZLIB"].filter((name) =>
+    existsSync(join(nativePackageDir, name)),
+  )
+  if (leakedFfmpegNotices.length > 0) {
+    throw new Error(`Core native package still ships FFmpeg notices: ${leakedFfmpegNotices.join(", ")}`)
+  }
   // C and Rust hosts compile against the header and link the DLL through its import library, opentui.lib.
   const missingCFiles = (process.platform === "win32" ? ["opentui.h", "opentui.lib"] : ["opentui.h"]).filter(
     (name) => !existsSync(join(nativePackageDir, name)),
@@ -198,6 +210,15 @@ function ensureBuildArtifacts(): void {
       throw new Error("Packaged native library calls Yoga's C++ helpers through the PLT")
     if (!elf.includes(".note.gnu.build-id") || !elf.includes(".gnu_debuglink")) {
       throw new Error("Packaged native ELF cannot be matched to its separate release symbols")
+    }
+    if (/\b(?:avcodec|avformat|avutil|swscale|swresample|sws|swr|av_log)_/.test(elf)) {
+      throw new Error("Packaged core native ELF exports FFmpeg symbols")
+    }
+    const dynamic = runCommand("readelf", ["-d", nativeLibrary], rootDir, "Failed to read dynamic tags", {
+      stdio: "pipe",
+    }).stdout.toString("utf8")
+    if (/NEEDED.*\[(?:libav|libsw)/.test(dynamic)) {
+      throw new Error("Packaged core native ELF links FFmpeg shared libraries")
     }
   }
 }

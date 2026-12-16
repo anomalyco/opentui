@@ -48,27 +48,32 @@ export const RELEASE_PACKAGES: readonly ReleasePackage[] = [
   releasePackage("qrcode", "@opentui/qrcode", true),
   releasePackage("keymap", "@opentui/keymap", true),
   releasePackage("ssh", "@opentui/ssh"),
+  releasePackage("video", "@opentui/video"),
 ]
 
 export function readPackageJson(directory: string): PackageJson {
   return JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as PackageJson
 }
 
-export function coreNativeDirs(): string[] {
-  const core = RELEASE_PACKAGES[0]!
-  const optional = readPackageJson(core.distDir).optionalDependencies ?? {}
+export function nativePackageDirs(pkg: ReleasePackage): string[] {
+  const optional = readPackageJson(pkg.distDir).optionalDependencies ?? {}
   return Object.keys(optional)
-    .filter((name) => name.startsWith(`${core.name}-`))
-    .map((name) => join(core.rootDir, "node_modules", name))
+    .filter((name) => name.startsWith(`${pkg.name}-`))
+    .map((name) => join(pkg.rootDir, "node_modules", name))
 }
 
-// The directories to publish, in order. Publishing core publishes its native packages first.
+export function coreNativeDirs(): string[] {
+  return nativePackageDirs(RELEASE_PACKAGES[0]!)
+}
+
+// The directories to publish, in order. Packages with per-platform native optionalDependencies publish them first.
 export function publishDirs(names: readonly string[] = []): string[] {
   const unknown = names.filter((name) => !RELEASE_PACKAGES.some((pkg) => pkg.name === name))
   if (unknown.length > 0) throw new Error(`Not a release package: ${unknown.join(", ")}`)
-  return RELEASE_PACKAGES.filter((pkg) => names.length === 0 || names.includes(pkg.name)).flatMap((pkg) =>
-    pkg === RELEASE_PACKAGES[0] ? [...coreNativeDirs(), pkg.distDir] : [pkg.distDir],
-  )
+  return RELEASE_PACKAGES.filter((pkg) => names.length === 0 || names.includes(pkg.name)).flatMap((pkg) => [
+    ...nativePackageDirs(pkg),
+    pkg.distDir,
+  ])
 }
 
 // Semver precedence: negative when left is older than right.

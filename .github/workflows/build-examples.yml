@@ -90,6 +90,15 @@ jobs:
           test -n "$(ls -A packages/core/node_modules/@opentui/)" || (echo "❌ No native packages copied!" && exit 1)
           echo "✅ Native packages copied"
 
+          if [ -d "npm-packages/video-dist" ]; then
+            cp -r npm-packages/video-dist packages/video/dist
+          fi
+          if [ -d "npm-packages/video-native-packages" ]; then
+            mkdir -p packages/video/node_modules/@opentui
+            rm -rf packages/video/node_modules/@opentui/video-*
+            cp -r npm-packages/video-native-packages/* packages/video/node_modules/@opentui/
+          fi
+
           # Copy other package dists (optional)
           if [ -d "npm-packages/react-dist" ]; then
             cp -r npm-packages/react-dist packages/react/dist

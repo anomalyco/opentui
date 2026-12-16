@@ -107,6 +107,7 @@ for (const file of [
 ]) {
   expectTargets(file, /@opentui\/core-([a-z0-9-]+)/g, npmNames, true)
 }
+expectTargets("packages/video/src/assets.bun.ts", /@opentui\/video-([a-z0-9-]+)/g, npmNames, true)
 for (const file of [".github/workflows/build-native.yml", ".github/workflows/release.yml"]) {
   expectTargets(file, npmPattern, npmNames, true, npm)
 }
@@ -128,18 +129,16 @@ for (const dir of [
       if (!key.includes("'.zig-version'")) problems.add(`${file}: FFmpeg cache key without .zig-version: ${key}`)
   }
 }
-const optional = Object.keys(json("packages/core/package.json").optionalDependencies ?? {})
-const packages = new Set([...npmNames].map((name) => `@opentui/core-${name}`))
-if (optional.length !== packages.size || !optional.every((name) => packages.has(name))) {
-  problems.add(
-    `packages/core/package.json: optionalDependencies ${optional.join(", ")}, expected ${[...packages].join(", ")}`,
-  )
+for (const pkg of ["core", "video"] as const) {
+  const manifestPath = `packages/${pkg}/package.json`
+  const optional = Object.keys(json(manifestPath).optionalDependencies ?? {})
+  const expected = new Set([...npmNames].map((name) => `@opentui/${pkg}-${name}`))
+  if (optional.length !== expected.size || !optional.every((name) => expected.has(name))) {
+    problems.add(`${manifestPath}: optionalDependencies ${optional.join(", ")}, expected ${[...expected].join(", ")}`)
+  }
 }
 
 for (const [name, owner] of Object.entries({
-  "LICENSE-FFMPEG": "packages/native/src/vendor/ffmpeg/COPYING.LGPLv2.1",
-  "FFMPEG-SOURCE.md": "packages/native/src/vendor/ffmpeg/README.md",
-  "LICENSE-ZLIB": "packages/native/src/vendor/ffmpeg/LICENSE-ZLIB",
   "LICENSE-YOGA": "packages/native/THIRD_PARTY_LICENSES/YOGA",
   "LICENSE-ZIG": "packages/native/THIRD_PARTY_LICENSES/ZIG",
   "LICENSE-LLVM": "packages/native/THIRD_PARTY_LICENSES/LLVM",

@@ -97,6 +97,7 @@ if (buildNative) {
         abi: abi ?? (platform === "linux" || platform === "win32" ? "gnu" : undefined),
         pdb: join(libDir, "opentui-video.pdb"),
         buildDir: nativeRoot,
+        probeSymbol: "ot_video_decoder_vtable_get",
       })
     }
 

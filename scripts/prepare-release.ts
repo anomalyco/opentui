@@ -269,8 +269,12 @@ function updateWorkspacePackage(workspacePackage: WorkspacePackage, version: str
 
   workspacePackage.packageJson.version = version
 
-  if (workspacePackage.name === CORE_PACKAGE_NAME) {
-    const updatedOptionalDependencies = updateCoreOptionalDependencies(workspacePackage.packageJson, version)
+  if (workspacePackage.name === CORE_PACKAGE_NAME || workspacePackage.name === "@opentui/video") {
+    const updatedOptionalDependencies = updateNativeOptionalDependencies(
+      workspacePackage.packageJson,
+      workspacePackage.name,
+      version,
+    )
 
     for (const dependencyName of updatedOptionalDependencies) {
       console.log(`  Updated ${dependencyName} to ${version}`)
@@ -306,15 +310,16 @@ function updateTextVersions(version: string, dryRun: boolean): void {
   console.log(`Updating the Rust crates, the Zig module, and the Rust install page to ${version}`)
 }
 
-function updateCoreOptionalDependencies(packageJson: PackageJson, version: string): string[] {
+function updateNativeOptionalDependencies(packageJson: PackageJson, packageName: string, version: string): string[] {
   if (!packageJson.optionalDependencies) {
     return []
   }
 
+  const prefix = `${packageName}-`
   const updatedDependencyNames: string[] = []
 
   for (const dependencyName of Object.keys(packageJson.optionalDependencies)) {
-    if (!dependencyName.startsWith("@opentui/core-")) {
+    if (!dependencyName.startsWith(prefix)) {
       continue
     }
 

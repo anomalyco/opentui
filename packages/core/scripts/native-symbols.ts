@@ -13,6 +13,7 @@ interface SymbolOptions {
   commit: string
   pdb?: string
   buildDir?: string
+  probeSymbol?: string
 }
 
 function run(command: string, args: string[], cwd?: string): string {
@@ -87,8 +88,9 @@ export function separateNativeSymbols(options: SymbolOptions) {
     const dsym = join(symbolsDir, `${basename(binary)}.dSYM`)
     run("xcrun", ["dsymutil", binary, "-o", dsym], options.buildDir)
     const dwarf = join(dsym, "Contents", "Resources", "DWARF", basename(binary))
-    if (!run("xcrun", ["dwarfdump", "--name=getBuildOptions", dwarf]).includes("DW_TAG_subprogram")) {
-      throw new Error("dSYM cannot resolve the native getBuildOptions function")
+    const probeSymbol = options.probeSymbol ?? "getBuildOptions"
+    if (!run("xcrun", ["dwarfdump", `--name=${probeSymbol}`, dwarf]).includes("DW_TAG_subprogram")) {
+      throw new Error(`dSYM cannot resolve the native ${probeSymbol} function`)
     }
     run("xcrun", ["strip", "-S", "-x", binary])
     if (uuid(dwarf) !== binaryIdentity || uuid(binary) !== binaryIdentity)

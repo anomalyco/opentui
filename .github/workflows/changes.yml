@@ -34,6 +34,9 @@ on:
       ssh:
         description: true when the SSH package or something it builds against changed
         value: ${{ jobs.changes.outputs.ssh }}
+      video:
+        description: true when the video decoder package or something it builds against changed
+        value: ${{ jobs.changes.outputs.video }}
 
 permissions:
   contents: read
@@ -53,6 +56,7 @@ jobs:
       qrcode: ${{ steps.changes.outputs.qrcode }}
       three: ${{ steps.changes.outputs.three }}
       ssh: ${{ steps.changes.outputs.ssh }}
+      video: ${{ steps.changes.outputs.video }}
     steps:
       # The pull request's merge commit and its parents, without file contents outside scripts/.
       - name: Checkout code

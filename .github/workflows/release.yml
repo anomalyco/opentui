@@ -484,6 +484,8 @@ jobs:
 
           Expand-Archive -Path (Join-Path $artifactRoot "native\native-windows-x64.zip") -DestinationPath $signedNativeRoot -Force
           Expand-Archive -Path (Join-Path $artifactRoot "native\native-windows-arm64.zip") -DestinationPath $signedNativeRoot -Force
+          Expand-Archive -Path (Join-Path $artifactRoot "native\video-windows-x64.zip") -DestinationPath $signedNativeRoot -Force
+          Expand-Archive -Path (Join-Path $artifactRoot "native\video-windows-arm64.zip") -DestinationPath $signedNativeRoot -Force
           Expand-Archive -Path (Join-Path $artifactRoot "npm\npm-packages.zip") -DestinationPath $signedNpmRoot -Force
 
       - name: Azure login
@@ -504,6 +506,8 @@ jobs:
           files: |
             ${{ github.workspace }}\signed-native\native-windows-x64\opentui.dll
             ${{ github.workspace }}\signed-native\native-windows-arm64\opentui.dll
+            ${{ github.workspace }}\signed-native\video-windows-x64\opentui-video.dll
+            ${{ github.workspace }}\signed-native\video-windows-arm64\opentui-video.dll
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -524,7 +528,9 @@ jobs:
         run: |
           $files = @(
             "${{ github.workspace }}\signed-native\native-windows-x64\opentui.dll",
-            "${{ github.workspace }}\signed-native\native-windows-arm64\opentui.dll"
+            "${{ github.workspace }}\signed-native\native-windows-arm64\opentui.dll",
+            "${{ github.workspace }}\signed-native\video-windows-x64\opentui-video.dll",
+            "${{ github.workspace }}\signed-native\video-windows-arm64\opentui-video.dll"
           )
 
           foreach ($file in $files) {
@@ -546,6 +552,14 @@ jobs:
             @{
               Source = "${{ github.workspace }}\signed-native\native-windows-arm64\opentui.dll"
               Destination = "${{ github.workspace }}\signed-npm-packages\npm-packages\core-native-packages\core-win32-arm64\opentui.dll"
+            },
+            @{
+              Source = "${{ github.workspace }}\signed-native\video-windows-x64\opentui-video.dll"
+              Destination = "${{ github.workspace }}\signed-npm-packages\npm-packages\video-native-packages\video-win32-x64\opentui-video.dll"
+            },
+            @{
+              Source = "${{ github.workspace }}\signed-native\video-windows-arm64\opentui-video.dll"
+              Destination = "${{ github.workspace }}\signed-npm-packages\npm-packages\video-native-packages\video-win32-arm64\opentui-video.dll"
             }
           )
 
@@ -566,6 +580,8 @@ jobs:
         run: |
           Compress-Archive -Path "${{ github.workspace }}\signed-native\native-windows-x64" -DestinationPath "${{ github.workspace }}\artifacts\native\native-windows-x64.zip" -Force
           Compress-Archive -Path "${{ github.workspace }}\signed-native\native-windows-arm64" -DestinationPath "${{ github.workspace }}\artifacts\native\native-windows-arm64.zip" -Force
+          Compress-Archive -Path "${{ github.workspace }}\signed-native\video-windows-x64" -DestinationPath "${{ github.workspace }}\artifacts\native\video-windows-x64.zip" -Force
+          Compress-Archive -Path "${{ github.workspace }}\signed-native\video-windows-arm64" -DestinationPath "${{ github.workspace }}\artifacts\native\video-windows-arm64.zip" -Force
           Compress-Archive -Path "${{ github.workspace }}\signed-npm-packages\npm-packages" -DestinationPath "${{ github.workspace }}\artifacts\npm\npm-packages.zip" -Force
 
       - name: Upload signed native binaries artifact
@@ -582,6 +598,14 @@ jobs:
             artifacts/native/native-linux-arm64-musl.zip
             artifacts/native/native-windows-x64.zip
             artifacts/native/native-windows-arm64.zip
+            artifacts/native/video-darwin-x64.zip
+            artifacts/native/video-darwin-arm64.zip
+            artifacts/native/video-linux-x64.zip
+            artifacts/native/video-linux-arm64.zip
+            artifacts/native/video-linux-x64-musl.zip
+            artifacts/native/video-linux-arm64-musl.zip
+            artifacts/native/video-windows-x64.zip
+            artifacts/native/video-windows-arm64.zip
           if-no-files-found: error
           retention-days: 30
           overwrite: true
@@ -757,6 +781,16 @@ jobs:
           echo "Processing native binaries..."
           cd "artifacts/native-binaries-$FULL_TAG"
 
+          for zip_file in video-*.zip; do
+            if [ -f "$zip_file" ]; then
+              dir_name="${zip_file%.zip}"
+              platform="${dir_name#video-}"
+              unzip -q "$zip_file"
+              (cd "$dir_name" && zip -r "$WORK_DIR/release-assets/opentui-video-v${FULL_TAG}-${platform}.zip" .)
+              test -f "$WORK_DIR/release-assets/opentui-video-v${FULL_TAG}-${platform}.zip"
+            fi
+          done
+
           for zip_file in native-*.zip; do
             if [ -f "$zip_file" ]; then
               platform=$(echo "$zip_file" | sed 's/native-//' | sed 's/.zip//')
@@ -819,7 +853,7 @@ jobs:
           done
           echo ""
           echo "Verifying all release assets..."
-          EXPECTED_ASSETS=20  # 8 native targets + 8 symbol archives + 4 examples
+          EXPECTED_ASSETS=28  # 8 native + 8 video decoder + 8 symbol archives + 4 examples
           ACTUAL_ASSETS=$(ls -1 release-assets/*.zip 2>/dev/null | wc -l | tr -d ' ')
 
           if [ "$ACTUAL_ASSETS" -ne "$EXPECTED_ASSETS" ]; then

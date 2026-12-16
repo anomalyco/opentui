@@ -60,6 +60,8 @@ jobs:
           cd packages/core
           bun run build:native --all
           bun run build:lib
+          cd ../video
+          bun scripts/build.ts --native --lib --all
           cd ../qrcode
           bun run build
           cd ../three
@@ -107,6 +109,15 @@ jobs:
           test -f packages/core/node_modules/@opentui/core-linux-arm64-musl/libopentui.so || (echo "❌ linux-arm64-musl binary missing!" && exit 1)
           test -f packages/core/node_modules/@opentui/core-win32-x64/opentui.dll || (echo "❌ windows-x64 binary missing!" && exit 1)
           test -f packages/core/node_modules/@opentui/core-win32-arm64/opentui.dll || (echo "❌ windows-arm64 binary missing!" && exit 1)
+          for target in darwin-x64 darwin-arm64; do
+            test -f "packages/video/node_modules/@opentui/video-$target/libopentui-video.dylib" || (echo "❌ video-$target binary missing!" && exit 1)
+          done
+          for target in linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl; do
+            test -f "packages/video/node_modules/@opentui/video-$target/libopentui-video.so" || (echo "❌ video-$target binary missing!" && exit 1)
+          done
+          for target in win32-x64 win32-arm64; do
+            test -f "packages/video/node_modules/@opentui/video-$target/opentui-video.dll" || (echo "❌ video-$target binary missing!" && exit 1)
+          done
 
           echo "Verifying dist packages exist..."
           test -d packages/core/dist || (echo "❌ core dist missing!" && exit 1)
@@ -123,8 +134,10 @@ jobs:
           test -f packages/keymap/dist/package.json || (echo "❌ keymap dist/package.json missing!" && exit 1)
           test -d packages/ssh/dist || (echo "❌ ssh dist missing!" && exit 1)
           test -f packages/ssh/dist/package.json || (echo "❌ ssh dist/package.json missing!" && exit 1)
+          test -d packages/video/dist || (echo "❌ video dist missing!" && exit 1)
+          test -f packages/video/dist/package.json || (echo "❌ video dist/package.json missing!" && exit 1)
 
-          echo "✅ All required build outputs verified (8 native targets, 7 package dists)"
+          echo "✅ All required build outputs verified (8 native + 8 video targets, 8 package dists)"
 
       - name: Stage native license notices
         run: |
@@ -139,11 +152,16 @@ jobs:
           cp packages/native/src/vendor/libwebp/PATENTS artifacts/native-notices/PATENTS-LIBWEBP
           cp packages/native/src/vendor/libwebp/AUTHORS artifacts/native-notices/AUTHORS-LIBWEBP
           cp packages/native/src/vendor/lcms2/LICENSE artifacts/native-notices/LICENSE-LCMS2
-          cp packages/native/src/vendor/ffmpeg/COPYING.LGPLv2.1 artifacts/native-notices/LICENSE-FFMPEG
-          cp packages/native/src/vendor/ffmpeg/README.md artifacts/native-notices/FFMPEG-SOURCE.md
-          cp packages/native/src/vendor/ffmpeg/LICENSE-ZLIB artifacts/native-notices/LICENSE-ZLIB
           for notice in YOGA ZIG LLVM MINGW-W64 GDTOA; do
             cp packages/native/THIRD_PARTY_LICENSES/$notice artifacts/native-notices/LICENSE-$notice
+          done
+          mkdir -p artifacts/video-notices
+          cp LICENSE artifacts/video-notices/LICENSE
+          cp packages/native/src/vendor/ffmpeg/COPYING.LGPLv2.1 artifacts/video-notices/LICENSE-FFMPEG
+          cp packages/native/src/vendor/ffmpeg/README.md artifacts/video-notices/FFMPEG-SOURCE.md
+          cp packages/native/src/vendor/ffmpeg/LICENSE-ZLIB artifacts/video-notices/LICENSE-ZLIB
+          for notice in ZIG MINGW-W64 GDTOA; do
+            cp packages/native/THIRD_PARTY_LICENSES/$notice artifacts/video-notices/LICENSE-$notice
           done
 
       # Create separate zips for each platform's native binaries
@@ -152,7 +170,7 @@ jobs:
           set -e
           mkdir -p artifacts/native-darwin-x64
           cp packages/core/node_modules/@opentui/core-darwin-x64/libopentui.dylib artifacts/native-darwin-x64/
-          cp packages/native/lib/x86_64-macos/{libopentui.a,opentui.h} artifacts/native-darwin-x64/
+          cp packages/native/lib/x86_64-macos/{libopentui.a,opentui.h,opentui-video.h} artifacts/native-darwin-x64/
           cp artifacts/native-notices/* artifacts/native-darwin-x64/
           cd artifacts
           zip -r native-darwin-x64.zip native-darwin-x64/
@@ -165,7 +183,7 @@ jobs:
           set -e
           mkdir -p artifacts/native-darwin-arm64
           cp packages/core/node_modules/@opentui/core-darwin-arm64/libopentui.dylib artifacts/native-darwin-arm64/
-          cp packages/native/lib/aarch64-macos/{libopentui.a,opentui.h} artifacts/native-darwin-arm64/
+          cp packages/native/lib/aarch64-macos/{libopentui.a,opentui.h,opentui-video.h} artifacts/native-darwin-arm64/
           cp artifacts/native-notices/* artifacts/native-darwin-arm64/
           cd artifacts
           zip -r native-darwin-arm64.zip native-darwin-arm64/
@@ -178,7 +196,7 @@ jobs:
           set -e
           mkdir -p artifacts/native-linux-x64
           cp packages/core/node_modules/@opentui/core-linux-x64/libopentui.so artifacts/native-linux-x64/
-          cp packages/native/lib/x86_64-linux/{libopentui.a,opentui.h} artifacts/native-linux-x64/
+          cp packages/native/lib/x86_64-linux/{libopentui.a,opentui.h,opentui-video.h} artifacts/native-linux-x64/
           cp artifacts/native-notices/* artifacts/native-linux-x64/
           cd artifacts
           zip -r native-linux-x64.zip native-linux-x64/
@@ -191,7 +209,7 @@ jobs:
           set -e
           mkdir -p artifacts/native-linux-x64-musl
           cp packages/core/node_modules/@opentui/core-linux-x64-musl/libopentui.so artifacts/native-linux-x64-musl/
-          cp packages/native/lib/x86_64-linux-musl/{libopentui.a,opentui.h} artifacts/native-linux-x64-musl/
+          cp packages/native/lib/x86_64-linux-musl/{libopentui.a,opentui.h,opentui-video.h} artifacts/native-linux-x64-musl/
           cp artifacts/native-notices/* artifacts/native-linux-x64-musl/
           cd artifacts
           zip -r native-linux-x64-musl.zip native-linux-x64-musl/
@@ -204,7 +222,7 @@ jobs:
           set -e
           mkdir -p artifacts/native-windows-x64
           cp packages/core/node_modules/@opentui/core-win32-x64/opentui.dll artifacts/native-windows-x64/
-          cp packages/native/lib/x86_64-windows/{opentui-static.lib,opentui.lib,opentui.h} artifacts/native-windows-x64/
+          cp packages/native/lib/x86_64-windows/{opentui-static.lib,opentui.lib,opentui.h,opentui-video.h} artifacts/native-windows-x64/
           cp artifacts/native-notices/* artifacts/native-windows-x64/
           cd artifacts
           zip -r native-windows-x64.zip native-windows-x64/
@@ -217,7 +235,7 @@ jobs:
           set -e
           mkdir -p artifacts/native-linux-arm64
           cp packages/core/node_modules/@opentui/core-linux-arm64/libopentui.so artifacts/native-linux-arm64/
-          cp packages/native/lib/aarch64-linux/{libopentui.a,opentui.h} artifacts/native-linux-arm64/
+          cp packages/native/lib/aarch64-linux/{libopentui.a,opentui.h,opentui-video.h} artifacts/native-linux-arm64/
           cp artifacts/native-notices/* artifacts/native-linux-arm64/
           cd artifacts
           zip -r native-linux-arm64.zip native-linux-arm64/
@@ -230,7 +248,7 @@ jobs:
           set -e
           mkdir -p artifacts/native-linux-arm64-musl
           cp packages/core/node_modules/@opentui/core-linux-arm64-musl/libopentui.so artifacts/native-linux-arm64-musl/
-          cp packages/native/lib/aarch64-linux-musl/{libopentui.a,opentui.h} artifacts/native-linux-arm64-musl/
+          cp packages/native/lib/aarch64-linux-musl/{libopentui.a,opentui.h,opentui-video.h} artifacts/native-linux-arm64-musl/
           cp artifacts/native-notices/* artifacts/native-linux-arm64-musl/
           cd artifacts
           zip -r native-linux-arm64-musl.zip native-linux-arm64-musl/
@@ -243,13 +261,35 @@ jobs:
           set -e
           mkdir -p artifacts/native-windows-arm64
           cp packages/core/node_modules/@opentui/core-win32-arm64/opentui.dll artifacts/native-windows-arm64/
-          cp packages/native/lib/aarch64-windows/{opentui-static.lib,opentui.lib,opentui.h} artifacts/native-windows-arm64/
+          cp packages/native/lib/aarch64-windows/{opentui-static.lib,opentui.lib,opentui.h,opentui-video.h} artifacts/native-windows-arm64/
           cp artifacts/native-notices/* artifacts/native-windows-arm64/
           cd artifacts
           zip -r native-windows-arm64.zip native-windows-arm64/
           test -f native-windows-arm64.zip || (echo "❌ Failed to create windows-arm64 zip" && exit 1)
           test -s native-windows-arm64.zip || (echo "❌ windows-arm64 zip is empty" && exit 1)
           echo "✅ windows-arm64 packaged successfully ($(du -h native-windows-arm64.zip | cut -f1))"
+
+      - name: Package optional video decoder binaries
+        run: |
+          set -e
+          for spec in \
+            darwin-x64:darwin-x64:libopentui-video.dylib \
+            darwin-arm64:darwin-arm64:libopentui-video.dylib \
+            linux-x64:linux-x64:libopentui-video.so \
+            linux-arm64:linux-arm64:libopentui-video.so \
+            linux-x64-musl:linux-x64-musl:libopentui-video.so \
+            linux-arm64-musl:linux-arm64-musl:libopentui-video.so \
+            win32-x64:windows-x64:opentui-video.dll \
+            win32-arm64:windows-arm64:opentui-video.dll; do
+            IFS=: read -r pkg release bin <<< "$spec"
+            dir="artifacts/video-$release"
+            mkdir -p "$dir"
+            cp "packages/video/node_modules/@opentui/video-$pkg/$bin" "$dir/"
+            cp packages/native/include/opentui-video.h "$dir/"
+            cp artifacts/video-notices/* "$dir/"
+            (cd artifacts && zip -r "video-$release.zip" "video-$release/")
+            test -s "artifacts/video-$release.zip"
+          done
 
       # Package the built npm packages (for use by build-examples and npm-publish)
       - name: Package npm packages
@@ -284,6 +324,12 @@ jobs:
             artifacts/npm-packages/core-native-packages
           test -d artifacts/npm-packages/core-native-packages/core-linux-x64-musl || (echo "❌ core-linux-x64-musl package missing from npm artifact!" && exit 1)
           test -d artifacts/npm-packages/core-native-packages/core-linux-arm64-musl || (echo "❌ core-linux-arm64-musl package missing from npm artifact!" && exit 1)
+
+          echo "Packaging video dist and native packages..."
+          cp -r packages/video/dist artifacts/npm-packages/video-dist
+          test -f artifacts/npm-packages/video-dist/package.json || (echo "❌ video dist/package.json missing after copy!" && exit 1)
+          mkdir -p artifacts/npm-packages/video-native-packages
+          cp -r packages/video/node_modules/@opentui/video-* artifacts/npm-packages/video-native-packages
 
           # Copy other package dists (optional - don't fail if missing)
           echo "Packaging remaining package dists..."
@@ -343,16 +389,23 @@ jobs:
             test -f "$directory/LICENSE-STB" || (echo "❌ stb notice missing from $directory" && exit 1)
             test -f "$directory/LICENSE-WUFFS" || (echo "❌ Wuffs notice missing from $directory" && exit 1)
             test -f "$directory/LICENSE-LCMS2" || (echo "❌ Little CMS notice missing from $directory" && exit 1)
-            test -f "$directory/LICENSE-FFMPEG" || (echo "❌ FFmpeg notice missing from $directory" && exit 1)
-            test -f "$directory/FFMPEG-SOURCE.md" || (echo "❌ FFmpeg source notice missing from $directory" && exit 1)
-            test -f "$directory/LICENSE-ZLIB" || (echo "❌ zlib notice missing from $directory" && exit 1)
+            test ! -e "$directory/LICENSE-FFMPEG" || (echo "❌ FFmpeg notice leaked into $directory" && exit 1)
+            test ! -e "$directory/FFMPEG-SOURCE.md" || (echo "❌ FFmpeg source notice leaked into $directory" && exit 1)
+            test ! -e "$directory/LICENSE-ZLIB" || (echo "❌ zlib notice leaked into $directory" && exit 1)
             for notice in YOGA ZIG LLVM MINGW-W64 GDTOA; do
               test -f "$directory/LICENSE-$notice" || (echo "❌ $notice notice missing from $directory" && exit 1)
             done
           done
 
           echo ""
-          echo "✅ All 8 native artifacts verified. Ready to upload:"
+          for directory in artifacts/video-{darwin-x64,darwin-arm64,linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,windows-x64,windows-arm64}; do
+            test -f "$directory/LICENSE" || (echo "❌ OpenTUI license missing from $directory" && exit 1)
+            test -f "$directory/LICENSE-FFMPEG" || (echo "❌ FFmpeg notice missing from $directory" && exit 1)
+            test -f "$directory/FFMPEG-SOURCE.md" || (echo "❌ FFmpeg source notice missing from $directory" && exit 1)
+            test -f "$directory/LICENSE-ZLIB" || (echo "❌ zlib notice missing from $directory" && exit 1)
+          done
+
+          echo "✅ All 8 native and 8 video artifacts verified. Ready to upload:"
           ls -lah artifacts/*.zip
 
       - name: Upload native binaries artifacts
@@ -368,6 +421,14 @@ jobs:
             artifacts/native-linux-arm64-musl.zip
             artifacts/native-windows-x64.zip
             artifacts/native-windows-arm64.zip
+            artifacts/video-darwin-x64.zip
+            artifacts/video-darwin-arm64.zip
+            artifacts/video-linux-x64.zip
+            artifacts/video-linux-arm64.zip
+            artifacts/video-linux-x64-musl.zip
+            artifacts/video-linux-arm64-musl.zip
+            artifacts/video-windows-x64.zip
+            artifacts/video-windows-arm64.zip
           if-no-files-found: error
           retention-days: 30
 

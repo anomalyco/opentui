@@ -497,6 +497,7 @@ function tick(deltaTime: number): void {
 }
 
 export async function run(rendererInstance: CliRenderer): Promise<void> {
+  await import("@opentui/video").then((m) => m.enableVideo()).catch(() => {})
   renderer = rendererInstance
   renderer.start()
   destroyListener = () => destroy(rendererInstance)

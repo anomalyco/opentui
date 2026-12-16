@@ -25,6 +25,7 @@ const coreRoot = join(repoRoot, "packages", "core")
 const keymapRoot = join(repoRoot, "packages", "keymap")
 const qrcodeRoot = join(repoRoot, "packages", "qrcode")
 const threeRoot = join(repoRoot, "packages", "three")
+const videoRoot = join(repoRoot, "packages", "video")
 const examplesDir = join(packageRoot, "src")
 const args = process.argv.slice(2)
 const usePrebuiltArtifacts = process.env.OPENTUI_EXAMPLES_USE_PREBUILT_ARTIFACTS === "true"
@@ -72,6 +73,15 @@ const workspaceAliasPlugin: BunPlugin = {
 
     build.onResolve({ filter: /^@opentui\/keymap$/ }, () => ({
       path: join(keymapRoot, "src", "index.ts"),
+    }))
+
+    build.onResolve({ filter: /^@opentui\/video-(?:darwin|linux|win32)-/ }, (args) => {
+      if (existsSync(join(videoRoot, "node_modules", args.path))) return
+      return { path: args.path, external: true }
+    })
+
+    build.onResolve({ filter: /^@opentui\/video$/ }, () => ({
+      path: join(videoRoot, "src", "index.ts"),
     }))
 
     build.onResolve({ filter: /^@opentui\/qrcode$/ }, () => ({
@@ -136,11 +146,13 @@ if (usePrebuiltArtifacts) {
 } else if (buildHostOnly) {
   console.log("Refreshing the host native opentui package...")
   await Bun.$`bun run build:native`.cwd(coreRoot)
+  await Bun.$`bun run build:native`.cwd(videoRoot)
   verifyNativePackages(buildTargets)
   console.log("✅ Host native package refreshed")
 } else if (canBuildLocalNativePackagesForAllTargets) {
   console.log("Building local native opentui packages for all platforms...")
   await Bun.$`bun ${join(coreRoot, "scripts", "build.ts")} --native --all`
+  await Bun.$`bun ${join(videoRoot, "scripts", "build.ts")} --native --all`
   verifyNativePackages(buildTargets)
   console.log("✅ Local native opentui packages refreshed")
 } else {

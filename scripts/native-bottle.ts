@@ -26,12 +26,12 @@ import { variantName, variants, zigOutputName } from "../packages/core/scripts/v
 // the cross-compiled packages saves it. A host build must not, because its library is not the
 // stripped release build that the packaged-distribution tests check.
 
-const BOTTLE_VERSION = 3
-const KEY_PREFIX = "native-bottle-v3"
+const BOTTLE_VERSION = 4
+const KEY_PREFIX = "native-bottle-v4"
 const OPTIMIZE = "ReleaseFast"
 const MANIFEST_NAME = "bottle-manifest.json"
-const HOST_BOTTLE_VERSION = 2
-const HOST_KEY_PREFIX = "native-host-bottle-v2"
+const HOST_BOTTLE_VERSION = 3
+const HOST_KEY_PREFIX = "native-host-bottle-v3"
 const HOST_MANIFEST_NAME = "host-bottle-manifest.json"
 
 // These paths are the inputs of `zig build -Doptimize=ReleaseFast`. Generated output is not an input.
@@ -51,9 +51,20 @@ const BOTTLE_LIBRARIES = variants.map((variant) => ({
   dir: zigOutputName(variant),
   files:
     variant.platform === "win32"
-      ? ["opentui.dll", "opentui.pdb", "opentui.h", "opentui.lib"]
-      : [variant.platform === "darwin" ? "libopentui.dylib" : "libopentui.so", "opentui.h"],
+      ? [
+          "opentui.dll",
+          "opentui.pdb",
+          "opentui.h",
+          "opentui-video.h",
+          "opentui.lib",
+          "opentui-video.dll",
+          "opentui-video.pdb",
+        ]
+      : variant.platform === "darwin"
+        ? ["libopentui.dylib", "opentui.h", "opentui-video.h", "libopentui-video.dylib"]
+        : ["libopentui.so", "opentui.h", "opentui-video.h", "libopentui-video.so"],
   package: `core-${variantName(variant)}`,
+  videoPackage: `video-${variantName(variant)}`,
   symbols: variantName(variant),
 }))
 
@@ -76,6 +87,7 @@ const scriptDir = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(scriptDir, "..")
 const nativeRoot = join(repoRoot, "packages", "native")
 const coreDir = join(repoRoot, "packages", "core")
+const videoDir = join(repoRoot, "packages", "video")
 const libRoot = join(nativeRoot, "lib")
 
 function absolute(root: string, relativePath: string): string {
@@ -242,6 +254,9 @@ function stageFile(staged: string, files: Record<string, string>, relativePath: 
 
 function distributionSource(root: string, library: (typeof BOTTLE_LIBRARIES)[number], file: string): string {
   if (file.endsWith(".pdb")) return absolute(root, `${library.dir}/${file}`)
+  if (file.startsWith("libopentui-video") || file === "opentui-video.dll") {
+    return join(videoDir, "node_modules", "@opentui", library.videoPackage, file)
+  }
   return join(coreDir, "node_modules", "@opentui", library.package, file)
 }
 
@@ -363,6 +378,16 @@ function runPackage(options: PackageOptions): void {
     if (result.error) throw result.error
     if (result.status !== 0) process.exit(result.status ?? 1)
   }
+  const skipVideoSymbols = options.skipSymbols || (options.hit && options.all)
+  const videoArgs = [
+    "scripts/build.ts",
+    "--native",
+    ...(options.all ? ["--all"] : []),
+    ...(skipVideoSymbols ? ["--skip-symbols"] : []),
+  ]
+  const videoResult = spawnSync("bun", videoArgs, { cwd: videoDir, stdio: "inherit" })
+  if (videoResult.error) throw videoResult.error
+  if (videoResult.status !== 0) process.exit(videoResult.status ?? 1)
   if (options.hit && options.all) installBottledSymbols()
 }
 

@@ -7,7 +7,7 @@
     "packages/solid/examples"
   ],
   "scripts": {
-    "build": "cd packages/native && bun run build && cd ../core && bun scripts/build.ts --native --skip-zig && bun run build:lib && cd ../qrcode && bun run build && cd ../three && bun run build && cd ../solid && bun run build && cd ../react && bun run build && cd ../keymap && bun run build && cd ../ssh && bun run build",
+    "build": "cd packages/native && bun run build && cd ../core && bun scripts/build.ts --native --skip-zig && bun run build:lib && cd ../video && bun run build && cd ../qrcode && bun run build && cd ../three && bun run build && cd ../solid && bun run build && cd ../react && bun run build && cd ../keymap && bun run build && cd ../ssh && bun run build",
     "build:examples": "cd packages/examples && bun run build",
     "check:sources": "bun scripts/check-sources.ts",
     "clean": "bun scripts/clean.ts",
@@ -26,10 +26,11 @@
     "publish:solid": "cd packages/solid && bun run publish",
     "publish:keymap": "cd packages/keymap && bun run publish",
     "publish:ssh": "cd packages/ssh && bun run publish",
+    "publish:video": "cd packages/video && bun run publish",
     "prepare-release": "bun scripts/prepare-release.ts",
     "release": "bun scripts/release.ts",
     "release-notes": "bun packages/web/scripts/release-notes.ts",
-    "test": "bun run --filter '@opentui/native' --filter '@opentui/core' --filter '@opentui/qrcode' --filter '@opentui/three' --filter '@opentui/solid' --filter '@opentui/react' --filter '@opentui/keymap' --filter '@opentui/ssh' --if-present test"
+    "test": "bun run --filter '@opentui/native' --filter '@opentui/core' --filter '@opentui/video' --filter '@opentui/qrcode' --filter '@opentui/three' --filter '@opentui/solid' --filter '@opentui/react' --filter '@opentui/keymap' --filter '@opentui/ssh' --if-present test"
   },
   "devDependencies": {
     "oxfmt": "0.41.0",
