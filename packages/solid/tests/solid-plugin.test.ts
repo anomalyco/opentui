@@ -60,7 +60,7 @@ const runLoad = async (handlers: LoadHandler[], path: string): Promise<LoadResul
 }
 
 const createTempTsxFile = (source: string): { path: string; dispose: () => void } => {
-  const tempRoot = mkdtempSync(join(import.meta.dir, "solid-plugin-test-"))
+  const tempRoot = mkdtempSync(join(import.meta.dir, "solid-plugin-#test-"))
   const path = join(tempRoot, "fixture.tsx")
   writeFileSync(path, source)
 

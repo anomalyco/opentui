@@ -43,8 +43,8 @@ use crate::input::{
     osc_color, pixel_resolution,
 };
 use crate::native::{
-    Context, ContextOptions, Control, Draft, KittyImageReply, KittyKeyboard, MouseTracking, Pump, Remote,
-    RenderOutcome, Session, SessionOptions, SessionState, TerminalOptions, TerminalState,
+    Context, ContextOptions, Control, Draft, KittyImageReply, KittyImageTransport, KittyKeyboard, MouseTracking, Pump,
+    Remote, RenderOutcome, Session, SessionOptions, SessionState, TerminalOptions, TerminalState,
 };
 use crate::remote::RemoteTerminal;
 use crate::split::{Drain, SplitFooter};
@@ -104,6 +104,8 @@ const CLOSE_CAP_TIMEOUTS: u32 = 10;
 const PIXEL_REPLY_WINDOW: Duration = Duration::from_secs(5);
 /// Pixel size queries that may go unanswered before no more go out, as Core's `PIXEL_QUERIES_MAX`.
 const PIXEL_QUERIES_MAX: u8 = 4;
+/// How often the Kitty image transport expires unanswered files, as Core's renderer polls it.
+const KITTY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How a [`Host`] creates its Context and Session and sets up its terminal.
 #[derive(Clone, Debug)]
@@ -219,6 +221,7 @@ impl Restore {
     fn finish(&self) {
         self.done.set(true);
         if let Ok(mut terminal) = self.terminal.try_borrow_mut() {
+            #[expect(clippy::let_underscore_must_use, reason = "teardown goes on whatever the restore returns")]
             let _ = terminal.leave_raw();
         }
         // Drop queued mouse reports so the shell does not receive them.
@@ -309,6 +312,9 @@ pub struct Host {
     pixel_queries: u8,
     /// Whether the parser was last told to expect that reply.
     expecting_pixel_reply: bool,
+    /// When the Kitty image transport is polled next: every second from the first turn that finds file transport
+    /// requested until close, as Core's timer, since files sent before a change of transport still wait for answers.
+    kitty_poll_at: Option<Instant>,
 }
 
 /// A deadline that moves on whenever output reaches the terminal, within a cap of ten times its timeout.
@@ -450,11 +456,14 @@ impl Host {
             pixel_reply_until: None,
             pixel_queries: 0,
             expecting_pixel_reply: false,
+            kitty_poll_at: None,
         };
         host.session.setup_terminal(options.terminal)?;
         let now = Instant::now();
         host.capability_until = now.checked_add(options.capability_window);
         host.drive_until(TerminalState::Active)?;
+        host.session.start_kitty_file_probe()?;
+        host.poll_kitty(Instant::now())?;
         if let Some(split) = &host.split {
             split.setup_done(Instant::now());
         }
@@ -623,7 +632,10 @@ impl Host {
         // The end of the capability window ends a partial reply that waits for it, even when it passed between polls.
         let window = self.capability_until.filter(|_| self.expecting_replies);
         let pixel = self.pixel_reply_until.filter(|_| self.expecting_pixel_reply);
-        [deadline, self.parser.deadline(), pump, window, pixel, self.frame_deadline()].into_iter().flatten().min()
+        [deadline, self.parser.deadline(), pump, window, pixel, self.frame_deadline(), self.kitty_poll_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Tells the parser what the host waits for at `now`, then ends what may no longer wait, as Core does: during the
@@ -649,6 +661,8 @@ impl Host {
     /// `None` waits until something happens.
     pub fn poll(&mut self, deadline: Option<Instant>, events: &mut Vec<Event>) -> Result<()> {
         self.flush()?;
+        // A transport chosen since the last turn arms its timer before the wait, as Core's setter does.
+        self.poll_kitty(Instant::now())?;
         let reported = events.len();
         self.apply_resize(events)?;
         // A footer height change reported here must not wait for input.
@@ -671,6 +685,7 @@ impl Host {
             self.read_input(now)?;
         }
         self.route(events);
+        self.poll_kitty(now)?;
         // Signals come after the input: a suspension reads stdin when it resumes, which makes `ready.input` stale.
         if ready.signals {
             self.handle_signals(events)?;
@@ -678,6 +693,17 @@ impl Host {
         self.flush()?;
         self.apply_resize(events)?;
         self.query_pixels(PIXEL_REPLY_WINDOW)
+    }
+
+    /// Arms the Kitty image transport's timer once file transport is requested, and polls it when due.
+    fn poll_kitty(&mut self, now: Instant) -> Result<()> {
+        match self.kitty_poll_at {
+            None if self.session.kitty_image_transport()?.requested == KittyImageTransport::File => {}
+            Some(at) if now >= at => self.force_next_frame |= self.session.poll_kitty_image_transport(self.now_ns())?,
+            _ => return Ok(()),
+        }
+        self.kitty_poll_at = Some(now + KITTY_POLL_INTERVAL);
+        Ok(())
     }
 
     /// Asks for the terminal's pixel size, and expects the reply for `window`, if a query is wanted, none waits for its
@@ -756,6 +782,7 @@ impl Host {
     fn route_reply(&mut self, reply: &[u8], events: &mut Vec<Event>) {
         // Native setup asks for the theme colors once; a color scheme change asks again.
         if is_color_scheme_notice(reply) {
+            #[expect(clippy::let_underscore_must_use, reason = "without an answer the app keeps its theme colors")]
             let _ = self.session.control(Control::QueryThemeColors);
             events.push(Event::ColorScheme);
             return;
@@ -803,6 +830,10 @@ impl Host {
                 if is_cursor_report(reply)
                     && let Some(split) = &self.split
                 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "no failure found that a cursor report reaches: the session is open and between frames"
+                    )]
                     let _ = split.cursor_reported();
                 }
             }
@@ -902,13 +933,20 @@ impl Host {
         }
         self.session.suspend()?;
         self.drive_until(TerminalState::Suspended)?;
-        // As Core, restore errors don't stop the hand-over: conhost can apply a saved mode and still fail the call.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "as Core, restore errors don't stop the hand-over: conhost can apply a saved mode and still fail"
+        )]
         let _ = restore.terminal.borrow_mut().leave_raw();
         // As Core does once a suspension settles: drop the input the terminal sent meanwhile, such as mouse reports from
         // before restoration turned them off, so the program that takes over does not read it.
         unsafe { sys::ot_terminal_flush_input() };
         let output = task();
         restore.terminal.borrow_mut().enter_raw()?;
+        // The terminal may have resized meanwhile, unseen by a stopped process. Native resume reserves main-screen rows
+        // for the renderer's height, so the size applies first.
+        self.check_size()?;
+        self.apply_resize(events)?;
         if let Some(split) = &self.split {
             split.before_resume()?;
         }
@@ -917,13 +955,15 @@ impl Host {
         if let Some(split) = &self.split {
             split.resumed()?;
         }
+        // As Core: file transport first chosen while suspended probes now. One that suspension cancelled stays cancelled,
+        // since native code probes only from the disabled state. Answers may already wait in the input below.
+        self.session.start_kitty_file_probe()?;
         // As in Core, input time stands still while the terminal is released, so input that waited meanwhile can
         // complete what was partial at suspension. What is still partial after it is stale.
         while self.wait(Some(Duration::ZERO))?.input && self.read_input(suspended)? {}
         self.parser.resume()?;
         self.route(events);
         self.force_next_frame = true;
-        self.check_size()?;
         events.push(Event::Resumed);
         Ok(output)
     }
@@ -981,6 +1021,10 @@ impl Host {
                 split.apply_pending()?;
                 self.flush()?;
             }
+            // As Core's destroy: pending files go now, not when the Session is dropped.
+            if self.kitty_poll_at.take().is_some() {
+                self.session.cancel_kitty_image_transport(false)?;
+            }
             self.session.close()?;
         }
         let mut progress = Progress::new(self.close_timeout, self.output.bytes);
@@ -1010,6 +1054,7 @@ impl Drop for Host {
         match &self.connection {
             Connection::Local { restore, .. } => {
                 restore.emergency();
+                #[expect(clippy::let_underscore_must_use, reason = "the thread-local is gone only at thread exit")]
                 let _ = ACTIVE.try_with(|active| active.borrow_mut().take());
             }
             Connection::Remote(terminal) => restore_remote(&self.session, terminal),
@@ -1271,6 +1316,115 @@ mod tests {
         }
     }
 
+    // Expected, as Core's renderer: file transport probes once the terminal is set up, or when chosen while it runs; is
+    // ready once the terminal answers both probe commands and unsupported after an error; times out unanswered, with
+    // an idle host waking each second to see it; removes the probe's file at close while the Session lives on; and
+    // sends no probe by default or to a remote terminal, which refuses it.
+    #[test]
+    fn kitty_file_transport_probes_and_settles_as_in_core() {
+        use crate::native::{Context, KittyFileState as State, KittyImageTransport as Transport, Remote, Session};
+        use crate::prelude::{App, AppOptions, Theme};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Answer {
+            Ok,
+            Error,
+            Silent,
+            Close,
+        }
+        // The ids of the probe's query and upload, which both name its file.
+        let probe = |output: &str| {
+            let id = |action: &str| {
+                let (_, rest) = output.split_once(&format!("\x1b_Ga={action},t=f,"))?;
+                let (_, rest) = rest.split_once("i=")?;
+                rest.split(|c: char| !c.is_ascii_digit()).next().map(str::to_owned)
+            };
+            Some((id("q")?, id("t")?))
+        };
+        for (row, (setup, later, answer, expected)) in [
+            (Transport::File, None, Answer::Ok, State::Ready),
+            (Transport::File, None, Answer::Error, State::Unsupported),
+            (Transport::File, None, Answer::Silent, State::Timeout),
+            (Transport::Raw, Some(Transport::File), Answer::Ok, State::Ready),
+            (Transport::File, None, Answer::Close, State::Probing),
+            (Transport::Raw, None, Answer::Ok, State::Disabled),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // On Windows native code refuses file transport before any probe, as the native tests expect.
+            let probed = !cfg!(windows) && expected != State::Disabled;
+            let expected = if cfg!(windows) && expected != State::Disabled { State::Unsupported } else { expected };
+            let dir = std::env::temp_dir().join(format!("opentui-kitty-probe-{}-{row}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let files = || std::fs::read_dir(&dir).unwrap().count();
+            let (terminal, link) = RemoteTerminal::new(RemoteOptions::default(), || {}).unwrap();
+            let options = HostOptions { capability_window: Duration::ZERO, ..HostOptions::default() };
+            let session = Session::new(&Context::new(options.context).unwrap(), options.session).unwrap();
+            let environment = [("TERM", "xterm-256color"), ("TMPDIR", dir.to_str().unwrap())];
+            session.attach_renderer(80, 24, Remote::Local, &environment).unwrap();
+            session.set_kitty_image_transport(setup).unwrap();
+            let mut host = Host::attach_remote(session.clone(), terminal, options).unwrap();
+            let mut events = Vec::new();
+            if let Some(later) = later {
+                assert_eq!(probe(&String::from_utf8_lossy(&link.take_output(usize::MAX))), None, "row {row}");
+                host.session().set_kitty_image_transport(later).unwrap();
+                // An idle app's turn: the poll timer must wake it, not the backstop.
+                let polled = Instant::now();
+                host.poll(Some(polled + Duration::from_secs(3)), &mut events).unwrap();
+                assert!(polled.elapsed() < Duration::from_secs(2), "the chosen transport armed no poll");
+            }
+            let output = String::from_utf8_lossy(&link.take_output(usize::MAX)).into_owned();
+            let ids = probe(&output);
+            assert_eq!(ids.is_some(), probed, "row {row}: {output:?}");
+            assert_eq!(files(), usize::from(ids.is_some()), "row {row}");
+            let (query, upload) = ids.unwrap_or_default();
+            match answer {
+                Answer::Ok => {
+                    link.send_input(format!("\x1b_Gi={query};OK\x1b\\\x1b_Gi={upload};OK\x1b\\").as_bytes());
+                }
+                Answer::Error => {
+                    link.send_input(format!("\x1b_Gi={query};ENOENT:not local\x1b\\").as_bytes());
+                }
+                Answer::Silent => {
+                    let polled = Instant::now();
+                    for _ in 0..2 {
+                        host.poll(Some(polled + Duration::from_secs(3)), &mut events).unwrap();
+                    }
+                    assert!(polled.elapsed() < Duration::from_millis(2500), "an idle host slept past its poll");
+                    host.clock = host.clock.checked_sub(Duration::from_secs(5)).unwrap();
+                }
+                Answer::Close => {}
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while host.session().kitty_image_transport().unwrap().file_state != expected && Instant::now() < deadline {
+                host.poll(Some(deadline), &mut events).unwrap();
+            }
+            let status = host.session().kitty_image_transport().unwrap();
+            assert_eq!((status.requested, status.file_state), (later.unwrap_or(setup), expected), "row {row}");
+            assert_eq!(files(), usize::from(probed && answer == Answer::Close), "row {row}");
+            host.shutdown().unwrap();
+            assert_eq!(files(), 0, "row {row}: close left the probe's file");
+            drop(session);
+            std::fs::remove_dir(&dir).unwrap();
+        }
+        // An app on a remote terminal, such as an SSH client's, never probes.
+        let (terminal, link) = RemoteTerminal::new(RemoteOptions::default(), || {}).unwrap();
+        let app = App::remote(terminal, AppOptions::default().with_theme(Theme::dark())).unwrap();
+        app.set_kitty_image_transport(Transport::File);
+        let status = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = status.clone();
+        app.defer(move |cx| {
+            cx.set_timeout(Duration::from_millis(50), move |cx| {
+                seen.set(Some(cx.kitty_image_transport_status()));
+                cx.quit();
+            });
+        });
+        app.run().unwrap();
+        let status = status.get().unwrap();
+        assert_eq!((status.requested, status.file_state), (Transport::File, State::Unsupported));
+        assert!(!String::from_utf8_lossy(&link.take_output(usize::MAX)).contains(",t=f,"));
+    }
+
     // Expected: with `AppOptions::capture_stderr`, a panic on a worker thread leaves the capture in place: the UI
     // thread keeps the terminal, so stderr output must keep going to the console instead of over the screen.
     // Actual: the panic hook restored stderr for a panic on any thread, so after one worker panic every later
@@ -1281,10 +1435,11 @@ mod tests {
         install_panic_hook();
         let (line_tx, line_rx) = mpsc::channel();
         let capture = StderrCapture::start(move |line| {
+            #[expect(clippy::let_underscore_must_use, reason = "lines after the test ends have no receiver")]
             let _ = line_tx.send(line);
         })
         .expect("start capturing stderr");
-        let _ = std::thread::spawn(|| panic!("a worker thread failed")).join();
+        std::thread::spawn(|| panic!("a worker thread failed")).join().expect_err("the worker panics");
         write_stderr(b"after-the-worker-panic\n");
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let mut captured = false;

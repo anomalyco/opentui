@@ -55,6 +55,7 @@ export const sleep = (ms: number): Promise<void> => new Promise((resolve) => set
  * callbacks, as ssh2 does while the client window is closed. Highwater mark 1 makes every write report pressure.
  */
 export class TestChannel extends Duplex {
+  readonly outgoing = { packetSize: 32 * 1024 }
   readonly writes: Buffer[] = []
   readonly exits: number[] = []
   closeCalls = 0

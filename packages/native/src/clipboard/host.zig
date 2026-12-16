@@ -5,6 +5,7 @@ const clipboard_clock = @import("clock.zig");
 const clipboard_linux = @import("linux.zig");
 const clipboard_wayland = @import("wayland.zig");
 const clipboard_x11 = @import("x11.zig");
+const clipboard_xcb = @import("xcb.zig");
 const clipboard_windows = @import("windows.zig");
 const clipboard_windows_dib = @import("windows-dib.zig");
 const clipboard_macos = @import("macos.zig");
@@ -17,6 +18,7 @@ test {
     _ = clipboard_linux;
     _ = clipboard_wayland;
     _ = clipboard_x11;
+    _ = clipboard_xcb;
     _ = clipboard_windows;
     _ = clipboard_windows_dib;
     _ = clipboard_macos;
@@ -872,13 +874,11 @@ pub const Service = struct {
 
     fn ensureX11(service: *Service, operation: *Operation) ?OperationStatus {
         if (service.x11 == null) {
-            const symbols = clipboard_linux.xcbSymbols() orelse
-                return service.finishOperation(operation, .unsupported);
             const x11 = service.allocator.create(clipboard_x11.Connection) catch {
                 operation.rememberFailure(.out_of_memory, "Failed to allocate X11 clipboard connection");
                 return service.finishOperation(operation, .failed);
             };
-            x11.* = clipboard_x11.Connection.init(service.allocator, symbols, service.max_provider_transfers);
+            x11.* = clipboard_x11.Connection.init(service.allocator, &clipboard_xcb.symbols, service.max_provider_transfers);
             service.x11 = x11;
         }
         return switch (service.x11.?.drive()) {
@@ -894,6 +894,8 @@ pub const Service = struct {
     }
 
     fn driveX11(service: *Service, operation: *Operation) OperationStatus {
+        // Taking an X11 selection crashes WSLg's compositor (microsoft/wslg#1519), so WSL only reads through X11.
+        if (service.libraries.is_wsl and operation.kind != .read) return service.finishUnavailable(operation);
         if (service.ensureX11(operation)) |status| return status;
         service.driveX11EventUnit();
         if (service.x11.?.phase == .failed) return service.finishX11Failure(operation);
@@ -2591,51 +2593,48 @@ test "clipboard drain closes the Wayland connection only when nothing needs it" 
 test "clipboard Wayland fallback goes to X11 and reports causes only when no backend serves" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const protocol = "the Wayland compositor has no data-control protocol and no usable core data device";
-    const missing = "cannot load libxcb.so.1: missing.so";
     const cases = [_]struct {
         wayland: ?struct { clipboard_linux.Report, []const u8 } = .{ .wayland_protocol, protocol },
-        x11: enum { works, missing, refused, xcb_error } = .missing,
+        x11: enum { works, absent, refused, failed } = .absent,
         status: OperationStatus = .unsupported,
         reports: []const u8 = "",
     }{
-        // GNOME with Xwayland, then GNOME under Nix, with no X server, and with Xwayland refusing.
+        // GNOME with Xwayland, without an X server, and with Xwayland refusing.
         .{ .x11 = .works, .status = .pending },
-        .{ .reports = "Clipboard: " ++ protocol ++ "\nClipboard: " ++ missing ++ "\n" },
+        .{ .reports = "Clipboard: " ++ protocol ++ "\n" },
         .{ .x11 = .refused, .reports = "Clipboard: " ++ protocol ++ "\nClipboard: cannot connect to X11 display :427: FileNotFound\n" },
-        .{ .x11 = .xcb_error, .reports = "Clipboard: " ++ protocol ++ "\nClipboard: X11 connection to display :427 failed (xcb error 1)\n" },
-        .{ .wayland = .{ .wayland_connect, "cannot connect to Wayland display wl-427" }, .reports = "Clipboard: cannot connect to Wayland display wl-427\nClipboard: " ++ missing ++ "\n" },
-        // Data-control serves the clipboard, but this selection falls back to an X11 that cannot load.
-        .{ .wayland = null, .reports = "Clipboard: " ++ missing ++ "\n" },
-        // Neither library loads.
-        .{ .wayland = .{ .wayland_library, "cannot load libwayland-client.so.0: missing.so" }, .reports = "Clipboard: cannot load libwayland-client.so.0: missing.so\nClipboard: " ++ missing ++ "\n" },
+        .{ .x11 = .failed, .reports = "Clipboard: " ++ protocol ++ "\nClipboard: X11 connection to display :427 failed (error 1)\n" },
+        .{ .wayland = .{ .wayland_connect, "cannot connect to Wayland display wl-427" }, .reports = "Clipboard: cannot connect to Wayland display wl-427\n" },
+        // Data-control serves the clipboard, but this selection falls back to no X11.
+        .{ .wayland = null },
+        .{ .wayland = .{ .wayland_library, "cannot load libwayland-client.so.0: missing.so" }, .reports = "Clipboard: cannot load libwayland-client.so.0: missing.so\n" },
     };
     var symbols: clipboard_linux.XcbSymbols = undefined;
     for (cases) |case| {
         clipboard_linux.test_log.begin();
         defer _ = clipboard_linux.test_log.end();
         if (case.wayland) |w| clipboard_linux.recordCause(.wayland, w[0], "{s}", .{w[1]});
-        if (case.x11 == .missing) clipboard_linux.recordCause(.x11, .x11_library, "{s}", .{missing});
         var service: Service = .{
             .allocator = std.testing.allocator,
             .objects = undefined,
-            .libraries = .{ .wayland = if (case.wayland) |w| w[0] != .wayland_library else true, .x11 = case.x11 != .missing },
+            .libraries = .{ .wayland = if (case.wayland) |w| w[0] != .wayland_library else true, .x11 = case.x11 != .absent },
             .requested_wayland_seat = &.{},
             .environment_wayland_seat = &.{},
         };
         var operation: Operation = .{ .allocator = std.testing.allocator, .service = &service, .kind = .write };
         var status = if (service.libraries.wayland) service.fallbackWayland(&operation, service.libraries) else service.driveOperation(&operation);
-        if (case.x11 == .refused or case.x11 == .xcb_error) {
+        if (case.x11 == .refused or case.x11 == .failed) {
             const x11 = try std.testing.allocator.create(clipboard_x11.Connection);
             x11.* = clipboard_x11.Connection.init(std.testing.allocator, &symbols, 1);
             x11.phase = .unsupported;
-            const detail = if (case.x11 == .refused) "cannot connect to X11 display :427: FileNotFound" else "X11 connection to display :427 failed (xcb error 1)";
+            const detail = if (case.x11 == .refused) "cannot connect to X11 display :427: FileNotFound" else "X11 connection to display :427 failed (error 1)";
             clipboard_linux.recordCause(.x11, .x11_connect, "{s}", .{detail});
             service.x11 = x11;
             status = service.driveX11(&operation);
             try std.testing.expect(service.x11 == null);
         }
         try std.testing.expectEqual(case.status, status);
-        try std.testing.expectEqual(case.x11 != .missing, operation.mechanism == .x11);
+        try std.testing.expectEqual(case.x11 != .absent, operation.mechanism == .x11);
         try std.testing.expectEqualStrings(case.reports, clipboard_linux.test_log.end());
     }
 }
@@ -2736,6 +2735,8 @@ test "clipboard X11 read outcomes clean read state and drop a failed connection"
         .{ .name = "read in flight, server gone", .read = .{ .phase = .selection }, .phase = .ready, .drive = .operation, .dropped = true },
         .{ .name = "write, server gone", .kind = .write, .phase = .ready, .drive = .operation, .dropped = true },
         .{ .name = "clear, server gone", .kind = .clear, .phase = .ready, .drive = .operation, .dropped = true },
+        // On WSL, no write reaches X11, whether chosen directly or by the Wayland fallback: both end in driveX11.
+        .{ .name = "WSL write", .kind = .write, .wsl = true, .phase = .ready, .drive = .operation, .status = .unsupported, .diagnostic = "" },
         .{ .name = "owned selection, server gone", .phase = .ready, .drive = .drain },
     };
     for (cases) |case| {

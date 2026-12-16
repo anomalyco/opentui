@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { inspect } from "node:util"
 import type { NativeSession } from "../NativeSession.js"
 import { createTestRenderer, type TestRenderer } from "../testing/test-renderer.js"
 import { RecordingWriteStream } from "../testing/test-streams.js"
@@ -13,7 +15,9 @@ afterEach(async () => {
   renderer = null
 })
 
-async function setup(): Promise<{ renderer: TestRenderer; stdout: RecordingWriteStream }> {
+async function setup(
+  beforeSetup?: (renderer: TestRenderer) => void,
+): Promise<{ renderer: TestRenderer; stdout: RecordingWriteStream }> {
   const stdout = new RecordingWriteStream(8, 3)
   ;({ renderer } = await createTestRenderer({
     stdout: stdout as unknown as NodeJS.WriteStream,
@@ -21,10 +25,91 @@ async function setup(): Promise<{ renderer: TestRenderer; stdout: RecordingWrite
     remote: true,
     forwardEnvKeys: [],
   }))
+  beforeSetup?.(renderer)
   await renderer.setupTerminal()
   await renderer.nativeScene.driver.idle()
   return { renderer, stdout }
 }
+
+const token = "dummy-token-replace-me"
+
+// Test streams are not process.stdout, so tests set the token that the constructor and setProgramResumeToken ignore.
+function setToken(renderer: TestRenderer): void {
+  ;(renderer as unknown as { programResumeToken: () => string }).programResumeToken = () => token
+}
+
+/** The OSC 7577 reports written so far, each checked against its mac, pid, and time, without pid and time. */
+function resumeReports(stdout: RecordingWriteStream): string[] {
+  const reports = stdout.text().matchAll(/\x1b\]7577;(pid=(\d+):time=(\d+):(.*?)):mac=([0-9a-f]{64})\x1b\\/g)
+  return [...reports].map(([, body, pid, time, fields, mac]) => {
+    expect(mac).toBe(createHash("sha256").update(`${body}:${token}`).digest("hex"))
+    expect(Number(pid)).toBe(process.pid)
+    expect(Math.abs(Number(time) - Date.now() / 1000)).toBeLessThan(60)
+    return fields!
+  })
+}
+
+describe("renderer program resume", () => {
+  test("reports when the terminal becomes active and after resume, until cleared", async () => {
+    // Native code takes only a cwd that is absolute on its platform.
+    const [cwd, cwdBase64] =
+      process.platform === "win32" ? ["C:\\Users\\me", "QzpcVXNlcnNcbWU="] : ["/home/me", "L2hvbWUvbWU="]
+    const { renderer, stdout } = await setup((renderer) => {
+      setToken(renderer)
+      // The terminal is not active yet: the report is kept and goes out at setup.
+      expect(renderer.setProgramResume({ argv: ["nvim", "-S", "世界"], cwd })).toBe(false)
+    })
+    await renderer.suspend()
+    await renderer.resume()
+    expect(renderer.clearProgramResume()).toBe(true)
+    await renderer.suspend()
+    await renderer.resume()
+    await renderer.nativeScene.driver.idle()
+    const report = `argv=bnZpbQ==,LVM=,5LiW55WM:cwd=${cwdBase64}`
+    expect(resumeReports(stdout)).toEqual([report, report, "clear=1"])
+    expect(stdout.text()).not.toContain(token)
+    expect(inspect(renderer)).not.toContain(token)
+    // A destroy listener also runs on SIGHUP and SIGTERM, where the record must stay.
+    renderer.destroy()
+    expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(false)
+    expect(renderer.clearProgramResume()).toBe(false)
+  })
+
+  test("clears the record before an invalid report throws", async () => {
+    const { renderer, stdout } = await setup(setToken)
+    expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(true)
+    expect(() => renderer.setProgramResume({ argv: ["./run.sh"] })).toThrow(NativeError)
+    expect(() => renderer.setProgramResume({ argv: "nvim" } as never)).toThrow(TypeError)
+    // The kept report is forgotten too: resume sends nothing.
+    await renderer.suspend()
+    await renderer.resume()
+    await renderer.nativeScene.driver.idle()
+    expect(resumeReports(stdout)).toEqual(["argv=bnZpbQ==", "clear=1", "clear=1"])
+  })
+
+  test("takes the token only for process.stdout", async () => {
+    const saved = process.env.OSC7577_TOKEN
+    process.env.OSC7577_TOKEN = token
+    const { renderer, stdout } = await setup().finally(() => {
+      if (saved === undefined) delete process.env.OSC7577_TOKEN
+      else process.env.OSC7577_TOKEN = saved
+    })
+    renderer.setProgramResumeToken(token)
+    expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(false)
+    expect(renderer.clearProgramResume()).toBe(false)
+    await renderer.nativeScene.driver.idle()
+    expect(stdout.text()).not.toContain("\x1b]7577;")
+    // Over process.stdout, setProgramResumeToken takes the token, and an empty one keeps it.
+    const owner = renderer as unknown as { _usesProcessStdout: boolean }
+    owner._usesProcessStdout = true
+    renderer.setProgramResumeToken(token)
+    renderer.setProgramResumeToken("")
+    owner._usesProcessStdout = false
+    expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(true)
+    await renderer.nativeScene.driver.idle()
+    expect(resumeReports(stdout)).toEqual(["argv=bnZpbQ=="])
+  })
+})
 
 describe("renderer program status", () => {
   test("writes OSC 7501 reports in call order", async () => {
@@ -58,7 +143,7 @@ describe("renderer program status", () => {
   })
 
   test("rejects invalid reports without output", async () => {
-    const { renderer, stdout } = await setup()
+    const { renderer, stdout } = await setup(setToken)
     stdout.clear()
     const invalid: Array<[unknown, ErrorConstructor | typeof NativeError]> = [
       [{ state: "busy" }, TypeError],
@@ -81,6 +166,8 @@ describe("renderer program status", () => {
     // A failed session refuses, also before the renderer reacts to the failure.
     stdout.emit("error", new Error("terminal gone"))
     expect(renderer.setProgramStatus({ state: "done" })).toBe(false)
+    expect(renderer.setProgramResume({ argv: ["nvim"] })).toBe(false)
+    expect(renderer.clearProgramResume()).toBe(false)
   })
 
   test("returns false when the report cannot be queued", async () => {

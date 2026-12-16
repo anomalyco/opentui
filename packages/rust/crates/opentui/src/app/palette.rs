@@ -4,7 +4,7 @@
 use super::{App, Cx, TimerId};
 use crate::input::OscColor;
 use crate::native::Control;
-use crate::term::TerminalPalette;
+use crate::term::{DEFAULT_COLORS_QUERY, TerminalPalette, palette_query};
 use std::time::Duration;
 
 /// How long a refresh waits for the terminal's answers before it reports what came.
@@ -23,7 +23,8 @@ impl App {
     /// and its default and cursor colors again, such as after [`Self::on_color_scheme`]. When every color has come,
     /// or after a second with at least one, [`Self::palette`] returns the new colors and the [`Self::on_palette`]
     /// handlers run. One refresh runs at a time; a call while one runs starts another after it. Does nothing when
-    /// `palette_size` is 0.
+    /// `palette_size` is 0. Until the terminal reports a default color, a refresh asks only for those and asks for the
+    /// rest once one comes; a terminal that never reports one gets no palette query, as with [`Self::new`].
     pub fn refresh_palette(&self) {
         let size = self.0.options.palette_size.min(256);
         if size == 0 {
@@ -33,13 +34,11 @@ impl App {
             refresh.again = true;
             return;
         }
-        if self.0.terminal_active.get() {
-            let mut request: Vec<u8> =
-                (0..size).flat_map(|index| format!("\x1b]4;{index};?\x07").into_bytes()).collect();
-            request.extend_from_slice(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
-            // A terminal that refuses the query answers nothing, and the wait ends the refresh.
-            let _ = self.0.session.control(Control::PaletteQuery(&request));
+        let mut request = DEFAULT_COLORS_QUERY.to_vec();
+        if self.0.default_colors.get() {
+            request.extend(palette_query(size));
         }
+        self.ask_palette(&request);
         let timer = self.set_timeout(REFRESH_WAIT, |cx| cx.app().finish_palette_refresh());
         let palette = TerminalPalette { colors: vec![None; usize::from(size)], ..TerminalPalette::default() };
         *self.0.palette_refresh.borrow_mut() = Some(Refresh { palette, timer, again: false });
@@ -58,6 +57,8 @@ impl App {
 
     /// Records a color the terminal reported, for the refresh waiting for it.
     pub(super) fn palette_color(&self, color: OscColor) {
+        let first_default =
+            matches!(color, OscColor::Foreground(_) | OscColor::Background(_)) && !self.0.default_colors.replace(true);
         let complete = {
             let mut refresh = self.0.palette_refresh.borrow_mut();
             let Some(refresh) = refresh.as_mut() else { return };
@@ -79,6 +80,19 @@ impl App {
         };
         if complete {
             self.finish_palette_refresh();
+        } else if first_default {
+            // The refresh asked only for the default colors.
+            self.ask_palette(&palette_query(self.0.options.palette_size.min(256)));
+        }
+    }
+
+    fn ask_palette(&self, request: &[u8]) {
+        if self.0.terminal_active.get() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a terminal that refuses the query answers nothing, and the wait ends the refresh"
+            )]
+            let _ = self.0.session.control(Control::PaletteQuery(request));
         }
     }
 
@@ -105,6 +119,6 @@ impl App {
         let known: Vec<_> = palette.colors.iter().map_while(|color| *color).collect();
         let epoch = self.0.palette_epoch.get() + 1;
         self.0.palette_epoch.set(epoch);
-        let _ = self.0.session.set_palette_state(&known, palette.foreground, palette.background, epoch);
+        self.report(self.0.session.set_palette_state(&known, palette.foreground, palette.background, epoch));
     }
 }

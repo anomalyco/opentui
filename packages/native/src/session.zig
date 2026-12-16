@@ -12,6 +12,7 @@ const stdout_writer = @import("stdout-writer.zig");
 const utf8 = @import("utf8.zig");
 const Context = @import("context.zig").Context;
 const api = @import("context_abi_c");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 test {
     _ = @import("tests/session-split_test.zig");
@@ -199,6 +200,21 @@ pub const ProgramStatus = struct {
     message: []const u8 = "",
 };
 
+/// One OSC 7577 Program Resume Protocol report: the command that brings the
+/// program back after the terminal restarts, or clear. The token keys the mac
+/// and is never written.
+pub const ProgramResume = struct {
+    token: []const u8,
+    pid: u32,
+    /// Seconds since the Unix epoch.
+    time: u64,
+    /// Empty with clear. Elements are UTF-8 text.
+    argv: []const []const u8 = &.{},
+    /// An absolute path; empty omits it.
+    cwd: []const u8 = "",
+    clear: bool = false,
+};
+
 /// Complete read-only OSC palette queries, optionally wrapped for tmux.
 pub const PaletteQuery = struct {
     bytes: []const u8,
@@ -228,6 +244,8 @@ pub const Control = union(enum) {
     cursor: CursorOptions,
     /// Validated against the protocol limits below; never multiplexer-wrapped.
     program_status: ProgramStatus,
+    /// Validated against OSC 7577 rev 0.6 and its limits; never multiplexer-wrapped.
+    program_resume: ProgramResume,
 };
 
 pub const InputFeed = struct {
@@ -255,6 +273,9 @@ pub const program_status_message_bytes_max: u32 = 2048;
 pub const program_status_bytes_max: u32 = "\x1b]7501;state=blocked:id=:kind=permission:progress=100:app=:title=:msg=\x1b\\".len +
     program_status_id_bytes_max + program_status_app_bytes_max + std.base64.standard.Encoder.calcSize(program_status_title_bytes_max) +
     std.base64.standard.Encoder.calcSize(program_status_message_bytes_max);
+/// OSC 7577's limits every terminal accepts: the whole sequence and the argv elements.
+pub const program_resume_bytes_max: u32 = 2048;
+pub const program_resume_argv_max: u32 = 64;
 pub const cursor_settle_ns: u64 = 10 * std.time.ns_per_ms;
 pub const split_snapshots_max: u32 = api.OT_SPLIT_SNAPSHOTS_MAX;
 
@@ -317,6 +338,8 @@ const Lifecycle = struct {
 
 pub const State = enum { open, closing, closed, failed, cancelled };
 
+pub const Switch = struct { alt_screen: bool, use_alternate: bool, kitty_keyboard: bool, end: u64 };
+
 pub const RenderStatus = enum {
     /// This frame has completed presentation.
     presented,
@@ -361,9 +384,10 @@ pub const Session = struct {
     last_request_id: u64 = 0,
     /// Successful ticket bytes, not retained span charges or discarded output.
     completed_bytes: u64 = 0,
-    /// The screen and Kitty keyboard as the terminal has them while a packet that may switch them is queued, up
-    /// to `end`. The model counts a switch once it is queued, so a late close that drops it restores these.
-    wire: struct { alt_screen: bool = false, use_alternate: bool = false, kitty_keyboard: bool = false, end: u64 = 0 } = .{},
+    /// For each undelivered packet that may switch the screen or Kitty keyboard, oldest first: the state before it
+    /// and where it ends. The model counts a switch once it is queued, so a late close goes back to the state before
+    /// the first packet it drops. Each entry ends a different span awaiting completion, so span_capacity bounds them.
+    switches: std.ArrayList(Switch),
     frame_end_offset: ?u64 = null,
     lifecycle: Lifecycle = .{},
     // Pump and Kitty polling share one accepted host clock.
@@ -389,6 +413,9 @@ pub const Session = struct {
     pub fn write(self: *Session, bytes: []const u8) Error!void {
         try self.checkWriting();
         try self.output.writeAtomic(bytes);
+        // kitty and Ghostty free the images a screen clear leaves without a placement.
+        const clears = std.mem.find(u8, bytes, "\x1b[2J") != null or std.mem.find(u8, bytes, "\x1b[3J") != null;
+        if (clears) if (self.renderer) |value| value.loseKittyImages();
     }
 
     fn checkWriting(self: *const Session) Error!void {
@@ -600,10 +627,16 @@ pub const Session = struct {
         var candidate = value.terminal;
         var bytes: [control_packet_bytes_max]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&bytes);
+        var packet: std.Io.Writer.Allocating = .init(value.allocator);
+        defer packet.deinit();
         switch (self.lifecycle.phase) {
             .uninitialized, .suspended => {},
             .active => {
                 if (value.useAlternateScreen != alternate) {
+                    // Each screen keeps its own Kitty images, and later deletes reach only the new one.
+                    for (0..value.currentImages.items.len) |index| {
+                        value.writeShutdownImage(&packet.writer, index) catch return error.OutOfMemory;
+                    }
                     const keyboard_flags = candidate.state.kitty_keyboard_flags;
                     const keyboard_enabled = candidate.state.kitty_keyboard;
                     try candidate.setKittyKeyboard(&writer, false, 0);
@@ -615,7 +648,8 @@ pub const Session = struct {
         }
         if (trailing_output.len > bytes.len - writer.buffered().len) return error.InvalidOptions;
         try writer.writeAll(trailing_output);
-        try value.resizeWithOutput(width, height, writer.buffered());
+        packet.writer.writeAll(writer.buffered()) catch return error.OutOfMemory;
+        try value.resizeWithOutput(width, height, packet.written());
         self.queueSwitch(value);
         candidate.state.cursor = value.terminal.state.cursor;
         value.terminal.state = candidate.state;
@@ -633,9 +667,18 @@ pub const Session = struct {
         const value = self.renderer orelse return error.RendererNotAttached;
         const source = parent.renderer orelse return error.RendererNotAttached;
         value.terminal.caps = source.terminal.caps;
+        value.terminal.term_info = source.terminal.term_info;
         value.terminal.image_protocol = source.terminal.image_protocol;
         value.image_resolution = source.image_resolution;
+        self.syncWidthMethod(value);
+    }
+
+    /// When the terminal's width method changes, the text the scene shows follows it.
+    fn syncWidthMethod(self: *Session, value: *renderer.CliRenderer) void {
+        const before = value.getNextBuffer().width_method;
         value.syncWidthMethod();
+        const after = value.getNextBuffer().width_method;
+        if (after != before) if (self.scene) |owned| Context.followWidthMethod(owned, after);
     }
 
     pub fn checkFrameIdle(self: *const Session) Error!void {
@@ -766,6 +809,7 @@ pub const Session = struct {
             },
             .palette_query => |query| try validatePaletteQuery(query.bytes),
             .program_status => |status| try validateProgramStatus(status),
+            .program_resume => |report| try validateProgramResume(report),
             else => {},
         }
         switch (self.lifecycle.phase) {
@@ -806,6 +850,45 @@ pub const Session = struct {
         if (status.app.len != 0) try validateProgramStatusName(status.app, program_status_app_bytes_max);
         try validateText(status.title, program_status_title_bytes_max);
         try validateText(status.message, program_status_message_bytes_max);
+    }
+
+    /// Rejects every report a terminal ignores and any past the limits every
+    /// terminal accepts. The token's shape is the terminal's to check.
+    fn validateProgramResume(report: ProgramResume) Error!void {
+        if (report.token.len == 0 or report.pid == 0 or report.time == 0) return error.InvalidOptions;
+        if (report.clear != (report.argv.len == 0) or report.argv.len > program_resume_argv_max) return error.InvalidOptions;
+        if (report.clear and report.cwd.len != 0) return error.InvalidOptions;
+        for (report.argv) |element| try validateText(element, program_resume_bytes_max);
+        if (report.argv.len != 0) {
+            const command = report.argv[0];
+            const bare = std.mem.findAny(u8, command, "/\\") == null and !(command.len >= 2 and command[1] == ':');
+            if (command.len == 0 or command[0] == '-' or !(bare or isAbsolutePath(command))) return error.InvalidOptions;
+        }
+        if (report.cwd.len != 0) {
+            try validateText(report.cwd, program_resume_bytes_max);
+            if (!isAbsolutePath(report.cwd)) return error.InvalidOptions;
+        }
+        if (programResumeLength(report) > program_resume_bytes_max) return error.InvalidOptions;
+    }
+
+    /// A leading `/`; on Windows `X:\`, `X:/` or `\\server\share`.
+    fn isAbsolutePath(path: []const u8) bool {
+        if (builtin.os.tag != .windows) return std.mem.startsWith(u8, path, "/");
+        if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') return path[2] == '\\' or path[2] == '/';
+        if (!std.mem.startsWith(u8, path, "\\\\")) return false;
+        const server = std.mem.findScalar(u8, path[2..], '\\') orelse return false;
+        return server != 0 and path.len > 2 + server + 1;
+    }
+
+    /// The whole sequence writeProgramResume writes.
+    fn programResumeLength(report: ProgramResume) usize {
+        const Encoder = std.base64.standard.Encoder;
+        var length = "\x1b]7577;pid=:time=:mac=\x1b\\".len + 2 * Sha256.digest_length + std.fmt.count("{d}{d}", .{ report.pid, report.time });
+        if (report.clear) return length + ":clear=1".len;
+        length += ":argv=".len + report.argv.len - 1;
+        for (report.argv) |element| length += Encoder.calcSize(element.len);
+        if (report.cwd.len != 0) length += ":cwd=".len + Encoder.calcSize(report.cwd.len);
+        return length;
     }
 
     fn validateProgramStatusName(name: []const u8, bytes_max: u32) Error!void {
@@ -1148,17 +1231,23 @@ pub const Session = struct {
         // Releases are not reported while mouse reporting is off (issue 426).
         if (progress.mouse != self.lifecycle.mouse) self.input.buttons_held = 0;
         self.lifecycle = progress;
-        value.syncWidthMethod();
+        self.syncWidthMethod(value);
         if (command != null and command.? == .capability_response and repaint) value.invalidateTerminalState();
     }
 
     /// A packet that may switch the screen or Kitty keyboard was queued; the model has not taken it yet.
     fn queueSwitch(self: *Session, value: *const renderer.CliRenderer) void {
-        if (self.completed_bytes >= self.wire.end) {
-            const state = value.terminal.state;
-            self.wire = .{ .alt_screen = state.alt_screen, .use_alternate = value.useAlternateScreen, .kitty_keyboard = state.kitty_keyboard };
-        }
-        self.wire.end = self.output.getStats().bytes_written;
+        // A late close drops output once; completed bytes no longer count the dropped ones.
+        if (self.lifecycle.dropped) return;
+        var delivered: usize = 0;
+        while (delivered < self.switches.items.len and self.switches.items[delivered].end <= self.completed_bytes) delivered += 1;
+        self.switches.replaceRangeAssumeCapacity(0, delivered, &.{});
+        const end = self.output.getStats().bytes_written;
+        // A packet without bytes ends with the output before it and reaches the terminal with it.
+        const items = self.switches.items;
+        if (end <= self.completed_bytes or (items.len != 0 and items[items.len - 1].end == end)) return;
+        const state = value.terminal.state;
+        self.switches.appendAssumeCapacity(.{ .alt_screen = state.alt_screen, .use_alternate = value.useAlternateScreen, .kitty_keyboard = state.kitty_keyboard, .end = end });
     }
 
     fn writeControlPacket(command: Control, candidate: *terminal.Terminal, progress: *Lifecycle, writer: *std.Io.Writer) !void {
@@ -1204,7 +1293,28 @@ pub const Session = struct {
             .reset_background => try writer.writeAll(ansi.ANSI.resetTerminalBgColor),
             .cursor, .end_reply_sentinel => unreachable,
             .program_status => |status| writeProgramStatus(writer, status),
+            .program_resume => |report| writeProgramResume(writer, report),
         }
+    }
+
+    /// Validation bounds the report within the empty packet, so writing cannot fail.
+    fn writeProgramResume(writer: *std.Io.Writer, report: ProgramResume) void {
+        comptime std.debug.assert(program_resume_bytes_max <= control_packet_bytes_max);
+        var out: std.ArrayList(u8) = .initBuffer(writer.unusedCapacitySlice()[0..program_resume_bytes_max]);
+        out.appendSliceAssumeCapacity("\x1b]7577;");
+        const body = out.items.len;
+        out.printAssumeCapacity("pid={d}:time={d}", .{ report.pid, report.time });
+        if (report.clear) out.appendSliceAssumeCapacity(":clear=1");
+        for (report.argv, 0..) |element, index| out.printAssumeCapacity("{s}{b64}", .{ if (index == 0) ":argv=" else ",", element });
+        if (report.cwd.len != 0) out.printAssumeCapacity(":cwd={b64}", .{report.cwd});
+        // The spec's mac: SHA-256 of the body, one colon, then the token (not an HMAC).
+        var hash: Sha256 = .init(.{});
+        hash.update(out.items[body..]);
+        hash.update(":");
+        hash.update(report.token);
+        out.printAssumeCapacity(":mac={s}\x1b\\", .{&std.fmt.bytesToHex(hash.finalResult(), .lower)});
+        std.debug.assert(out.items.len == programResumeLength(report));
+        writer.advance(out.items.len);
     }
 
     /// Validation bounds the report, and the bound fits the empty packet, so writing cannot fail.
@@ -1578,10 +1688,12 @@ pub const Session = struct {
             self.lifecycle.dropped = true;
             if (self.renderer) |value| {
                 const state = &value.terminal.state;
-                if (self.completed_bytes + kept < self.wire.end) {
-                    state.alt_screen = self.wire.alt_screen;
-                    state.kitty_keyboard = self.wire.kitty_keyboard;
-                    value.useAlternateScreen = self.wire.use_alternate;
+                for (self.switches.items) |wire| {
+                    if (wire.end <= self.completed_bytes + kept) continue;
+                    state.alt_screen = wire.alt_screen;
+                    state.kitty_keyboard = wire.kitty_keyboard;
+                    value.useAlternateScreen = wire.use_alternate;
+                    break;
                 }
                 state.modify_other_keys = true;
                 state.bracketed_paste = true;

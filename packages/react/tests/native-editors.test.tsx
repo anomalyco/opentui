@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "bun:test"
-import { BoxRenderable, InputRenderable, TextareaRenderable } from "@opentui/core"
+import { BoxRenderable, InputRenderable, LineNumberRenderable, TextareaRenderable } from "@opentui/core"
 import { ManualClock } from "@opentui/core/testing"
 import { act, createRef, useState } from "react"
 import { testRender } from "../src/test-utils.js"
@@ -54,6 +54,26 @@ it("preserves editor state through keyed moves and destroys only removed editors
   await setup.renderer.closed
   expect(inputRef.current).toBeNull()
   expect(input.isDestroyed).toBe(true)
+})
+
+it("keeps a line-number attached to whichever target React renders", async () => {
+  const lines = createRef<LineNumberRenderable>()
+  const target = createRef<TextareaRenderable>()
+  let show!: (key: string | null) => void
+  function App() {
+    const [key, setKey] = useState<string | null>("one")
+    show = setKey
+    return <line-number ref={lines}>{key && <textarea key={key} ref={target} initialValue={key} />}</line-number>
+  }
+  setup = await testRender(<App />, { width: 16, height: 3 })
+  // Every swap and unmount, from every state, leaves only the current target attached.
+  for (const from of ["one", "two", null]) {
+    for (const to of ["one", "two", null]) {
+      act(() => show(from))
+      act(() => show(to))
+      expect(lines.current!.getChildren().at(-1) ?? null).toBe(target.current)
+    }
+  }
 })
 
 it("replaces controlled Input handlers without duplicates and respects cancelled JSX events", async () => {

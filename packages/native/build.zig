@@ -423,7 +423,9 @@ fn addVideoDependencies(b: *std.Build, module: *std.Build.Module, target: std.Bu
     var lines = std.mem.tokenizeAny(u8, objects, "\r\n");
     while (lines.next()) |object| module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, object }) });
     switch (target.result.os.tag) {
-        .windows => module.linkSystemLibrary("bcrypt", .{}),
+        // A system import library: pkg-config has nothing for it, and on CI's Windows runners Strawberry Perl's
+        // pkg-config.BAT fails and fails the compile step.
+        .windows => module.linkSystemLibrary("bcrypt", .{ .use_pkg_config = .no }),
         .macos => {
             module.linkFramework("VideoToolbox", .{});
             module.linkFramework("CoreMedia", .{});
@@ -449,6 +451,10 @@ fn addNativeAudioDependencies(
         .macos => addMacOSSystemLibraries(b, module, macos_sdk_path.?),
         .linux => {
             module.linkSystemLibrary("dl", .{});
+            module.linkSystemLibrary("pthread", .{});
+            module.linkSystemLibrary("m", .{});
+        },
+        .freebsd => {
             module.linkSystemLibrary("pthread", .{});
             module.linkSystemLibrary("m", .{});
         },
@@ -483,6 +489,7 @@ fn ghosttyVtAvailable(target: std.Build.ResolvedTarget) bool {
         .linux => target.result.abi.isMusl() or target.result.abi == .gnu,
         .macos => true,
         .windows => target.result.abi == .gnu,
+        .freebsd => true,
         else => false,
     };
 }
@@ -533,6 +540,9 @@ fn addTestFixtures(b: *std.Build, module: *std.Build.Module) void {
     });
     module.addAnonymousImport("markdown_conformance", .{
         .root_source_file = b.path("../core/src/renderables/markdown.conformance.json"),
+    });
+    module.addAnonymousImport("sibling_paint_order", .{
+        .root_source_file = b.path("../core/src/tests/fixtures/sibling-paint-order.json"),
     });
 }
 
@@ -885,8 +895,9 @@ fn buildNativeTarget(
         }
     }
 
-    std.debug.print("No matching supported target for native platform ({s}-{s})\n", .{ native_arch, native_os });
-    return error.UnsupportedNativeTarget;
+    // A host without a published package, such as FreeBSD, builds as a custom target named after it.
+    const host = try std.fmt.allocPrint(b.allocator, "{s}-{s}", .{ native_arch, native_os });
+    try buildSingleTarget(b, host, optimize, build_options, macos_sdk_path);
 }
 
 fn buildSingleTarget(
@@ -937,15 +948,19 @@ fn buildTarget(
     const build_step_name = try std.fmt.allocPrint(b.allocator, "build-{s}", .{output_name});
     const build_step = b.step(build_step_name, try std.fmt.allocPrint(b.allocator, "Build for {s}", .{description}));
     for (createLibraries(b, target, optimize, build_options, macos_sdk_path)) |lib| {
-        if (lib.isStaticLibrary() and target.result.os.tag == .linux) {
-            // Linux has no system libc++ to count on, so the archive carries Zig's. The shared library installs the
-            // header.
-            const run = b.addRunArtifact(bundleLibcxxTool(b));
+        const windows = target.result.os.tag == .windows;
+        if (lib.isStaticLibrary() and (windows or target.result.os.tag == .linux)) {
+            // Linux has no system libc++ to count on, so the archive carries Zig's. MSVC has none of MinGW's
+            // runtime, so the Windows archive carries what of it MSVC lacks. The shared library installs the header.
+            const run = b.addRunArtifact(bundleTool(b, windows));
             run.addArgs(&.{ b.graph.zig_exe, zig_target, @tagName(optimize) });
             run.addFileArg(b.addWriteFiles().add("probe.cpp", "int opentui_probe;\n"));
+            if (windows) run.addFileArg(b.path("src/windows-msvc-shim.c"));
+            if (windows) run.addDirectoryArg(std.Build.LazyPath.zig_lib.path(b, "libc/mingw/lib-common"));
             run.addArtifactArg(lib);
-            const archive = run.addOutputFileArg("libopentui.a");
-            const install_archive = b.addInstallFileWithDir(archive, .{ .custom = install_path }, "libopentui.a");
+            const name = if (windows) "opentui-static.lib" else "libopentui.a";
+            const archive = run.addOutputFileArg(name);
+            const install_archive = b.addInstallFileWithDir(archive, .{ .custom = install_path }, name);
             build_step.dependOn(&install_archive.step);
             b.getInstallStep().dependOn(&install_archive.step);
             continue;
@@ -967,17 +982,20 @@ fn buildTarget(
     }
 }
 
-var bundle_libcxx_tool: ?*std.Build.Step.Compile = null;
+var bundle_tools: [2]?*std.Build.Step.Compile = .{ null, null };
 
-fn bundleLibcxxTool(b: *std.Build) *std.Build.Step.Compile {
-    if (bundle_libcxx_tool == null) bundle_libcxx_tool = b.addExecutable(.{
-        .name = "bundle-libcxx",
+/// scripts/bundle-windows-runtime.zig, or scripts/bundle-libcxx.zig for Linux.
+fn bundleTool(b: *std.Build, windows: bool) *std.Build.Step.Compile {
+    const tool = &bundle_tools[@intFromBool(windows)];
+    const name = if (windows) "bundle-windows-runtime" else "bundle-libcxx";
+    if (tool.* == null) tool.* = b.addExecutable(.{
+        .name = name,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("scripts/bundle-libcxx.zig"),
+            .root_source_file = b.path(b.fmt("scripts/{s}.zig", .{name})),
             .target = b.graph.host,
         }),
     });
-    return bundle_libcxx_tool.?;
+    return tool.*.?;
 }
 
 fn createLibraries(

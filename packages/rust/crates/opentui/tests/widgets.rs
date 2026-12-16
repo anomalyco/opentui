@@ -204,6 +204,101 @@ fn clear_detaches_every_child_and_their_focus() {
 }
 
 #[test]
+fn fragments_place_their_children_in_the_parent() {
+    // The root holds the rows `p` and `q`; `f`, `g` and `e` are fragments, and each text shows its own letter. Rows
+    // read top to bottom, joined by `/`.
+    struct Tree {
+        app: TestApp,
+        p: View,
+        q: View,
+        f: Fragment,
+        g: Fragment,
+        e: Fragment,
+        t: Vec<Text>,
+    }
+    type Change = fn(&Tree);
+    let cases: [(&str, Change, &str); 16] = [
+        ("children added before it is attached", |t| drop(t.p.add(&t.f.child(&t.t[1]).child(&t.t[2]))), "bc"),
+        ("children added and inserted after", |t| drop(t.f.add(&t.t[5]).insert(0, &t.t[4])), "axbcyd"),
+        ("inserted between siblings", |t| drop(t.p.insert(1, &t.g.child(&t.t[4]))), "axbcd"),
+        ("a sibling inserted after it", |t| drop(t.p.insert(2, &t.t[4])), "abcxd"),
+        ("moved forward in its parent", |t| drop(t.p.insert(2, &t.f)), "adbc"),
+        ("moved back in its parent", |t| drop(t.p.insert(0, &t.f)), "bcad"),
+        ("moved to another parent", |t| drop(t.q.add(&t.f)), "ad/bc"),
+        (
+            "detached and added again",
+            |t| (t.f.detach(), assert_eq!(rows(&t.app)[0], "ad"), drop(t.p.add(&t.f))).2,
+            "adbc",
+        ),
+        ("cleared and filled again", |t| (t.f.clear(), t.app.render(), drop(t.f.add(&t.t[4]))).2, "axd"),
+        ("a child moved out to its parent", |t| drop(t.p.add(&t.t[1])), "acdb"),
+        ("a sibling moved in", |t| drop(t.f.insert(1, &t.t[0])), "bacd"),
+        ("a child taken by a detached fragment", |t| drop(t.g.add(&t.t[2])), "abd"),
+        ("hidden, which does nothing", |t| drop(t.f.visible(false)), "abcd"),
+        ("the root's child", |t| drop(t.app.root().insert(0, &t.g.child(&t.t[4]))), "x/abcd"),
+        // `f` holds `b`, `e` (empty, then `x`), `g` and `c`; then `e` moves into `g`, within the same host.
+        (
+            "nested",
+            |t| {
+                t.f.insert(1, &t.e).insert(2, &t.g.child(&t.t[5]));
+                t.app.render();
+                t.e.add(&t.t[4]);
+                t.g.insert(0, &t.e);
+            },
+            "abxycd",
+        ),
+        // As for a widget with a node, the app reports the refused move.
+        (
+            "moved into its own child, refused",
+            |t| (t.g.add(&t.f.child(&t.g)), assert!(t.app.try_render().is_err())).1,
+            "abcd",
+        ),
+    ];
+    for (name, change, expected) in cases {
+        let app = TestApp::new(8, 3);
+        let (p, q) = (View::new(&app).row().height(1), View::new(&app).row().height(1));
+        app.root().add(&p).add(&q);
+        let t: Vec<_> = "abcdxy".chars().map(|letter| Text::new(&app, letter.to_string())).collect();
+        let (f, g, e) = (Fragment::new(&app), Fragment::new(&app), Fragment::new(&app));
+        // Every case but the first starts from `a`, `f` with `b` and `c`, and `d` in `p`.
+        if name != cases[0].0 {
+            p.add(&t[0]).add(&f.child(&t[1]).child(&t[2])).add(&t[3]);
+            app.render();
+        }
+        let tree = Tree { app, p, q, f, g, e, t };
+        change(&tree);
+        assert_eq!(rows(&tree.app).join("/").trim_end_matches('/'), expected, "{name}");
+        // Hit tests find each text where it shows, never a fragment, and the text counts as shown.
+        for (y, row) in expected.split('/').enumerate() {
+            for (x, letter) in row.chars().enumerate() {
+                let text = &tree.t["abcdxy".find(letter).unwrap()];
+                assert_eq!(tree.app.widget_at(x as u16, y as u16).map(|hit| hit.id()), Some(text.id()), "{name}");
+                assert!(text.is_shown(), "{name}: {letter}");
+            }
+        }
+    }
+    // A widget with a node detaches without a list of the nodes it holds.
+    let app = TestApp::new(4, 1);
+    let text = Text::new(&app, "a");
+    app.root().add(&text);
+    app.render();
+    let before = allocations::count();
+    text.detach();
+    assert_eq!(allocations::count() - before, 0, "a detach allocated");
+    // A detached fragment that drops releases its children.
+    let app = TestApp::new(4, 1);
+    let child = Text::new(&app, "b");
+    let (released, fragment) = (child.downgrade(), Fragment::new(&app).child(&child));
+    app.root().add(&fragment);
+    app.render();
+    drop(child);
+    fragment.detach();
+    assert!(released.upgrade().is_some());
+    drop(fragment);
+    assert!(released.upgrade().is_none());
+}
+
+#[test]
 fn column_and_row_gaps_space_one_axis() {
     let app = TestApp::new(9, 3);
     let row = View::new(&app).row().flex_wrap(Wrap::Wrap).column_gap(1);
@@ -214,6 +309,26 @@ fn column_and_row_gaps_space_one_axis() {
     assert_eq!(rows(&app), ["ab cd ef", "gh", ""]);
     row.row_gap(1);
     assert_eq!(rows(&app), ["ab cd ef", "", "gh"]);
+}
+
+#[test]
+fn box_sizing_aspect_ratio_and_percentage_basis_size_views() {
+    let app = TestApp::new(20, 14);
+    let child = View::new(&app).height(1).basis(Length::percent(50.0));
+    let row = View::new(&app).row().width(10).min_height(3).padding(1).box_sizing(BoxSizing::ContentBox).child(&child);
+    let ratio = View::new(&app).width(12).aspect_ratio(1.5);
+    app.root().add(&row).add(&ratio);
+    let read = || {
+        app.render();
+        (row.rect().width, row.rect().height, child.rect().width, ratio.rect().height)
+    };
+    // Content-box adds the padding to the width and the minimum height; the basis is half the inner width.
+    assert_eq!(read(), (12.0, 5.0, 5.0, 8.0));
+    row.box_sizing(BoxSizing::BorderBox);
+    child.basis(Length::percent(25.0));
+    ratio.aspect_ratio(f32::NAN);
+    // An empty view is one row high, as without a ratio.
+    assert_eq!(read(), (10.0, 3.0, 2.0, 1.0));
 }
 
 // As in Core, a list lays out its rows as a column with `overflow: scroll` does: a row direction does not apply, and a
@@ -459,6 +574,11 @@ fn text_selects_with_the_mouse() {
     assert_eq!(app.selected_text().as_deref(), Some("me"));
     let capture = app.render();
     assert_eq!(capture.cell(7, 0).unwrap().bg, app.theme().selection_bg);
+    // A theme change recolors the current selection.
+    let light = opentui::theme::Theme::light();
+    app.set_theme(light);
+    let cell = app.render().cell(7, 0).map(|cell| (cell.bg, cell.fg));
+    assert_eq!(cell, Some((light.selection_bg, light.selection_fg)));
 }
 
 fn menu(app: &TestApp) -> Select {
@@ -601,6 +721,18 @@ fn scroll_boxes_clip_scroll_and_show_scrollbars() {
     assert_eq!(scroll.scroll_position(), (0.0, 0.0));
     app.scroll(2, 1, false);
     assert_eq!(scroll.scroll_position(), (0.0, 0.0));
+    // A first child's top margin scrolls with it at every height, and scrolled to the end nothing leaks out of the box.
+    for (height, margin) in (1..5).flat_map(|height| (0..5).map(move |margin| (height, margin))) {
+        let app = TestApp::new(12, 6);
+        let scroll = ScrollBox::new(&app).height(height).shrink(0.0).margin_edge(Edge::Top, 1);
+        scroll.add(&View::new(&app).margin_edge(Edge::Top, margin).shrink(0.0).child(&Text::new(&app, "a\nb\nc")));
+        app.root().add(&scroll);
+        app.render();
+        scroll.scroll_to_bottom();
+        let lines = rows(&app);
+        let seen = (scroll.content_view().rect().height, lines[0].clone() + &lines[height as usize + 1]);
+        assert_eq!(seen, (height.max(margin + 3) as f32, String::new()), "height {height}, margin {margin}");
+    }
 }
 
 #[test]
@@ -743,42 +875,31 @@ fn scroll_into_view_reveals_children() {
 }
 
 #[test]
-fn scroll_moves_before_a_frame_add_up_and_clamp_once() {
-    // 10 lines in 4 rows scroll from 0 to 6. `F` renders a frame; a number scrolls by it; a key presses it.
-    let cases: &[(&str, &[&str], f64)] = &[
-        ("moves add up within the range", &["2", "3"], 5.0),
-        ("moves past the start add up", &["-5", "3"], 0.0),
-        ("a move back past the start", &["-5", "6"], 1.0),
-        ("a frame ends the sum at the start", &["-5", "F", "3"], 3.0),
-        ("moves past the end stop at it", &["5", "5", "-3"], 3.0),
-        ("a frame at the end", &["5", "5", "F", "-3"], 3.0),
-        ("a frame between moves within the range", &["2", "F", "3"], 5.0),
-        ("keys add up as moves do", &["home", "down"], 0.0),
-        ("a frame ends the sum of keys", &["home", "F", "down"], 1.0),
-        ("end then a key back", &["end", "up"], 5.0),
-        ("a wheel step ends the sum", &["-5", "wheel", "1"], 2.0),
-        ("a zero move keeps the sum", &["-5", "0", "3"], 0.0),
-    ];
-    for &(name, steps, expected) in cases {
+fn scroll_moves_before_a_frame_land_where_moves_a_frame_apart_do() {
+    // 10 lines in 4 rows scroll from 0 to 6. A number scrolls by it; a key presses it.
+    let steps = ["-5", "-1", "0", "3", "5", "home", "end", "up", "down", "wheel"];
+    let position = |moves: [&str; 3], frames: bool| {
         let app = TestApp::new(20, 4);
         let scroll = scroll_box_with_lines(&app, 10).scrollbars(false);
         scroll.focus();
         app.render();
-        for step in steps {
-            match *step {
-                "F" => {
-                    app.render();
-                }
+        for step in moves {
+            match step {
                 "wheel" => app.scroll(2, 1, true),
                 "home" | "end" | "up" | "down" => app.press(step),
-                delta => {
-                    scroll.scroll_by(0.0, delta.parse().unwrap());
-                }
+                delta => drop(scroll.scroll_by(0.0, delta.parse().unwrap())),
+            }
+            if frames {
+                app.render();
             }
         }
-        assert_eq!(scroll.scroll_position().1, expected, "{name}");
+        let before = scroll.scroll_position().1;
         app.render();
-        assert_eq!(scroll.scroll_position().1, expected, "{name}, after a frame");
+        (before, scroll.scroll_position().1)
+    };
+    for index in 0..steps.len().pow(3) {
+        let moves = [index / 100, index / 10 % 10, index % 10].map(|step| steps[step]);
+        assert_eq!(position(moves, false), position(moves, true), "{moves:?}");
     }
 }
 
@@ -797,13 +918,23 @@ fn scroll_moves_to_the_end_follow_content_added_before_the_frame() {
     scroll.add(&Text::new(&app, "line 13"));
     app.render();
     assert_eq!(scroll.scroll_position().1, 3.0);
+    // Content laid out at zero rows has no end yet, as in Core: a move past that layout's limits is a row, not the end.
+    let app = TestApp::new(10, 12);
+    let content = View::new(&app).height(0).shrink(0.0);
+    let scroll = ScrollBox::new(&app).height(0).scrollbars(false).child(&content);
+    app.root().add(&scroll);
+    app.render();
+    content.height(30);
+    scroll.height(10).scroll_to(0.0, 3.0);
+    app.render();
+    assert_eq!(scroll.scroll_position().1, 3.0);
 }
 
 #[test]
 fn scroll_events_report_each_move_once_before_it_paints() {
     // 10 lines in 4 rows scroll from 0 to 6. `|` ends a frame; an event is its cause and row (`x` and a column for a
     // horizontal move); `H` is the resize handler of the root's last child. `bar` clicks the scrollbar's last row;
-    // `sticky` makes the box follow the bottom; `add` adds a line; `tall`, `wide`, `slim` and `narrow` resize the
+    // `sticky` makes the box follow the bottom from there; `add` adds a line; `tall`, `wide`, `slim` and `narrow` resize the
     // terminal, the last taller and wrapping every line to two rows; `poke` resizes only H; `arm` makes H scroll to
     // row 2; `on` adds the scroll handler,
     // which rows without it add first; `echo` adds a handler that scrolls by 2 once; `defer` scrolls to row 4 from a
@@ -818,9 +949,17 @@ fn scroll_events_report_each_move_once_before_it_paints() {
         ("the scrollbar", &["bar", "F"], "Pointer 5 |"),
         ("the program, before layout is known", &["3", "F", "F"], "Program 3 | |"),
         ("a move to the end follows content added before the frame", &["end", "add", "F"], "Key 6 Key 7 |"),
-        ("a sticky box follows new content", &["sticky", "add", "F", "add", "F"], "Layout 7 | Layout 8 |"),
+        (
+            "a sticky box follows new content",
+            &["end", "F", "sticky", "add", "F", "add", "F"],
+            "Key 6 | Layout 7 | Layout 8 |",
+        ),
         ("a clamp to a taller view", &["end", "F", "tall", "F"], "Key 6 | Layout 4 |"),
-        ("view and content resize at once", &["sticky", "add", "F", "narrow", "F"], "Layout 7 | Layout 15 H |"),
+        (
+            "view and content resize at once",
+            &["end", "F", "sticky", "add", "F", "narrow", "F"],
+            "Key 6 | Layout 7 | Layout 15 H |",
+        ),
         (
             "view and content widen at once",
             &["sideways", "F", "widen", "slim", "F"],
@@ -920,7 +1059,9 @@ fn tab_moves_focus_in_tree_order_and_skips_hidden_widgets() {
     let hidden = Input::new(&app).visible(false);
     let list = menu(&app).height(2);
     let last = Input::new(&app);
-    app.root().add(&first).add(&hidden).add(&View::new(&app).child(&list)).add(&last);
+    // A fragment cannot take focus; its children take theirs in place.
+    let fragment = Fragment::new(&app).focusable(true).child(&Fragment::new(&app).child(&list));
+    app.root().add(&first).add(&hidden).add(&fragment).add(&last);
     app.press("tab");
     assert!(first.is_focused());
     assert!(app.focused().unwrap().element().is_editor());
@@ -1272,12 +1413,37 @@ fn resizing_relays_out_and_notifies() {
         let sizes = sizes.clone();
         move |_cx, width, height| sizes.borrow_mut().push((width, height))
     });
+    let layouts = Rc::new(RefCell::new(Vec::new()));
+    app.on_layout_changed({
+        let layouts = layouts.clone();
+        move |_cx, width, height| layouts.borrow_mut().push((width, height))
+    });
+    // The root's sizes in frames whose layout changed since the last call, once each.
+    let changed = || {
+        app.render();
+        let mut layouts = std::mem::take(&mut *layouts.borrow_mut());
+        layouts.dedup();
+        layouts
+    };
     app.root().add(&Text::new(&app, "a fairly long line"));
     assert_eq!(rows(&app), ["a fairly", "long line"]);
+    assert_eq!(changed(), [(10, 2)]);
     app.resize(20, 1);
     assert_eq!(rows(&app), ["a fairly long line"]);
     assert_eq!(*sizes.borrow(), [(20, 1)]);
     assert_eq!(app.size(), (20, 1));
+    assert_eq!(changed(), [(20, 1)]);
+    // As Core's `layout-changed`: not for a frame with the same layout or a scroll, and for a change without a resize.
+    assert_eq!(changed(), []);
+    let scroll = ScrollBox::new(&app).size(20, 1);
+    app.root().clear();
+    app.root().add(&scroll.add(&Text::new(&app, "1\n2\n3")));
+    assert_eq!(changed(), [(20, 1)]);
+    app.scroll(0, 0, true);
+    assert!(rows(&app)[0].starts_with('2'));
+    assert_eq!(changed(), []);
+    scroll.size(10, 1);
+    assert_eq!(changed(), [(20, 1)]);
 }
 
 #[test]
@@ -1391,7 +1557,7 @@ fn tables_return_their_columns_and_rows() {
 
 #[test]
 fn image_views_decode_and_present_images() {
-    use opentui::native::{Image, ImageProtocol, SessionOptions};
+    use opentui::native::{Crop, Image, ImageFit, ImageProtocol, SessionOptions};
     use opentui::widget::ImageView;
     let app = TestApp::new(4, 2);
     let red = [255u8, 0, 0, 255];
@@ -1401,9 +1567,32 @@ fn image_views_decode_and_present_images() {
     app.root().add(&view);
     // Native code turns image placements into glyphs when it encodes output, so captures show blank cells.
     app.render();
+    // Core's `getFittedSize` rows for its 2x2 image.
+    assert_eq!(view.fitted_size(60, 40, 2.0), (60, 30));
+    assert_eq!(view.fit(ImageFit::Cover).fitted_size(60, 40, 2.0), (80, 40));
+    assert_eq!(view.fit(ImageFit::Fill).fitted_size(60, 40, 2.0), (60, 40));
+    // 100x40 cells at 900x800 pixels: 9x20-pixel cells, which native paint fits with.
+    assert_eq!(view.cell_aspect(), 2.0);
+    app.session().set_image_resolution(100, 40, 900, 800).unwrap();
+    assert_eq!(view.fit(ImageFit::Contain).fitted_size(60, 40, view.cell_aspect()), (60, 27));
     assert!(view.load(b"not an image").is_err());
     view.image(None);
+    assert_eq!(view.fitted_size(60, 40, 2.0), (0, 0));
     app.render();
+
+    // Core's `crop`, in image pixels, set before a red and blue image that fills the view. A crop with a zero side or
+    // outside the image keeps the previous one; `None` shows the whole image again.
+    let image = Image::from_rgba(app.session().context(), 2, 1, &[[255, 0, 0, 255], [0, 0, 255, 255]].concat());
+    let right = Crop { left: 1, top: 0, width: 1, height: 1 };
+    view.fit(ImageFit::Fill).crop(Some(right)).image(image.ok());
+    let colors = || app.render().cells.iter().map(|cell| if cell.bg.r == 255 { 'r' } else { 'b' }).collect::<String>();
+    view.crop(Some(Crop { width: 0, ..right })).crop(Some(Crop { left: 2, ..right }));
+    assert_eq!(colors(), "bbbbbbbb");
+    assert_eq!(view.fit(ImageFit::Contain).fitted_size(60, 40, 2.0), (60, 30));
+    view.crop(None);
+    assert_eq!(view.fitted_size(60, 40, 2.0), (60, 15));
+    view.fit(ImageFit::Fill);
+    assert_eq!(colors(), "rrbbrrbb");
 
     // Three Kitty uploads of noise, which compresses to nothing, are about 12 KB each and do not fit one frame of a
     // 32 KiB Session. A frame sends those that fit and asks for the next, until none wait.
@@ -1577,10 +1766,12 @@ fn markdown_styles_text_by_syntax_scope() {
     use opentui::syntax::SyntaxTheme;
     use opentui::widget::{Markdown, MarkdownColors};
     let app = TestApp::new(30, 8);
-    let [text, heading, italic, label, link, url, escape, conceal] =
+    let [default, heading, italic, label, link, url, escape, conceal] =
         [0x101010, 0x202020, 0x303030, 0x404040, 0x505050, 0x606060, 0x707070, 0x808080].map(Color::hex);
+    // As in Core, prose takes the text color over the `default` scope's.
+    let text = MarkdownColors::from_theme(&app.theme()).text;
     let syntax = SyntaxTheme::new()
-        .style("default", Style::new().fg(text))
+        .style("default", Style::new().fg(default))
         .style("markup.heading", Style::new().fg(heading).bold())
         .style("markup.italic", Style::new().fg(italic).italic())
         .style("markup.link.label", Style::new().fg(label))
@@ -1761,6 +1952,49 @@ fn input_max_length_follows_cores_vectors() {
 }
 
 #[test]
+fn pastes_follow_cores_vectors() {
+    // Core's Textarea paste test runs the same rows.
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../core/src/renderables/paste.conformance.json")).unwrap();
+    for row in corpus["rows"].as_array().unwrap() {
+        let app = TestApp::new(40, 4);
+        let area = Textarea::new(&app).set_text("x");
+        let input = Input::new(&app).set_value("x");
+        app.root().add(&area).add(&input);
+        area.focus();
+        app.paste(row[1].as_str().unwrap());
+        input.focus();
+        app.paste(row[1].as_str().unwrap());
+        assert_eq!([area.text(), input.value()], [row[2].clone(), row[3].clone()], "{}", row[0]);
+    }
+}
+
+#[test]
+fn editors_keep_control_characters_as_cores_vectors_do() {
+    // Core's EditBufferRenderable test runs the same rows. Rust's builders set the text, so "constructor" is "value".
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../core/src/renderables/editor-controls.conformance.json"))
+            .unwrap();
+    let app = TestApp::new(20, 2);
+    for row in corpus["rows"].as_array().unwrap() {
+        let [name, widget, path, text, expected] = [0, 1, 2, 3, 4].map(|index| row[index].as_str().unwrap());
+        let value = match (widget, path) {
+            ("input", "insert") => Input::new(&app).max_length(6).insert(text).insert("!").value(),
+            ("input", _) => Input::new(&app).max_length(6).set_value(text).insert("!").value(),
+            (_, "insert") => Textarea::new(&app).insert(text).insert("!").text(),
+            _ => Textarea::new(&app).set_text(text).insert("!").text(),
+        };
+        assert_eq!(value, expected, "{name}: {widget} {path}");
+    }
+    // The buffer shows controls as notation cells, so no raw control reaches the terminal.
+    let area = Textarea::new(&app).set_text("A\x07B\x1bC\x0cD\u{85}E");
+    app.root().add(&area);
+    let frame = app.render().text();
+    assert!(frame.contains("A^GB^[C^LD<85>E"), "{frame:?}");
+    assert!(!frame.chars().any(|character| character.is_control() && character != '\n'), "{frame:?}");
+}
+
+#[test]
 fn replacing_an_input_value_respects_the_limit_of_the_new_text_only() {
     let app = TestApp::new(20, 1);
     let input = Input::new(&app).max_length(8).set_value("abc");
@@ -1888,6 +2122,40 @@ fn mouse_selection_spans_widgets_in_reading_order() {
     app.click(3, 2);
     assert_eq!(app.selected_text(), None);
     assert_eq!(first.set_text("first line").selected_text(), "");
+}
+
+// A selection over nested views selects what it selects over the same lines laid out flat, from every cell and again
+// with a still pointer: a drag that leaves the selection's container widens it at once to the nearest ancestor that
+// holds the widget under the pointer, and no further (OUT lies outside both layouts).
+#[test]
+fn a_selection_over_nested_views_matches_a_flat_layout_at_a_still_pointer() {
+    let select = |nested: bool| {
+        let app = TestApp::new(12, 4);
+        let lines = ["anchor", "inner", "outer"].map(|line| Text::new(&app, line));
+        let (layout, mid, inner) = (View::new(&app), View::new(&app), View::new(&app));
+        if nested {
+            inner.add(&lines[0]).add(&lines[1]);
+            mid.add(&inner);
+            layout.add(&mid).add(&lines[2]);
+        } else {
+            layout.add(&lines[0]).add(&lines[1]).add(&lines[2]);
+        }
+        let out = Text::new(&app, "OUT").absolute().position(Edge::Left, 4).position(Edge::Top, 1).z_index(1);
+        app.root().add(&layout).add(&out);
+        app.render();
+        let mut texts = Vec::new();
+        for (x, y) in (0..4).flat_map(|y| (0..12).map(move |x| (x, y))) {
+            app.advance(Duration::from_secs(1));
+            app.mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+            for _ in 0..2 {
+                app.mouse(MouseEventKind::Drag(MouseButton::Left), x, y);
+                texts.push(app.selected_text());
+            }
+            app.mouse(MouseEventKind::Up(MouseButton::Left), 0, 0);
+        }
+        texts
+    };
+    assert_eq!(select(true), select(false));
 }
 
 #[test]
@@ -2342,40 +2610,71 @@ fn accelerated_wheel_bursts_scroll_further() {
     assert_eq!(scroll.scroll_position().1, 1.0);
 }
 
-// Core's offsets: a sticky box follows only its start edge, and stays stuck after a scroll in a range of one cell.
+// Core's offsets: a sticky box follows only its start edge; in a one-cell range, a reached scroll stays stuck.
 #[test]
 fn sticky_boxes_follow_only_the_edge_they_start_at() {
-    use opentui::widget::ScrollEdge::{self, *};
-    // Edge, content size, explicit scroll, grown size, offset after growing with and without a frame in between.
-    let cases: [(ScrollEdge, u16, f64, u16, [f64; 2]); 11] = [
-        (Bottom, 3, 0.0, 6, [4.0, 4.0]),
-        (Bottom, 4, 1.0, 6, [1.0, 1.0]),
-        (Bottom, 6, 0.0, 7, [0.0, 0.0]),
-        (Bottom, 6, 2.0, 7, [2.0, 2.0]),
-        (Bottom, 6, f64::INFINITY, 7, [5.0, 5.0]),
-        (Top, 3, 1.0, 6, [0.0, 0.0]),
-        (Top, 3, f64::INFINITY, 6, [0.0, 0.0]),
-        (Top, 6, f64::INFINITY, 7, [4.0, 5.0]),
-        (Top, 6, 2.0, 7, [2.0, 2.0]),
-        (Right, 3, 0.0, 6, [4.0, 4.0]),
-        (Left, 6, f64::INFINITY, 7, [4.0, 5.0]),
-    ];
-    for ((edge, before, to, after, expected), frame) in cases.into_iter().flat_map(|case| [(case, 0), (case, 1)]) {
-        let (app, x) = (TestApp::new(4, 2), matches!(edge, Left | Right));
-        let scroll = ScrollBox::new(&app).size(2, 2).axes(x, !x).scrollbars(false).sticky(true).sticky_start(edge);
-        let size =
-            |view: &View, length: u16| if x { view.width(length).height(2) } else { view.width(2).height(length) };
-        let content = size(&View::new(&app).shrink(0.0), before);
-        app.root().add(&scroll.child(&content));
-        app.render();
-        scroll.scroll_to(if x { to } else { 0.0 }, if x { 0.0 } else { to });
-        if frame == 0 {
+    use opentui::widget::ScrollEdge::*;
+    // After growing to 7 (range 5), a sticky axis follows its edge when left stuck and either a frame ran or the
+    // `floor(x + 0.5)` request reached its cell; zero moves leave an axis alone, and `sticky_start` asks for +inf.
+    let make = |app: &TestApp, edge, size| {
+        let content = View::new(app).shrink(0.0).size(size, size);
+        let scroll = ScrollBox::new(app).size(2, 2).axes(true, true).scrollbars(false).sticky(true).sticky_start(edge);
+        (scroll.child(&content), content)
+    };
+    let targets = [f64::NEG_INFINITY, -2.0, -0.5, -0.4, 0.0, 0.4, 0.5_f64.next_down(), 1.0, 1.4, 2.0, f64::INFINITY];
+    let cases: Vec<_> = [None, Some(2u16), Some(3), Some(4), Some(6)]
+        .into_iter()
+        .flat_map(|b| targets.into_iter().map(move |to| (b, to)))
+        .flat_map(|(b, to)| [false, true].into_iter().filter(move |&f| !f || b.is_some()).map(move |f| (b, to, f)))
+        .collect();
+    for edge in [Top, Bottom, Left, Right] {
+        let (x, far) = (matches!(edge, Left | Right), matches!(edge, Bottom | Right));
+        let pair = |main, cross| if x { (main, cross) } else { (cross, main) };
+        let pos = |scroll: &ScrollBox| if x { scroll.scroll_position().0 } else { scroll.scroll_position().1 };
+        let (dx, dy) = pair(0.0, 1.0);
+        for &(before, to, frame) in &cases {
+            let (app, (sx, sy)) = (TestApp::new(4, 2), pair(to, 0.0));
+            let (scroll, content) = make(&app, edge, before.unwrap_or(7));
+            app.root().add(&scroll);
+            if before.is_some() {
+                app.render();
+                scroll.scroll_to(sx, sy);
+            } else {
+                scroll.scroll_by(sx, sy);
+            }
+            scroll.scroll_by(dx, dy);
+            if frame {
+                app.render();
+            }
+            content.size(7, 7);
             app.render();
+            let (max, cell) = (f64::from(before.unwrap_or(2) - 2), (to + 0.5).floor());
+            let (at, follow) = (cell.clamp(0.0, max), if far { 5.0 } else { 0.0 });
+            let stuck = max <= 1.0 || at == if far { max } else { 0.0 };
+            let target = if to > 0.0 && to >= max && before.is_some() { f64::INFINITY } else { cell.max(0.0) };
+            let expected = match (frame, stuck, cell == at) {
+                (true, true, _) | (false, true, true) => follow,
+                (true, false, _) => at,
+                (false, _, _) => target.clamp(0.0, 5.0),
+            };
+            assert_eq!(pos(&scroll), expected, "{edge:?} {before:?} {to} {frame}");
         }
-        size(&content, after);
+        // A zero move on an axis with a pending target leaves follow state (shrink) and offset (grow) alone.
+        let ((to, next), app) = (if far { (1.0, 3) } else { (f64::INFINITY, 7) }, TestApp::new(6, 4));
+        let (lead, (scroll, content)) = (View::new(&app).size(1, 1), make(&app, edge, 6));
+        let ((sx, sy), target) = (pair(to, 0.0), scroll.clone());
+        app.root().add(&lead).add(&scroll);
         app.render();
-        let (offset_x, offset_y) = scroll.scroll_position();
-        assert_eq!(if x { offset_x } else { offset_y }, expected[frame], "{edge:?} {before} {to} {after} {frame}");
+        lead.on_resize(move |_, _| drop(target.scroll_to(sx, sy)));
+        lead.size(2, 1);
+        content.size(next, next);
+        app.render();
+        scroll.scroll_by(dx, dy);
+        assert_eq!(pos(&scroll), to.min(4.0), "{edge:?} immediate zero move");
+        app.render();
+        content.size(6, 6);
+        app.render();
+        assert_eq!(pos(&scroll), to.min(4.0), "{edge:?} settled zero move");
     }
     // Both axes: x has no edge, and setting one edge leaves the other axis's follow alone.
     let app = TestApp::new(4, 2);
@@ -2393,6 +2692,26 @@ fn sticky_boxes_follow_only_the_edge_they_start_at() {
     content.height(8);
     app.render();
     assert_eq!(scroll.scroll_position(), (6.0, 2.0));
+    // Turning sticky on follows from where the view is, as Core's follow change does: from an edge a layout clamped it
+    // to, and not from an edge it left while it did not follow. Setting it while on changes nothing.
+    for (scrolled, off, expected) in [(true, true, 3.0), (true, false, 2.0), (false, true, 2.0)] {
+        let app = TestApp::new(4, 2);
+        let scroll = ScrollBox::new(&app).size(2, 2).scrollbars(false).sticky(true);
+        let content = View::new(&app).shrink(0.0).width(2).height(if scrolled { 6 } else { 4 });
+        app.root().add(&scroll.child(&content));
+        app.render();
+        if scrolled {
+            scroll.scroll_to(0.0, 2.0);
+            app.render();
+        }
+        scroll.sticky(!off);
+        content.height(if scrolled { 4 } else { 6 });
+        app.render();
+        scroll.sticky(true);
+        content.height(if scrolled { 5 } else { 7 });
+        app.render();
+        assert_eq!(scroll.scroll_position().1, expected, "scrolled {scrolled}, off {off}");
+    }
 }
 
 #[test]
@@ -2638,6 +2957,7 @@ fn moves_into_an_atomic_extmark_go_to_its_nearer_edge() {
     // not a stop; Up from the end of a wrapped mark does not stay there. The cursor is set before the marks.
     for (text, columns, marks, from, keys, to, after) in [
         ("xx @a@b@c yy", 20, &[(3, 5), (5, 7), (7, 9)][..], 2, &["right", "delete", "backspace"][..], 3, "xx @c yy"),
+        ("abab", 20, &[(1, 2), (2, 4)], 1, &["right"], 2, "abab"),
         ("abcdefghijklmno", 20, &[(1, 8), (3, 6)], 3, &["delete"], 3, "abcghijklmno"),
         ("abcdefghijklmno", 20, &[(1, 8), (3, 6)], 6, &["backspace"], 3, "abcghijklmno"),
         ("a日b", 20, &[], 2, &[], 1, "a日b"),

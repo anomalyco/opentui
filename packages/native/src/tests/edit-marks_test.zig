@@ -4,7 +4,11 @@
 //! drops a mark left without cells or an atomic mark it touched. Its history copies whole states
 //! and reuses nodes exactly as `rope.zig` does, so undo and redo must restore the paired marks.
 //! Cursor moves under the atomic rules must end on a stop that no atomic mark surrounds
-//! (invariant 7), and the atomic deletes must delete what the model's rule picks.
+//! (invariant 7), Left and Right among atomic marks that do not overlap must land
+//! where the header's rule says, and the atomic deletes must delete what the model's rule picks. Inserts
+//! include controls, which take the cells of their notation. At a line start that begins with
+//! zero-width text, typing goes after it and an insert with a line break before it (#2110).
+//! The model reaches the editor only through `ot`, the C ABI.
 const std = @import("std");
 const model = @import("model.zig");
 const TestPools = @import("test-pools.zig").TestPools;
@@ -17,6 +21,11 @@ const abi = @import("../context-abi.zig");
 const editor_abi = @import("../context-editor-abi.zig");
 const context_mod = @import("../context.zig");
 
+/// The library under test. The model calls only the `ot_*` functions that `opentui.h` declares.
+/// This binary links them to its own exports (`lib.zig`); a test binary built without those
+/// exports and linked against another library that exports the header runs the same model.
+const ot = @import("context_abi_c");
+
 const EditBuffer = edit_buffer.EditBuffer;
 const Mark = @import("../edit-marks.zig").Mark;
 
@@ -26,6 +35,11 @@ const strings = [_][]const u8{ "a", "ab", "\u{65e5}", "\n", "a\nb", "\u{65e5}a" 
 /// The differential's pieces add ones that join a grapheme with the text before them (a ZWJ
 /// sequence, a flag), which can leave a mark's start inside a grapheme.
 const pieces = strings ++ [_][]const u8{ "\u{1f468}", "\u{200d}\u{1f469}", "\u{1f1fa}", "\u{1f1f8}" };
+/// The model's inserts add controls, which editors keep and show as notation: two cells for C0
+/// and DEL, four for C1 (U+0085 is NEL, not a line break).
+const inserts = strings ++ [_][]const u8{ "\x1b", "a\x7f", "\u{85}" };
+/// Zero-width text at a line start: a lone combining mark, ZWSP, RLM and VS16.
+const zero_widths = [_][]const u8{ "\u{301}", "\u{200b}", "\u{200f}", "\u{fe0f}" };
 
 const Op = union(enum) {
     insert: struct { at: u32, text: u8 },
@@ -42,9 +56,15 @@ const Op = union(enum) {
     /// Raw, so the cursor can start inside an atomic mark.
     cursor: u32,
     /// The cursor rules (C5.3, invariant 7); `keep` and `set` take the edge or the offset.
-    move: union(enum) { left, right, up, down, set: u32, keep: EditBuffer.Toward },
+    move: union(enum) { left, right, up, down, set: u32, keep: Toward },
     delete_atomic: bool,
+    /// On a twin of the text: zero-width text inserted at a line start, then typing there, with
+    /// the cursor set to the line start again or left where the first insert put it.
+    zero_width: struct { line: u32, mark: u8, text: u8, set: bool },
 };
+
+/// KEEP_OUTSIDE's argument.
+const Toward = enum(u32) { nearer, end, start };
 
 const Cell = struct { byte: u8, cover: u64 };
 const ModelMark = struct { id: u32, atomic: bool };
@@ -125,8 +145,10 @@ const Model = struct {
             if (slot.* != null and slot.*.?.atomic and inside & bit != 0) {
                 slot.* = null;
                 inside &= ~bit;
+                model.count("atomic dropped by insert");
             }
         }
+        if (inside != 0) model.count("mark grew");
         const cells = try self.arena.alloc(Cell, old.len + bytes.len);
         @memcpy(cells[0..at], old[0..at]);
         for (bytes, 0..) |byte, index| cells[at + index] = .{ .byte = byte, .cover = inside };
@@ -140,7 +162,10 @@ const Model = struct {
         var touched: u64 = 0;
         for (old[start..end]) |cell| touched |= cell.cover;
         for (marks, 0..) |*slot, index| {
-            if (slot.* != null and slot.*.?.atomic and touched & (@as(u64, 1) << @intCast(index)) != 0) slot.* = null;
+            if (slot.* != null and slot.*.?.atomic and touched & (@as(u64, 1) << @intCast(index)) != 0) {
+                slot.* = null;
+                model.count("atomic dropped by delete");
+            }
         }
         const cells = try self.arena.alloc(Cell, old.len - (end - start));
         @memcpy(cells[0..start], old[0..start]);
@@ -161,7 +186,9 @@ const Model = struct {
             covered |= cell.cover;
         }
         for (marks, 0..) |*slot, index| {
-            if (covered & (@as(u64, 1) << @intCast(index)) == 0) slot.* = null;
+            if (covered & (@as(u64, 1) << @intCast(index)) != 0) continue;
+            if (slot.* != null) model.count("mark emptied");
+            slot.* = null;
         }
         return state;
     }
@@ -178,9 +205,60 @@ const Model = struct {
         for (self.live.cells, 0..) |cell, index| {
             if (cell.byte & 0xC0 == 0x80) continue;
             try list.append(arena, .{ @intCast(index), offset });
-            offset += if (cell.byte < 0x80) 1 else 2;
+            offset += width(cell.byte, if (index + 1 < self.live.cells.len) self.live.cells[index + 1].byte else 0);
         }
         try list.append(arena, .{ @intCast(self.live.cells.len), offset });
+        return list.items;
+    }
+
+    /// The cursor cells of the code point that starts with `byte`, `next`: a line break one, a
+    /// control its notation (^X two, <XX> four), the wide character two.
+    fn width(byte: u8, next: u8) u32 {
+        if (byte == '\n') return 1;
+        if (byte < 0x20 or byte == 0x7F) return 2;
+        if (byte < 0x80) return 1;
+        return if (byte == 0xC2 and next < 0xA0) 4 else 2;
+    }
+
+    /// The (row, column) of the stop at `byte`.
+    fn coords(self: *const Model, stop_list: []const [2]u32, byte: u32) [2]u32 {
+        var row: u32 = 0;
+        var line: u32 = 0;
+        for (self.live.cells[0..byte], 0..) |cell, index| if (cell.byte == '\n') {
+            row += 1;
+            line = @intCast(index + 1);
+        };
+        return .{ row, offsetAt(stop_list, byte) - offsetAt(stop_list, line) };
+    }
+
+    const Span = struct { start: u32, end: u32, id: u32, atomic: bool };
+
+    /// Live marks in (start, id) order, in bytes.
+    fn spans(self: *const Model, arena: std.mem.Allocator) ![]Span {
+        var list: std.ArrayListUnmanaged(Span) = .empty;
+        for (self.live.marks, 0..) |slot, index| {
+            const mark = slot orelse continue;
+            const bit = @as(u64, 1) << @intCast(index);
+            var first: ?u32 = null;
+            var last: u32 = 0;
+            for (self.live.cells, 0..) |cell, at| if (cell.cover & bit != 0) {
+                if (first == null) first = @intCast(at);
+                last = @intCast(at + 1);
+            };
+            try list.append(arena, .{ .start = first.?, .id = mark.id, .end = last, .atomic = mark.atomic });
+        }
+        std.mem.sort(Span, list.items, {}, struct {
+            fn lessThan(_: void, a: Span, b: Span) bool {
+                return a.start < b.start or (a.start == b.start and a.id < b.id);
+            }
+        }.lessThan);
+        return list.items;
+    }
+
+    /// The atomic marks in cursor offsets.
+    fn atomicSpans(self: *const Model, arena: std.mem.Allocator, stop_list: []const [2]u32) ![][2]u32 {
+        var list: std.ArrayListUnmanaged([2]u32) = .empty;
+        for (try self.spans(arena)) |span| if (span.atomic) try list.append(arena, .{ offsetAt(stop_list, span.start), offsetAt(stop_list, span.end) });
         return list.items;
     }
 
@@ -190,18 +268,129 @@ const Model = struct {
     }
 };
 
+/// One edit buffer and an editor view on it, which the atomic Up and Down need, through `ot`.
+const Editor = struct {
+    context: *ot.ot_context,
+    buffer: ot.ot_handle,
+    view: ot.ot_handle,
+
+    fn init(context: *ot.ot_context) !Editor {
+        const options: ot.ot_edit_buffer_options = .{ .struct_size = @sizeOf(ot.ot_edit_buffer_options), .abi_version = ot.OT_CONTEXT_ABI_VERSION, .width_method = ot.OT_WIDTH_METHOD_UNICODE, .flags = 0 };
+        var self: Editor = .{ .context = context, .buffer = undefined, .view = undefined };
+        try ok(ot.ot_edit_buffer_create(context, &options, &self.buffer));
+        errdefer self.deinit();
+        try ok(ot.ot_editor_view_create(context, &self.buffer, 80, 8, &self.view));
+        try ok(ot.ot_editor_view_command(context, &self.view, ot.OT_EDITOR_WRAP_MODE, ot.OT_SCENE_WRAP_NONE));
+        return self;
+    }
+
+    fn deinit(self: *Editor) void {
+        ok(ot.ot_edit_buffer_destroy(self.context, &self.buffer)) catch unreachable;
+    }
+
+    fn command(self: *Editor, operation: u32, argument: u32) !void {
+        try ok(ot.ot_edit_buffer_command(self.context, &self.buffer, operation, argument));
+    }
+
+    fn insert(self: *Editor, bytes: []const u8) !void {
+        try ok(ot.ot_edit_buffer_insert_text(self.context, &self.buffer, bytes.ptr, @intCast(bytes.len)));
+    }
+
+    fn setText(self: *Editor, bytes: []const u8, preserve_history: bool) !void {
+        try ok(ot.ot_edit_buffer_set_text(self.context, &self.buffer, bytes.ptr, @intCast(bytes.len), @intFromBool(preserve_history)));
+    }
+
+    fn text(self: *Editor, out: []u8) ![]const u8 {
+        var count: u32 = 0;
+        try ok(ot.ot_edit_buffer_get_text(self.context, &self.buffer, out.ptr, @intCast(out.len), &count));
+        return out[0..count];
+    }
+
+    fn info(self: *Editor) !ot.ot_edit_buffer_info {
+        var value = std.mem.zeroes(ot.ot_edit_buffer_info);
+        value.struct_size = @sizeOf(ot.ot_edit_buffer_info);
+        value.abi_version = ot.OT_CONTEXT_ABI_VERSION;
+        try ok(ot.ot_edit_buffer_get_info(self.context, &self.buffer, &value));
+        return value;
+    }
+
+    fn cursor(self: *Editor) !u32 {
+        return (try self.info()).cursor_offset;
+    }
+
+    fn end(self: *Editor) !u32 {
+        var position = std.mem.zeroes(ot.ot_edit_position);
+        position.struct_size = @sizeOf(ot.ot_edit_position);
+        position.abi_version = ot.OT_CONTEXT_ABI_VERSION;
+        try ok(ot.ot_edit_buffer_get_position(self.context, &self.buffer, ot.OT_EDIT_POSITION_END, 0, 0, &position));
+        return position.offset;
+    }
+
+    fn history(self: *Editor, redo: bool) !void {
+        var meta: [64]u8 = undefined;
+        var count: u32 = 0;
+        try ok(ot.ot_edit_buffer_history(self.context, &self.buffer, @intFromBool(redo), &meta, meta.len, &count));
+    }
+
+    /// ADD of (start, end) in cursor offsets, REMOVE of an id, or CLEAR; the id ADD or REMOVE writes.
+    fn mark(self: *Editor, operation: u32, id: u32, ends: [2]u32, atomic: bool) !u32 {
+        var record = std.mem.zeroes(ot.ot_edit_mark);
+        record.struct_size = @sizeOf(ot.ot_edit_mark);
+        record.abi_version = ot.OT_CONTEXT_ABI_VERSION;
+        record.id = id;
+        record.flags = if (atomic) ot.OT_EDIT_MARK_ATOMIC else 0;
+        record.start = ends[0];
+        record.end = ends[1];
+        var out: u32 = 0;
+        if (operation == ot.OT_EDIT_MARK_CLEAR) try ok(ot.ot_edit_buffer_mark(self.context, &self.buffer, operation, null, null)) else try ok(ot.ot_edit_buffer_mark(self.context, &self.buffer, operation, &record, &out));
+        return out;
+    }
+
+    fn marks(self: *Editor, arena: std.mem.Allocator) ![]ot.ot_edit_mark {
+        var count: u32 = 0;
+        try ok(ot.ot_edit_buffer_get_marks(self.context, &self.buffer, 0, ot.OT_EDIT_MARK_ANY_KIND, null, 0, &count));
+        const list = try arena.alloc(ot.ot_edit_mark, count);
+        if (count > 0) try ok(ot.ot_edit_buffer_get_marks(self.context, &self.buffer, 0, ot.OT_EDIT_MARK_ANY_KIND, list.ptr, count, &count));
+        return list;
+    }
+
+    /// Replaces cursor offsets start..end as a selection replacement does: the delete and the
+    /// insert are two history steps.
+    fn replace(self: *Editor, start: u32, end_offset: u32, bytes: []const u8) !void {
+        var selection = std.mem.zeroes(ot.ot_editor_selection);
+        selection.struct_size = @sizeOf(ot.ot_editor_selection);
+        selection.abi_version = ot.OT_CONTEXT_ABI_VERSION;
+        selection.operation = ot.OT_EDITOR_SELECT_SET;
+        selection.start = start;
+        selection.end = end_offset;
+        var changed: u32 = 0;
+        try ok(ot.ot_editor_view_select(self.context, &self.view, &selection, &changed));
+        var steps: u32 = 0;
+        try ok(ot.ot_editor_view_replace_selection(self.context, &self.view, bytes.ptr, @intCast(bytes.len), &steps));
+        selection.operation = ot.OT_EDITOR_SELECT_RESET;
+        selection.start = 0;
+        selection.end = 0;
+        try ok(ot.ot_editor_view_select(self.context, &self.view, &selection, &changed));
+    }
+};
+
+fn ok(status: ot.ot_status) !void {
+    if (status != ot.OT_OK) return error.AbiStatus;
+}
+
 const Harness = struct {
-    pools: *TestPools,
+    context: *ot.ot_context,
 
     pub const Command = Op;
 
     pub fn generate(_: *Harness, arena: std.mem.Allocator, random: std.Random, steps: usize) ![]Op {
         const commands = try arena.alloc(Op, steps);
         for (commands) |*command| {
-            const text = random.uintLessThan(u8, strings.len);
+            const text = random.uintLessThan(u8, inserts.len);
             const at = random.int(u32);
             const len = random.uintLessThan(u32, 6);
-            command.* = switch (random.uintLessThan(u8, 26)) {
+            command.* = switch (random.uintLessThan(u8, 27)) {
+                26 => .{ .zero_width = .{ .line = at, .mark = random.uintLessThan(u8, zero_widths.len), .text = text, .set = random.boolean() } },
                 20, 21 => .{ .cursor = at },
                 22...24 => .{ .move = switch (random.uintLessThan(u8, 6)) {
                     0 => .left,
@@ -209,7 +398,7 @@ const Harness = struct {
                     2 => .up,
                     3 => .down,
                     4 => .{ .set = at },
-                    else => .{ .keep = random.enumValue(EditBuffer.Toward) },
+                    else => .{ .keep = random.enumValue(Toward) },
                 } },
                 25 => .{ .delete_atomic = random.boolean() },
                 0...3 => .{ .insert = .{ .at = at, .text = text } },
@@ -241,20 +430,25 @@ const Harness = struct {
     }
 
     pub fn run(self: *Harness, arena: std.mem.Allocator, commands: []const Op) !?model.Failure {
-        const eb = try EditBuffer.init(std.testing.allocator, &self.pools.graphemes, &self.pools.links, .unicode, null);
-        defer eb.deinit();
+        var e = try Editor.init(self.context);
+        defer e.deinit();
         var m: Model = .{ .arena = arena };
         for (commands, 0..) |command, step| {
-            const plain = eb.tb.marks().len == 0;
+            const plain = (try e.marks(arena)).len == 0;
+            const root = m.root;
+            // Work counts are this library's own; against another library they stay zero.
             _ = work.take();
-            if (try apply(eb, &m, arena, command)) |property| return .{ .property = property, .step = step };
-            if (plain and work.take().mark_preparations != 0) return .{ .property = "empty mark work", .step = step };
-            if (try check(eb, &m, arena)) |property| return .{ .property = property, .step = step };
+            // A failed command leaves the model behind the buffer: the seed stops there, skipped or not.
+            if (try apply(&e, &m, arena, command)) |property| return .{ .property = property, .step = step };
+            if (plain and work.take().mark_preparations != 0) if (model.fail("empty mark work", step)) |failure| return failure;
+            if (try check(&e, &m, arena)) |property| if (model.fail(property, step)) |failure| return failure;
+            // MODEL_STATS: the edits and history steps that had marks before or after them.
+            if (m.root != root and !(plain and (try e.marks(arena)).len == 0)) model.count(@tagName(command));
         }
         return null;
     }
 
-    fn apply(eb: *EditBuffer, m: *Model, arena: std.mem.Allocator, command: Op) !?[]const u8 {
+    fn apply(e: *Editor, m: *Model, arena: std.mem.Allocator, command: Op) !?[]const u8 {
         const stops = try m.stops(arena);
         const range = struct {
             fn of(list: []const [2]u32, at: u32, len: u32) [2][2]u32 {
@@ -265,50 +459,43 @@ const Harness = struct {
         switch (command) {
             .insert => |value| {
                 const at = range(stops, value.at, 0)[0];
-                try eb.setCursorByOffset(at[1]);
-                try eb.insertText(strings[value.text]);
+                try e.command(ot.OT_EDIT_CURSOR_OFFSET, at[1]);
+                try e.insert(inserts[value.text]);
                 try m.storeUndo();
-                m.publish(try m.insertCells(at[0], strings[value.text]));
+                m.publish(try m.insertCells(at[0], inserts[value.text]));
             },
             .delete => |value| {
                 const ends = range(stops, value.at, value.len);
                 if (ends[0][0] == ends[1][0]) return null;
-                const start = iter.offsetToCoords(eb.tb.rope(), ends[0][1]).?;
-                const end = iter.offsetToCoords(eb.tb.rope(), ends[1][1]).?;
-                try eb.deleteRange(.{ .row = start.row, .col = start.col }, .{ .row = end.row, .col = end.col });
+                const start = m.coords(stops, ends[0][0]);
+                const end = m.coords(stops, ends[1][0]);
+                try ok(ot.ot_edit_buffer_delete_range(e.context, &e.buffer, start[0], start[1], end[0], end[1]));
                 try m.storeUndo();
                 m.publish(try m.deleteCells(ends[0][0], ends[1][0]));
             },
             .replace => |value| {
                 const ends = range(stops, value.at, value.len);
-                try eb.setCursorByOffset(ends[0][1]);
-                const noop = struct {
-                    fn handle(_: *anyopaque) void {}
-                };
-                try eb.replaceRange(ends[0][1], ends[1][1], strings[value.text], .{ .ctx = eb, .handle = noop.handle });
+                try e.command(ot.OT_EDIT_CURSOR_OFFSET, ends[0][1]);
+                try e.replace(ends[0][1], ends[1][1], inserts[value.text]);
                 if (ends[0][0] != ends[1][0]) {
                     try m.storeUndo();
                     m.publish(try m.deleteCells(ends[0][0], ends[1][0]));
                 }
                 try m.storeUndo();
-                m.publish(try m.insertCells(ends[0][0], strings[value.text]));
+                m.publish(try m.insertCells(ends[0][0], inserts[value.text]));
             },
             .undo, .redo => {
                 const redo = command == .redo;
                 const can = if (redo) m.canRedo() else m.canUndo();
-                if (can != (if (redo) eb.canRedo() else eb.canUndo())) return "history";
+                const info = try e.info();
+                if (can != ((if (redo) info.can_redo else info.can_undo) == 1)) return "history";
                 if (!can) return null;
-                if (redo) {
-                    _ = try eb.redo();
-                    try m.redoStep();
-                } else {
-                    _ = try eb.undo();
-                    try m.undoStep();
-                }
+                try e.history(redo);
+                if (redo) try m.redoStep() else try m.undoStep();
             },
             .set_text, .replace_text => |index| {
-                const bytes = strings[index];
-                if (command == .set_text) try eb.setText(bytes) else try eb.replaceText(bytes);
+                const bytes = inserts[index];
+                try e.setText(bytes, command == .replace_text);
                 if (command == .set_text) {
                     m.undo.clearRetainingCapacity();
                     m.redo.clearRetainingCapacity();
@@ -319,71 +506,92 @@ const Harness = struct {
                 m.publish(.{ .cells = cells });
             },
             .clear => {
-                try eb.clear();
+                try e.command(ot.OT_EDIT_CLEAR, 0);
                 m.publish(.{});
             },
             .add => |value| {
                 const ends = range(stops, value.at, value.len);
                 if (ends[0][0] == ends[1][0] or m.live.marks.len == 64) return null;
-                const id = try eb.addMark(.{ .start = ends[0][1], .end = ends[1][1], .atomic = value.atomic });
+                const id = try e.mark(ot.OT_EDIT_MARK_ADD, 0, .{ ends[0][1], ends[1][1] }, value.atomic);
                 if (id != m.next_id) return "ids";
                 m.next_id += 1;
                 const marks = try std.mem.concat(arena, ?ModelMark, &.{ m.live.marks, &.{ModelMark{ .id = id, .atomic = value.atomic }} });
                 const cells = try arena.dupe(Cell, m.live.cells);
                 for (cells[ends[0][0]..ends[1][0]]) |*cell| cell.cover |= @as(u64, 1) << @intCast(marks.len - 1);
                 m.live = .{ .cells = cells, .marks = marks };
+                model.count("add");
             },
-            .remove => |id| {
+            .remove => |pick| {
+                // Mostly a live mark, so removes reach versions that history holds; else an unknown id.
+                const live = try m.spans(arena);
+                const id = if (live.len > 0 and pick < 12) live[pick % live.len].id else pick;
                 const marks = try arena.dupe(?ModelMark, m.live.marks);
                 var found = false;
                 for (marks) |*slot| if (slot.* != null and slot.*.?.id == id) {
                     slot.* = null;
                     found = true;
                 };
-                if (found != try eb.removeMark(id)) return "remove";
+                if (try e.mark(ot.OT_EDIT_MARK_REMOVE, id, .{ 0, 0 }, false) != (if (found) id else 0)) return "remove";
+                if (found) model.count("remove");
                 m.live = Model.dropped(.{ .cells = try arena.dupe(Cell, m.live.cells), .marks = marks });
             },
             .clear_marks => {
-                eb.clearMarks();
+                if ((try m.spans(arena)).len > 0) model.count("clear_marks");
+                _ = try e.mark(ot.OT_EDIT_MARK_CLEAR, 0, .{ 0, 0 }, false);
                 const marks = try arena.alloc(?ModelMark, m.live.marks.len);
                 @memset(marks, null);
                 m.live = Model.dropped(.{ .cells = try arena.dupe(Cell, m.live.cells), .marks = marks });
             },
             // An odd `at` is any cell offset, a stop or not, as the raw setter allows.
-            .cursor => |at| try eb.setCursorByOffset(if (at & 1 == 1) (at >> 1) % (stops[stops.len - 1][1] + 1) else range(stops, at, 0)[0][1]),
+            .cursor => |at| {
+                const offset = if (at & 1 == 1) (at >> 1) % (stops[stops.len - 1][1] + 1) else range(stops, at, 0)[0][1];
+                try e.command(ot.OT_EDIT_CURSOR_OFFSET, offset);
+                if (surrounds(try m.atomicSpans(arena, stops), offset)) model.count("cursor in atomic mark");
+            },
             .move => |move| {
-                const before = eb.getPrimaryCursor().offset;
-                const surrounded = surrounds(eb, before);
+                const atomic = try m.atomicSpans(arena, stops);
+                const before = try e.cursor();
+                const surrounded = surrounds(atomic, before);
                 const on_stop = for (stops) |stop| {
                     if (stop[1] == before) break true;
                 } else false;
                 switch (move) {
-                    .left, .right => try eb.moveAtomic(move == .right),
-                    .up, .down => {
-                        if (move == .up) eb.moveUp() else eb.moveDown();
-                        try eb.leaveAtomic(before, move == .down);
-                    },
-                    .set => |at| try eb.setCursorByOffsetAtomic(range(stops, at, 0)[0][1]),
-                    .keep => |toward| try eb.keepOutside(toward),
+                    .left, .right => try e.command(if (move == .right) ot.OT_EDIT_MOVE_RIGHT else ot.OT_EDIT_MOVE_LEFT, ot.OT_EDIT_ATOMIC),
+                    .up, .down => try ok(ot.ot_editor_view_command(e.context, &e.view, if (move == .down) ot.OT_EDITOR_MOVE_DOWN else ot.OT_EDITOR_MOVE_UP, ot.OT_EDIT_ATOMIC)),
+                    .set => |at| try e.command(ot.OT_EDIT_CURSOR_OFFSET_ATOMIC, range(stops, at, 0)[0][1]),
+                    .keep => |toward| try e.command(ot.OT_EDIT_KEEP_OUTSIDE, @backingInt(toward)),
                 }
-                const after = eb.getPrimaryCursor().offset;
+                const after = try e.cursor();
+                if (atomic.len > 0) model.count(switch (move) {
+                    .left => "move left",
+                    .right => "move right",
+                    .up => "move up",
+                    .down => "move down",
+                    .set => "move set",
+                    .keep => "move keep",
+                });
                 for (stops) |stop| {
                     if (stop[1] == after) break;
                 } else return "stop";
-                if (surrounds(eb, after)) return "inside";
+                if (surrounds(atomic, after)) return "inside";
                 if (on_stop and (((move == .left or move == .up) and after > before) or ((move == .right or move == .down) and after < before))) return "direction";
                 if (move == .keep and on_stop and !surrounded and after != before) return "keep";
+                if ((move == .left or move == .right) and on_stop and !surrounded and apart(atomic)) {
+                    model.count(if (atomic.len > 0) "atomic step among marks" else "atomic step");
+                    if (after != atomicStep(stops, atomic, before, move == .right)) return "atomic step";
+                }
             },
             .delete_atomic => |forward| {
                 // Of the atomic marks on the cell before the cursor (Backspace) or at it (Delete), the oldest
                 // that ends (starts) at the cursor goes whole; with none, one code point.
-                const cursor = eb.getPrimaryCursor().offset;
+                const cursor = try e.cursor();
+                const delete: u32 = if (forward) ot.OT_EDIT_DELETE_FORWARD else ot.OT_EDIT_BACKSPACE;
                 const b = for (stops) |stop| {
                     if (stop[1] == cursor) break stop[0];
                 } else return null;
                 const cells = m.live.cells;
                 if (if (forward) b == cells.len else b == 0) {
-                    try eb.deleteAtomic(forward);
+                    try e.command(delete, ot.OT_EDIT_ATOMIC);
                     return null;
                 }
                 const cell = if (forward) b else b - 1;
@@ -405,54 +613,112 @@ const Harness = struct {
                     start = first;
                     end = last;
                 }
-                try eb.deleteAtomic(forward);
+                try e.command(delete, ot.OT_EDIT_ATOMIC);
                 try m.storeUndo();
                 m.publish(try m.deleteCells(start, end));
+            },
+            .zero_width => |value| {
+                // Typing at a line start goes after the zero-width text there; an insert with a line
+                // break goes before it, so the line keeps it. On a twin, so the model's text keeps no
+                // zero-width text.
+                var twin = try Editor.init(e.context);
+                defer twin.deinit();
+                var bytes: [4096]u8 = undefined;
+                const text = m.text(&bytes);
+                try twin.setText(text, false);
+                var lines: std.ArrayListUnmanaged(u32) = .empty;
+                try lines.append(arena, 0);
+                for (text, 0..) |byte, index| if (byte == '\n') try lines.append(arena, @intCast(index + 1));
+                const b = lines.items[value.line % lines.items.len];
+                const at = Model.offsetAt(stops, b);
+                const mark = zero_widths[value.mark];
+                const typed = inserts[value.text];
+                try twin.command(ot.OT_EDIT_CURSOR_OFFSET, at);
+                try twin.insert(mark);
+                if (value.set) try twin.command(ot.OT_EDIT_CURSOR_OFFSET, at);
+                try twin.insert(typed);
+                const line_break = std.mem.indexOfScalar(u8, typed, '\n') != null;
+                const order: []const []const u8 = if (line_break) &.{ typed, mark } else &.{ mark, typed };
+                const expected = try std.mem.concat(arena, u8, &.{ text[0..b], order[0], order[1], text[b..] });
+                var actual: [4096]u8 = undefined;
+                if (!std.mem.eql(u8, expected, try twin.text(&actual))) return "zero-width order";
+                model.count(if (line_break) "zero_width line break" else "zero_width");
+                if (line_break) return null;
+                var typed_width: u32 = 0;
+                for (typed, 0..) |byte, index| if (byte & 0xC0 != 0x80) {
+                    typed_width += Model.width(byte, if (index + 1 < typed.len) typed[index + 1] else 0);
+                };
+                if (try twin.cursor() != at + typed_width) return "zero-width cursor";
             },
         }
         return null;
     }
 
-    /// Text, marks in (start, id) order with their bytes and cursor offsets, and history.
-    fn check(eb: *EditBuffer, m: *const Model, arena: std.mem.Allocator) !?[]const u8 {
+    /// Text, marks in (start, id) order with their bytes and cursor offsets, history, and the
+    /// text's end offset (controls take their notation's cells).
+    fn check(e: *Editor, m: *const Model, arena: std.mem.Allocator) !?[]const u8 {
         var expected_text: [4096]u8 = undefined;
         var actual_text: [4096]u8 = undefined;
-        if (!std.mem.eql(u8, m.text(&expected_text), actual_text[0..eb.getText(&actual_text)])) return "text";
-        if (m.canUndo() != eb.canUndo() or m.canRedo() != eb.canRedo()) return "history";
-        const Expected = struct { start: u32, id: u32, end: u32, atomic: bool };
-        var expected: std.ArrayListUnmanaged(Expected) = .empty;
-        for (m.live.marks, 0..) |slot, index| {
-            const mark = slot orelse continue;
-            const bit = @as(u64, 1) << @intCast(index);
-            var first: ?u32 = null;
-            var last: u32 = 0;
-            for (m.live.cells, 0..) |cell, at| if (cell.cover & bit != 0) {
-                if (first == null) first = @intCast(at);
-                last = @intCast(at + 1);
-            };
-            try expected.append(arena, .{ .start = first.?, .id = mark.id, .end = last, .atomic = mark.atomic });
-        }
-        std.mem.sort(Expected, expected.items, {}, struct {
-            fn lessThan(_: void, a: Expected, b: Expected) bool {
-                return a.start < b.start or (a.start == b.start and a.id < b.id);
-            }
-        }.lessThan);
-        const actual = eb.tb.marks();
-        if (actual.len != expected.items.len) return "marks";
+        if (!std.mem.eql(u8, m.text(&expected_text), try e.text(&actual_text))) return "text";
+        const info = try e.info();
+        if (@intFromBool(m.canUndo()) != info.can_undo or @intFromBool(m.canRedo()) != info.can_redo) return "history";
+        const expected = try m.spans(arena);
+        const actual = try e.marks(arena);
+        if (actual.len != expected.len) return "marks";
         const stops = try m.stops(arena);
-        for (actual, expected.items) |mark, want| {
-            if (mark.id != want.id or mark.start_byte != want.start or mark.end_byte != want.end or mark.atomic != want.atomic) return "marks";
-            const offsets = eb.markOffsets(mark);
-            if (offsets.start != Model.offsetAt(stops, want.start) or offsets.end != Model.offsetAt(stops, want.end)) return "offsets";
+        for (actual, expected) |mark, want| {
+            if (mark.id != want.id or mark.start_byte != want.start or mark.end_byte != want.end or (mark.flags & ot.OT_EDIT_MARK_ATOMIC != 0) != want.atomic) return "marks";
+            if (mark.start != Model.offsetAt(stops, want.start) or mark.end != Model.offsetAt(stops, want.end)) return "offsets";
         }
+        if (try e.end() != stops[stops.len - 1][1]) return "width";
         return null;
     }
 };
 
+/// Whether an atomic mark (cursor offsets) strictly contains `offset`.
+fn surrounds(atomic: []const [2]u32, offset: u32) bool {
+    for (atomic) |span| if (span[0] < offset and offset < span[1]) return true;
+    return false;
+}
+
+/// Whether no two atomic marks overlap.
+fn apart(atomic: []const [2]u32) bool {
+    for (atomic, 0..) |a, i| for (atomic[i + 1 ..]) |b| if (a[0] < b[1] and b[0] < a[1]) return false;
+    return true;
+}
+
+/// Where the header's rule takes Left or Right from stop `from` outside atomic marks that do not
+/// overlap: Right from a mark's start, or from one cell before it, to its end; Left from its end
+/// one unit before its start, or to its start when a mark touches it there; otherwise one unit.
+fn atomicStep(stops: []const [2]u32, atomic: []const [2]u32, from: u32, right: bool) u32 {
+    const index = for (stops, 0..) |stop, i| {
+        if (stop[1] == from) break i;
+    } else unreachable;
+    if (right) {
+        for (atomic) |span| if (span[0] == from) return span[1];
+        for (atomic) |span| if (span[0] == from + 1) return span[1];
+        return stops[@min(index + 1, stops.len - 1)][1];
+    }
+    for (atomic) |span| if (span[1] == from and span[0] < from) {
+        const at = for (stops, 0..) |stop, i| {
+            if (stop[1] == span[0]) break i;
+        } else unreachable;
+        for (atomic) |other| if (other[1] == span[0]) return span[0];
+        return stops[at -| 1][1];
+    };
+    return stops[index -| 1][1];
+}
+
 test "edit marks follow edits, undo and redo as the reference model does" {
-    var pools = TestPools.init(std.testing.allocator);
-    defer pools.deinit();
-    var harness: Harness = .{ .pools = &pools };
+    var options = std.mem.zeroes(ot.ot_context_options);
+    options.struct_size = @sizeOf(ot.ot_context_options);
+    options.abi_version = ot.OT_CONTEXT_ABI_VERSION;
+    options.object_capacity = 8;
+    options.render_cells_max = 1;
+    var context: ?*ot.ot_context = null;
+    try ok(ot.ot_context_create(&options, &context));
+    defer ok(ot.ot_context_destroy(context)) catch unreachable;
+    var harness: Harness = .{ .context = context.? };
     try model.check(Harness, &harness, .{ .seeds = 256, .steps = 64 });
     // The design's invariant-3 sequence (x, xA, xAB, undo, clear, undo, redo): the redo node that a
     // history-less clear left behind keeps the marks of its own root.
@@ -739,6 +1005,7 @@ test "atomic marks: cursor rules match the hosts' tables" {
         .{ .text = "abcdefghij", .marks = &.{ .{ 2, 4 }, .{ 5, 7 } }, .from = 4, .move = .right, .to = 7 },
         // Chips that touch (a prompt whose separator spaces were deleted) are stepped over and deleted one at a time.
         .{ .text = "abcdefghij", .marks = &.{ .{ 1, 3 }, .{ 3, 5 } }, .from = 0, .move = .right, .to = 3 },
+        .{ .text = "abab", .marks = &.{ .{ 1, 2 }, .{ 2, 4 } }, .from = 1, .move = .right, .to = 2 },
         .{ .text = "xx @a@b@c yy", .marks = &.{ .{ 3, 5 }, .{ 5, 7 }, .{ 7, 9 } }, .from = 2, .move = .right, .to = 5 },
         .{ .text = "xx @a@b@c yy", .marks = &.{ .{ 3, 5 }, .{ 5, 7 }, .{ 7, 9 } }, .from = 9, .move = .left, .to = 7 },
         .{ .text = "xx @a@b@c yy", .marks = &.{ .{ 3, 5 }, .{ 5, 7 }, .{ 7, 9 } }, .from = 5, .move = .backspace, .to = 3, .after = "xx @b@c yy" },
@@ -824,15 +1091,6 @@ test "atomic marks: cursor rules match the hosts' tables" {
     try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, editor_abi.ot_edit_buffer_command(&owner, &id, c.OT_EDIT_MOVE_UP, c.OT_EDIT_ATOMIC));
     try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, editor_abi.ot_editor_view_command(&owner, &view, c.OT_EDITOR_GOTO_LINE_END, c.OT_EDIT_ATOMIC));
     try std.testing.expectEqual(c.OT_INVALID_ARGUMENT, editor_abi.ot_editor_view_command(&owner, &view, c.OT_EDITOR_MOVE_UP, c.OT_EDIT_ATOMIC + 1));
-}
-
-/// Whether an atomic mark strictly contains cursor offset `offset`.
-fn surrounds(eb: *const EditBuffer, offset: u32) bool {
-    for (eb.tb.marks()) |mark| {
-        const span = eb.markOffsets(mark);
-        if (mark.atomic and span.start < offset and offset < span.end) return true;
-    }
-    return false;
 }
 
 fn expectSameLines(marked: *EditBuffer, legacy: *EditBuffer) !void {

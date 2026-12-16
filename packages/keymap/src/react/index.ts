@@ -9,6 +9,7 @@ import {
   type TargetMode,
 } from "../index.js"
 import { createLayerSlot } from "../services/extension-context.js"
+import type { LayerInput } from "../types.js"
 import {
   createElement,
   createContext,
@@ -39,12 +40,13 @@ export interface UseBindingsTargetRef<TRenderable extends Renderable = Renderabl
   current: TRenderable | null
 }
 
-export interface UseBindingsLayer<TRenderable extends Renderable = Renderable> extends Omit<
-  Layer<Renderable, KeyEvent>,
-  "target" | "targetMode"
+export interface UseBindingsLayer<TRenderable extends Renderable = Renderable> extends LayerInput<
+  Renderable,
+  KeyEvent
 > {
   targetRef?: UseBindingsTargetRef<TRenderable>
   targetMode?: TargetMode
+  [key: string]: unknown
 }
 
 function resolveBindingsTarget(targetRef: UseBindingsTargetRef | undefined): Renderable | undefined {
@@ -133,7 +135,7 @@ export function useBindings<TRenderable extends Renderable = Renderable>(
     }
 
     registeredRef.current = { layer, targetMode, target }
-    const { targetRef: _targetRef, targetMode: _targetMode, ...baseLayer } = layer
+    const { targetRef: _targetRef, targetMode: _targetMode, ...baseLayer } = layer as Layer<Renderable, KeyEvent>
     replaceLayer(targetMode ? target && { ...baseLayer, target, targetMode } : baseLayer)
   })
 }

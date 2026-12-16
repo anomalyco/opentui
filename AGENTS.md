@@ -3,8 +3,11 @@
 ## Engineering
 
 - Reuse existing seams; do not duplicate policy, ownership, or state across TypeScript, Zig, and framework layers.
-- For bug fixes, first add a focused regression test of observable behavior or invariants. If automation is impossible,
-  record the evidence and remaining manual verification; do not substitute contract sketches or guesses.
+- For bug fixes, check the fix against observable behavior or invariants. Keep the bug from returning with the
+  smallest check: a row or assertion in an existing test, not a new test file or harness. Add a new test only when
+  nothing existing can hold the case, and keep it small. Don't add tests beyond that; simplify or remove low-value ones
+  instead. If automation is impossible, record the evidence and remaining manual verification; do not substitute
+  contract sketches or guesses.
 - Make native ownership explicit; clean up handles, callbacks, buffers, and listeners on every exit path. Bound
   input-driven work and test lifecycle failures.
 - Do not interchange byte lengths, code points, graphemes, and terminal display-cell widths.
@@ -46,9 +49,9 @@ terminal or platform is unavailable locally.
 - `crates/opentui-sys/src/generated.rs` is generated: `bun run generate:abi` in `packages/core` writes it and `check:abi`
   checks it. Do not edit it.
 - The crates link `packages/native/lib/<target>`, so build native first. `OPENTUI_LIB_DIR` overrides the path.
-- Run the narrowest test first (`cargo test -p opentui --test <file>`; `tests/lifecycle.rs` also needs the examples
-  built), then `sh packages/rust/test.sh shared`, and `static` on Linux and macOS when linking changes. `rustfmt.toml`
-  is the Rust formatting source of truth.
+- Run the narrowest test first (`cargo test -p opentui --test <file>`; `tests/lifecycle.rs` also needs the
+  examples built), then `sh packages/rust/test.sh shared`, and `static` on Linux and macOS when linking changes.
+  `rustfmt.toml` is the Rust formatting source of truth.
 - A change to `opentui.h` also runs `sh packages/rust/test.sh shared` and fixes the crates in the same pull request.
 - The crates carry `@opentui/core`'s version; `prepare-release` sets it.
 

@@ -1,4 +1,4 @@
-import type { ClientInfo, Connection } from "ssh2"
+import type { AuthContext, ClientInfo, Connection } from "ssh2"
 import type { Authenticator } from "./auth.js"
 import { createSessionBridge, DEFAULT_PTY, isClientEnvValue, type PtyInfo, type SessionBridge } from "./bridge.js"
 import { type RuntimeMiddleware, runSession } from "./run-session.js"
@@ -51,6 +51,14 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
     clients.add(client)
     let connected = true
     let connectionSessions = 0
+    const socket = client._sock
+    // ssh2 reads on while its answers wait. Before login, let the client read them first.
+    const waitForClient = () => {
+      if (socket.writableLength > 64 * 1024) socket.pause()
+    }
+    socket.on("data", waitForClient)
+    socket.on("drain", () => socket.resume())
+    socket.on("finish", () => socket.resume()) // An ending socket never drains.
 
     // Updated once authentication accepts a real identity.
     let identity: Identity = { method: "none", username: "unknown" }
@@ -58,15 +66,28 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
     // `ClientInfo` and ssh2 exposes no public accessor, so we don't surface it.)
     const remoteAddress = toRemoteAddress(info.ip, info.port)
 
-    client.on("authentication", async (ctx) => {
+    const answerLogin = async (ctx: AuthContext) => {
       const outcome = await authenticator.handle(ctx)
       if (!connected) return
       if (outcome.type === "reject") return ctx.reject(outcome.methods)
       if (outcome.type === "accept") identity = outcome.identity
+      // ssh2 reads an offered `rsa-sha2-256` or `rsa-sha2-512` as `ssh-rsa` plus a hash, and would answer `ssh-rsa`.
+      // The answer must name the offered algorithm (RFC 4252 section 7); OpenSSH 10.6 disconnects otherwise.
+      if (outcome.type === "acceptProbe" && ctx.method === "publickey" && ctx.hashAlgo) {
+        ctx.key.algo = ctx.hashAlgo.replace("sha", "rsa-sha2-")
+      }
       return ctx.accept()
-    })
+    }
+    // ssh2 throws when it can't answer a malformed or out-of-order request. Only this client may be lost.
+    client.on("authentication", (ctx) =>
+      answerLogin(ctx).catch((err) => {
+        safe.report(err)
+        ignoreErrors(() => client.end())
+      }),
+    )
 
     client.on("ready", () => {
+      socket.removeListener("data", waitForClient)
       client.on("session", (acceptSession) => {
         const sshSession = acceptSession()
         let pty: PtyInfo = DEFAULT_PTY
@@ -121,6 +142,8 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
           let channel: ReturnType<typeof accept> | undefined
           try {
             channel = accept()
+            // ssh2 would never finish a write to this channel, and would block the whole server.
+            if (channel.outgoing.packetSize === 0) throw new Error("the client's channel accepts no data")
             // Keep each shell's teardown tied to its own bridge; `activeBridge` may
             // be replaced if the client opens another shell on the same SSH session.
             const shellBridge = createSessionBridge(channel, {
@@ -179,9 +202,7 @@ export function createConnectionHandler(dependencies: ConnectionDependencies): {
       ignoreErrors(() => client.end())
       // Force the socket shut: client.end() is a graceful half-close that hangs
       // net.Server.close() if the peer is already gone.
-      ignoreErrors(() => {
-        ;(client as unknown as { _sock?: { destroy?: () => void } })._sock?.destroy?.()
-      })
+      ignoreErrors(() => client._sock.destroy())
     }
     clients.clear()
   }

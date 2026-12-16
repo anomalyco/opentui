@@ -76,12 +76,19 @@ const Transfer = struct {
 const Provider = struct {
     connection: *Connection,
     source: *WlProxy,
-    primary: bool,
+    // Publication order on the connection.
+    sequence: u64 = 0,
     data: []u8,
     transfers: []Transfer,
     transfer_count: u32 = 0,
     transfer_cursor: u32 = 0,
     cancelled: bool = false,
+
+    fn droppedBefore(self: *const Provider, other: *const Provider) bool {
+        const reading = self.transfer_count > 0;
+        if (reading != (other.transfer_count > 0)) return !reading;
+        return self.sequence < other.sequence;
+    }
 };
 
 pub const MimeMatch = struct {
@@ -147,6 +154,7 @@ pub const Connection = struct {
     providers: [MAX_PROVIDERS]?*Provider = @splat(null),
     clipboard_provider: ?*Provider = null,
     primary_provider: ?*Provider = null,
+    provider_sequence: u64 = 0,
     provider_cursor: u8 = 0,
     is_wsl: bool = false,
     // WSLg keeps its socket here, and an XDG_RUNTIME_DIR that does not link it hides it
@@ -396,8 +404,6 @@ pub const Connection = struct {
         if (primary and !self.primary_supported) return .unsupported;
         const manager = self.manager orelse return self.selectionFailure(.protocol);
         const device = self.device orelse return self.selectionFailure(.protocol);
-        if (!self.canPublishProvider(primary)) return self.selectionFailure(.provider);
-        const slot = self.freeProviderSlot() orelse return self.selectionFailure(.provider);
         const provider = self.allocator.create(Provider) catch return self.selectionFailure(.provider);
         const transfers = self.allocator.alloc(Transfer, self.max_provider_transfers) catch {
             self.allocator.destroy(provider);
@@ -411,7 +417,6 @@ pub const Connection = struct {
         provider.* = .{
             .connection = self,
             .source = source,
-            .primary = primary,
             .data = data,
             .transfers = transfers,
         };
@@ -442,7 +447,9 @@ pub const Connection = struct {
         }
         const previous = if (primary) self.primary_provider else self.clipboard_provider;
         if (previous) |old| self.retireProvider(old);
-        slot.* = provider;
+        self.provider_sequence += 1;
+        provider.sequence = self.provider_sequence;
+        self.takeProviderSlot().* = provider;
         if (primary) self.primary_provider = provider else self.clipboard_provider = provider;
         return if (flush_result == .complete) .ok else .committed;
     }
@@ -679,19 +686,20 @@ pub const Connection = struct {
         return self.displayHealthy();
     }
 
-    fn freeProviderSlot(self: *Connection) ?*?*Provider {
-        for (&self.providers) |*slot| if (slot.* == null) return slot;
-        return null;
-    }
-
-    fn canPublishProvider(self: *Connection, primary: bool) bool {
+    // A slot for a newly published provider. Both selections share the slots, which bound the text
+    // held for pastes. When all are taken, the oldest replaced provider goes, one nobody reads first.
+    // A current provider never goes: the caller retired its own selection's, so at most one is left.
+    fn takeProviderSlot(self: *Connection) *?*Provider {
         self.reclaimCancelledProviders();
-        var count: u8 = 0;
-        for (self.providers) |candidate| {
-            const provider = candidate orelse continue;
-            if (provider.primary == primary) count += 1;
+        var oldest: ?*?*Provider = null;
+        for (&self.providers) |*slot| {
+            const provider = slot.* orelse return slot;
+            if (provider == self.clipboard_provider or provider == self.primary_provider) continue;
+            if (oldest == null or provider.droppedBefore(oldest.?.*.?)) oldest = slot;
         }
-        return count < 2;
+        const slot = oldest.?;
+        self.freeProvider(slot.*.?);
+        return slot;
     }
 
     fn reclaimCancelledProviders(self: *Connection) void {
@@ -2273,7 +2281,6 @@ test "Wayland failed connection cancels providers and frees idle generations" {
     provider.* = .{
         .connection = &connection,
         .source = @ptrFromInt(1),
-        .primary = false,
         .data = &.{},
         .transfers = try std.testing.allocator.alloc(Transfer, 1),
     };
@@ -2297,7 +2304,6 @@ test "Wayland failed connection lets active transfers drain but rejects new send
     provider.* = .{
         .connection = &connection,
         .source = @ptrFromInt(1),
-        .primary = false,
         .data = &.{},
         .transfers = try std.testing.allocator.alloc(Transfer, 1),
         .transfer_count = 1,
@@ -2331,7 +2337,6 @@ test "Wayland retired provider accepts queued sends until compositor cancellatio
     var provider: Provider = .{
         .connection = &connection,
         .source = undefined,
-        .primary = false,
         .data = &.{},
         .transfers = &transfers,
     };
@@ -2348,43 +2353,69 @@ test "Wayland retired provider accepts queued sends until compositor cancellatio
     finishProviderTransfer(&provider, 0);
 }
 
-test "Wayland reserves provider capacity independently for each selection" {
-    var connection: Connection = undefined;
-    var current: Provider = undefined;
-    current.primary = false;
-    var retired: Provider = undefined;
-    retired.primary = false;
-    connection.clipboard_provider = &current;
-    connection.primary_provider = null;
-    connection.providers = .{ &current, &retired, null, null };
+test "Wayland publication drops the oldest replaced provider, one nobody reads first" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const symbols = testSymbols();
+    // Every slot is taken. Slot 0 is the clipboard selection the publication replaces, slot 2 the
+    // current primary selection, the oldest of all, and slots 1 and 3 replaced providers.
+    const rows = [_]struct { reading: [MAX_PROVIDERS]bool, dropped: usize }{
+        .{ .reading = .{ false, false, false, false }, .dropped = 1 },
+        .{ .reading = .{ false, true, false, false }, .dropped = 3 },
+        .{ .reading = .{ false, true, false, true }, .dropped = 0 },
+        .{ .reading = .{ true, true, false, true }, .dropped = 1 },
+    };
+    for (rows) |row| {
+        var connection = testReadyConnection(&symbols, .{ .result = 0, .errno = .SUCCESS });
+        for (&connection.providers, [_]u64{ 3, 1, 0, 2 }, row.reading, 0..) |*slot, sequence, reading, index| {
+            const provider = try std.testing.allocator.create(Provider);
+            provider.* = .{
+                .connection = &connection,
+                .source = @ptrFromInt(10 + index),
+                .sequence = sequence,
+                .data = &.{},
+                .transfers = try std.testing.allocator.alloc(Transfer, 1),
+            };
+            slot.* = provider;
+            if (!reading) continue;
+            const pipe = try posix_io.pipe(.{ .CLOEXEC = true });
+            posix_io.close(pipe[0]);
+            provider.transfers[0] = .{ .fd = pipe[1], .last_progress_ns = 0 };
+            provider.transfer_count = 1;
+        }
+        connection.provider_sequence = 3;
+        connection.clipboard_provider = connection.providers[0];
+        connection.primary_provider = connection.providers[2];
+        var expected = connection.providers;
 
-    try std.testing.expect(!connection.canPublishProvider(false));
-    try std.testing.expect(connection.canPublishProvider(true));
-    connection.clipboard_provider = null;
-    try std.testing.expect(!connection.canPublishProvider(false));
-    connection.providers[1] = null;
-    try std.testing.expect(connection.canPublishProvider(false));
+        try std.testing.expectEqual(SelectionResult.ok, connection.publishText(false, &.{}));
+        try std.testing.expectEqual(4, connection.clipboard_provider.?.sequence);
+        expected[row.dropped] = connection.clipboard_provider;
+        const same = std.mem.eql(?*Provider, &expected, &connection.providers);
+        connection.releaseProviders();
+        try std.testing.expect(same);
+    }
 }
 
-test "Wayland publication reclaims cancelled providers before checking capacity" {
+test "Wayland publication reclaims cancelled providers before dropping a replaced one" {
     const symbols = testSymbols();
     var connection = testReadyConnection(&symbols, .{ .result = 0, .errno = .SUCCESS });
 
-    for (connection.providers[0..2], 0..) |*slot, index| {
+    for (&connection.providers, 0..) |*slot, index| {
         const provider = try std.testing.allocator.create(Provider);
         provider.* = .{
             .connection = &connection,
             .source = @ptrFromInt(10 + index),
-            .primary = false,
             .data = &.{},
             .transfers = try std.testing.allocator.alloc(Transfer, 1),
-            .cancelled = index == 1,
+            .cancelled = index == 3,
         };
         slot.* = provider;
     }
-    connection.clipboard_provider = connection.providers[0];
+    const current = connection.providers[0];
+    connection.clipboard_provider = current;
 
     try std.testing.expectEqual(SelectionResult.ok, connection.publishText(false, &.{}));
+    try std.testing.expect(current == connection.providers[0]);
     connection.releaseProviders();
 }
 
@@ -2399,7 +2430,6 @@ test "Wayland clear retires the current provider at the generation bound" {
     var old: Provider = .{
         .connection = &connection,
         .source = @ptrFromInt(4),
-        .primary = false,
         .data = &.{},
         .transfers = &old_transfers,
         .transfer_count = 1,
@@ -2407,7 +2437,6 @@ test "Wayland clear retires the current provider at the generation bound" {
     var current: Provider = .{
         .connection = &connection,
         .source = @ptrFromInt(5),
-        .primary = false,
         .data = &.{},
         .transfers = &current_transfers,
         .transfer_count = 1,
@@ -2536,7 +2565,6 @@ test "Wayland local marshal failure preserves the current provider" {
     var current: Provider = .{
         .connection = &connection,
         .source = @ptrFromInt(8),
-        .primary = false,
         .data = &.{},
         .transfers = &transfers,
     };
@@ -2557,7 +2585,6 @@ test "Wayland failed source offer does not replace the current provider" {
     var current: Provider = .{
         .connection = &connection,
         .source = @ptrFromInt(8),
-        .primary = false,
         .data = &.{},
         .transfers = &transfers,
     };

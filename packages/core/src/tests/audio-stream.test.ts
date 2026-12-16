@@ -1850,14 +1850,10 @@ test("Disposal settles even when a byte source does not finish cancelling", asyn
 })
 
 test("Audio honors startup and resume thresholds and counts underruns once per starvation", async () => {
-  const fixture = new Uint8Array(await readFile(MP3_URL))
-  const startupFixture = new Uint8Array(await readFile(MP3_HIGH_BITRATE_URL))
-  const longFixture = new Uint8Array(await readFile(MP3_5S_URL))
   let sourceController!: ReadableStreamDefaultController<Uint8Array>
   const source = new ReadableStream<Uint8Array>({
     start(controller) {
       sourceController = controller
-      controller.enqueue(startupFixture)
     },
   })
   const audio = Audio.create({ autoStart: false })
@@ -1865,24 +1861,31 @@ test("Audio honors startup and resume thresholds and counts underruns once per s
   expect(audio.startMixer()).toBe(true)
 
   const stream = await audio.playStream(source, {
+    format: "pcm",
+    sampleFormat: "f32le",
+    sampleRate: SAMPLE_RATE,
+    channels: 1,
     buffer: { capacityMs: 3000, startupMs: 1200, resumeMs: 500 },
   })
-  await waitFor(
-    () => stream.getStats().bufferedDurationMs >= 500,
-    "Audio stream did not decode the initial buffering payload",
-  )
+  // PCM decodes frame for frame, so each payload is fully buffered before the mixer can starve the stream.
+  let written = 0n
+  const write = async (ms: number): Promise<void> => {
+    sourceController.enqueue(new Uint8Array(new Float32Array((SAMPLE_RATE * ms) / 1000).fill(0.25).buffer))
+    written += BigInt((SAMPLE_RATE * ms) / 1000)
+    await waitFor(() => stream.getStats().framesDecoded === written, `Audio stream did not decode ${ms} ms of PCM`)
+  }
+  await write(1000)
 
-  const beforeStartup = stream.getStats()
   for (let block = 0; block < 8; block += 1) {
     const mixed = audio.mixFrames(2048, 2)
     expect(mixed).not.toBeNull()
     expect(hasSignal(mixed ?? new Float32Array())).toBe(false)
   }
   expect(stream.getStats().state).toBe("buffering")
-  expect(stream.getStats().framesPlayed).toBe(beforeStartup.framesPlayed)
+  expect(stream.getStats().framesPlayed).toBe(0n)
   expect(stream.getStats().underruns).toBe(0)
 
-  sourceController.enqueue(longFixture)
+  await write(1000)
   let heardStartup = false
   await waitFor(
     () => stream.getStats().state === "playing" && heardStartup,
@@ -1910,7 +1913,7 @@ test("Audio honors startup and resume thresholds and counts underruns once per s
   expect(stream.getStats().framesPlayed).toBe(firstUnderrunFrames)
   expect(stream.getStats().underruns).toBe(1)
 
-  sourceController.enqueue(fixture)
+  await write(1000)
   let heardResume = false
   await waitFor(
     () => stream.getStats().state === "playing" && heardResume,

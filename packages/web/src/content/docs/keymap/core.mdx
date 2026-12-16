@@ -328,7 +328,8 @@ The return type is `RunCommandResult`:
 | `error`                  | Resolution, matching, or execution threw synchronously.  |
 
 A command can return its own `RunCommandResult`. A synchronous `false` tries the next command in the chain.
-A returned promise counts as handled immediately. A later rejection emits an `error` diagnostic.
+A returned promise counts as handled immediately. A later rejection emits an `error` diagnostic. Any other returned
+value counts as handled.
 
 ## Command queries
 

@@ -7,11 +7,14 @@ use crate::native::{EditBuffer, EditorView, SelectionColors, SyntaxStyle, WrapMo
 use crate::style::Color;
 use crate::syntax::SyntaxTheme;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Multi-line text editing with Core's key bindings, undo, wrapping, mouse selection, and paste.
 ///
-/// The area grows with its content unless its height is set. Alt+Enter calls [`Self::on_submit`]. Change the keys
-/// with [`Self::bind`] and [`Self::unbind`]; [`EditorAction`] lists what they can do.
+/// The area grows with its content unless its height is set. Alt+Enter calls [`Self::on_submit`]. A paste loses its
+/// escape sequences as with [`strip_ansi_sequences`](crate::input::strip_ansi_sequences) and its control characters
+/// but tab and line breaks, as in Core. Change the keys with [`Self::bind`] and [`Self::unbind`]; [`EditorAction`]
+/// lists what they can do.
 ///
 /// With the `tree-sitter` feature, [`Self::filetype`] highlights the text as it is edited; see
 /// [`syntax`](crate::syntax).
@@ -66,12 +69,14 @@ impl Textarea {
     }
 
     /// Replaces the text, clears undo history, and moves the cursor to the end. Does not call change handlers.
+    /// Control characters and escape sequences stay, shown as notation such as `^G`, while a paste strips them.
     pub fn set_text(&self, text: impl AsRef<str>) -> Self {
         self.0.set_text(text.as_ref());
         self.clone()
     }
 
-    /// Inserts text at the cursor as an undoable edit, replacing any selection, and calls change handlers.
+    /// Inserts text at the cursor as an undoable edit, replacing any selection, and calls change handlers. Control
+    /// characters stay, as with [`Self::set_text`].
     pub fn insert(&self, text: impl AsRef<str>) -> Self {
         self.0.insert_notifying(text.as_ref());
         self.clone()
@@ -97,9 +102,10 @@ impl Textarea {
         self.clone()
     }
 
-    /// The styles for highlighted text. It starts as [`SyntaxTheme::from_theme`] for the app's theme.
-    pub fn syntax_theme(&self, theme: SyntaxTheme) -> Self {
-        self.0.set_syntax_theme(theme);
+    /// The styles for highlighted text. It starts as [`SyntaxTheme::from_theme`] for the app's theme. Textareas given
+    /// clones of one `Arc` share the theme.
+    pub fn syntax_theme(&self, theme: impl Into<Arc<SyntaxTheme>>) -> Self {
+        self.0.set_syntax_theme(theme.into());
         self.clone()
     }
 

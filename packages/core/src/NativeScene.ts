@@ -589,7 +589,7 @@ export class NativeScene {
 
   setTextSelection(
     renderable: Renderable,
-    operation: "set" | "update" | "reset",
+    operation: "set" | "update" | "reset" | "colors",
     bounds: LocalSelectionBounds | null,
     bg?: RGBA,
     fg?: RGBA,
@@ -683,7 +683,7 @@ export class NativeScene {
         if (this.stopped || this.renderer.controlState === RendererControlState.EXPLICIT_SUSPENDED) return
         if (++visits > maxHostRequests) throw new Error("Native scene lifecycle work limit exceeded")
         if (!renderable.isDestroyed) {
-          renderable.onLifecyclePass?.call(renderable)
+          renderable._runLifecyclePass()
         }
       }
     }

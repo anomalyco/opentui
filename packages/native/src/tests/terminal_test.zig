@@ -211,23 +211,11 @@ test "graphics detection - tmux ignores unowned Kitty replies" {
 
     var known_tmux = Terminal.init(.{ .env_map = &env });
     known_tmux.processCapabilityResponse("\x1b_Gi=31337;OK\x1b\\");
-    try testing.expect(!known_tmux.kitty_graphics_queried);
     try testing.expect(!known_tmux.caps.kitty_graphics);
 
     var late_tmux = Terminal.init(.{});
     late_tmux.processCapabilityResponse("\x1b_Gi=31337;OK\x1b\\\x1bP>|tmux 3.5a\x1b\\");
-    try testing.expect(!late_tmux.kitty_graphics_queried);
     try testing.expect(!late_tmux.caps.kitty_graphics);
-}
-
-test "tmux reports focus tracking without DECRQM" {
-    var env = std.process.Environ.Map.init(testing.allocator);
-    defer env.deinit();
-    try env.put("TMUX", "/tmp/tmux-1000/default,12345,0");
-
-    var term = Terminal.init(.{ .env_map = &env });
-    term.processCapabilityResponse("\x1bP>|tmux 3.5a\x1b\\");
-    try testing.expect(term.caps.focus_tracking);
 }
 
 test "graphics identity - query response upgrades an unknown terminal" {
@@ -314,20 +302,17 @@ test "late tmux detection clears its Sixel DA response" {
     term.processCapabilityResponse("\x1b[?1;2;4c\x1bP>|tmux 3.7b\x1b\\");
     try testing.expect(term.isInTmux());
     try testing.expect(!term.caps.sixel);
-    try testing.expect(!term.sixel_queried);
     try testing.expect(!term.refusesForcedSixel());
 
     var da_first = Terminal.init(.{});
     da_first.processCapabilityResponse("\x1b[?1;2;4c");
     da_first.processCapabilityResponse("\x1bP>|tmux 3.7b\x1b\\");
     try testing.expect(!da_first.caps.sixel);
-    try testing.expect(!da_first.sixel_queried);
 
     var da_last = Terminal.init(.{});
     da_last.processCapabilityResponse("\x1bP>|tmux 3.7b\x1b\\");
     da_last.processCapabilityResponse("\x1b[?1;2;4c");
     try testing.expect(!da_last.caps.sixel);
-    try testing.expect(!da_last.sixel_queried);
 }
 
 test "graphics identity - environment name alone is not authoritative" {
@@ -1017,29 +1002,19 @@ test "environment overrides - Rex hyperlinks match exact TERM and XTVersion name
     }
 }
 
+// FORCE_HYPERLINK wins over TERM and every XTVERSION reply, also in an auto-detected remote session.
 test "environment overrides - FORCE_HYPERLINK forces hyperlink support" {
-    const enabled_values = [_][]const u8{ "1", "" };
-    for (enabled_values) |value| {
-        var env = std.process.Environ.Map.init(testing.allocator);
-        defer env.deinit();
-        try env.put("TERM", "xterm-256color");
-        try env.put("ZELLIJ", "0");
-        try env.put("FORCE_HYPERLINK", value);
-
-        const term = Terminal.init(.{ .env_map = &env });
-        try testing.expect(term.caps.hyperlinks);
-    }
-
-    var env = std.process.Environ.Map.init(testing.allocator);
-    defer env.deinit();
-    try env.put("TERM", "xterm-kitty");
-    try env.put("FORCE_HYPERLINK", "0");
-
-    var term = Terminal.init(.{ .env_map = &env });
-    try testing.expect(!term.caps.hyperlinks);
-
-    term.processCapabilityResponse("\x1bP>|kitty(0.40.1)\x1b\\");
-    try testing.expect(!term.caps.hyperlinks);
+    const replies = [_][]const u8{ "", "\x1bP>|tmux 3.5a\x1b\\", "\x1bP>|kitty(0.40.1)\x1b\\" };
+    for ([_]bool{ false, true }) |remote| for ([_][]const u8{ "1", "", "0" }) |value| for (replies) |reply| {
+        var term = Terminal.init(.{ .remote_mode = .auto });
+        defer term.deinit();
+        if (remote) try term.setHostEnvVar(testing.allocator, "SSH_CONNECTION", "1");
+        try term.setHostEnvVar(testing.allocator, "TERM", "xterm-kitty");
+        try term.setHostEnvVar(testing.allocator, "FORCE_HYPERLINK", value);
+        if (reply.len > 0) term.processCapabilityResponse(reply);
+        try testing.expectEqual(remote, term.caps.remote);
+        try testing.expectEqual(!std.mem.eql(u8, value, "0"), term.caps.hyperlinks);
+    };
 }
 
 test "parseXtversion - terminal name only" {
@@ -1181,6 +1156,10 @@ test "queryTerminalSend - one DA1 follows DECRQM 2026, and sentinel mode leaves 
         const moved = try std.mem.replaceOwned(u8, testing.allocator, clock.getWritten(), da1, "");
         defer testing.allocator.free(moved);
         try testing.expectEqualStrings(moved, sentinel.getWritten());
+        // ConEmu holds a write's last `ESC \` and then skips two bytes of the next write: setup's `ESC [` of `?1049h`.
+        for ([_][]const u8{ clock.getWritten(), sentinel.getWritten() }) |batch| {
+            try testing.expectEqual(@as(u8, '['), batch[std.mem.findScalarLast(u8, batch, 0x1b).? + 1]);
+        }
     }
 }
 
@@ -1483,8 +1462,7 @@ test "writeClipboard - generates basic OSC52 sequence" {
     try term.writeClipboard(&writer, .clipboard, "hello");
 
     const output = writer.getWritten();
-    // Should be: ESC]52;c;aGVsbG8=ESC\
-    try testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x1b\\", output);
+    try testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x07", output);
 }
 
 test "writeClipboard - maps every selection target to its OSC 52 byte" {
@@ -1492,10 +1470,10 @@ test "writeClipboard - maps every selection target to its OSC 52 byte" {
         target: Terminal.ClipboardTarget,
         expected: []const u8,
     }{
-        .{ .target = .clipboard, .expected = "\x1b]52;c;eA==\x1b\\" },
-        .{ .target = .primary, .expected = "\x1b]52;p;eA==\x1b\\" },
-        .{ .target = .select, .expected = "\x1b]52;s;eA==\x1b\\" },
-        .{ .target = .secondary, .expected = "\x1b]52;q;eA==\x1b\\" },
+        .{ .target = .clipboard, .expected = "\x1b]52;c;eA==\x07" },
+        .{ .target = .primary, .expected = "\x1b]52;p;eA==\x07" },
+        .{ .target = .select, .expected = "\x1b]52;s;eA==\x07" },
+        .{ .target = .secondary, .expected = "\x1b]52;q;eA==\x07" },
     };
 
     for (cases) |case| {
@@ -1625,7 +1603,7 @@ test "writeClipboard - emits optimistically when XTGETTCAP state is unknown" {
     defer writer.deinit();
     try term.writeClipboard(&writer, .clipboard, "test");
 
-    try testing.expectEqualStrings("\x1b]52;c;dGVzdA==\x1b\\", writer.getWritten());
+    try testing.expectEqualStrings("\x1b]52;c;dGVzdA==\x07", writer.getWritten());
 }
 
 test "writeClipboard - writes large payload without a fixed buffer limit" {
@@ -1644,9 +1622,9 @@ test "writeClipboard - writes large payload without a fixed buffer limit" {
     try term.writeClipboard(&writer, .clipboard, payload);
 
     const encoded_len = std.base64.standard.Encoder.calcSize(payload.len);
-    try testing.expectEqual(encoded_len + 9, writer.getWritten().len);
+    try testing.expectEqual(encoded_len + 8, writer.getWritten().len);
     try testing.expect(std.mem.startsWith(u8, writer.getWritten(), "\x1b]52;c;"));
-    try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x1b\\"));
+    try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x07"));
 }
 
 test "writeClipboard - writes large payload through tmux passthrough" {
@@ -1667,9 +1645,9 @@ test "writeClipboard - writes large payload through tmux passthrough" {
 
     const output = writer.getWritten();
     const encoded_len = std.base64.standard.Encoder.calcSize(payload.len);
-    try testing.expectEqual(encoded_len + 20, output.len);
+    try testing.expectEqual(encoded_len + 18, output.len);
     try testing.expect(std.mem.startsWith(u8, output, "\x1bPtmux;\x1b\x1b]52;c;"));
-    try testing.expect(std.mem.endsWith(u8, output, "\x1b\x1b\\\x1b\\"));
+    try testing.expect(std.mem.endsWith(u8, output, "\x07\x1b\\"));
 }
 
 test "writeClipboard - chunks large payload through GNU Screen passthrough" {
@@ -1712,7 +1690,7 @@ test "writeClipboard - base64 encodes raw UTF-8 bytes" {
     defer writer.deinit();
     try term.writeClipboard(&writer, .clipboard, "世界 café 🚀");
 
-    try testing.expectEqualStrings("\x1b]52;c;5LiW55WMIGNhZsOpIPCfmoA=\x1b\\", writer.getWritten());
+    try testing.expectEqualStrings("\x1b]52;c;5LiW55WMIGNhZsOpIPCfmoA=\x07", writer.getWritten());
 }
 
 test "writeClipboard - handles base64 padding and encoding chunk boundaries" {
@@ -1734,8 +1712,8 @@ test "writeClipboard - handles base64 padding and encoding chunk boundaries" {
         writer.reset();
         try term.writeClipboard(&writer, .clipboard, case.raw);
         try testing.expectEqualStrings("\x1b]52;c;", writer.getWritten()[0..7]);
-        try testing.expectEqualStrings(case.encoded, writer.getWritten()[7 .. writer.getWritten().len - 2]);
-        try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x1b\\"));
+        try testing.expectEqualStrings(case.encoded, writer.getWritten()[7 .. writer.getWritten().len - 1]);
+        try testing.expect(std.mem.endsWith(u8, writer.getWritten(), "\x07"));
     }
 
     const payload: [3 * 1024 + 1]u8 = @splat('A');
@@ -1746,7 +1724,7 @@ test "writeClipboard - handles base64 padding and encoding chunk boundaries" {
 
     writer.reset();
     try term.writeClipboard(&writer, .clipboard, &payload);
-    try testing.expectEqualSlices(u8, expected, writer.getWritten()[7 .. writer.getWritten().len - 2]);
+    try testing.expectEqualSlices(u8, expected, writer.getWritten()[7 .. writer.getWritten().len - 1]);
 }
 
 test "clipboardSequenceSize - matches plain, tmux, and Screen output" {
@@ -1807,12 +1785,14 @@ test "writeClipboard - Screen framing crosses the 252-byte boundary" {
 
 // The environment is adopted as an app forwards it, so SSH_CONNECTION makes it a remote client's. GNU screen
 // answers no query, so its TERM (forwarded by ssh) or STY names it there too; a tmux XTVERSION reply wins.
+// A nonempty TMUX or a tmux TERM there only holds back the graphics query, which tmux would show as the pane
+// title before its XTVERSION reply: a stale TMUX in front of another terminal keeps its framing and Sixel.
 // With STY and TMUX both set, a local session checks TMUX first; a remote one counts it as screen (D71a).
 test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query, also behind ssh" {
     const screen = "\x1bP\x1b]52;c;dGVzdA==\x07\x1b\\";
-    const tmux = "\x1bPtmux;\x1b\x1b]52;c;dGVzdA==\x1b\x1b\\\x1b\\";
-    const plain = "\x1b]52;c;dGVzdA==\x1b\\";
-    const Row = struct { env: []const u8, reply: []const u8 = "", mux: Terminal.Multiplexer, osc52: bool, width: utf8.WidthMethod, graphics: bool, clipboard: []const u8 };
+    const tmux = "\x1bPtmux;\x1b\x1b]52;c;dGVzdA==\x07\x1b\\";
+    const plain = "\x1b]52;c;dGVzdA==\x07";
+    const Row = struct { env: []const u8, reply: []const u8 = "", mux: Terminal.Multiplexer, osc52: bool, width: utf8.WidthMethod, graphics: bool, sixel: bool = false, clipboard: []const u8 };
     const rows = [_]Row{
         .{ .env = "STY=1.pts-0.box", .mux = .screen, .osc52 = true, .width = .wcwidth, .graphics = false, .clipboard = screen },
         .{ .env = "TERM=screen", .mux = .screen, .osc52 = true, .width = .wcwidth, .graphics = false, .clipboard = screen },
@@ -1820,10 +1800,15 @@ test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query,
         .{ .env = "TERM=screen.xterm-256color SSH_CONNECTION=1", .mux = .screen, .osc52 = true, .width = .wcwidth, .graphics = false, .clipboard = screen },
         .{ .env = "STY=1.pts-0.box TMUX=/tmp/tmux-1000/default,1,0", .mux = .tmux, .osc52 = true, .width = .wcwidth, .graphics = false, .clipboard = tmux },
         .{ .env = "STY=1.pts-0.box TMUX=/tmp/tmux-1000/default,1,0 SSH_CONNECTION=1", .mux = .screen, .osc52 = true, .width = .wcwidth, .graphics = false, .clipboard = screen },
-        .{ .env = "TERM=screen-256color TMUX=/tmp/tmux-1000/default,1,0 SSH_CONNECTION=1", .mux = .none, .osc52 = false, .width = .unicode, .graphics = true, .clipboard = plain },
+        .{ .env = "TERM=screen-256color TMUX=/tmp/tmux-1000/default,1,0 SSH_CONNECTION=1", .mux = .none, .osc52 = false, .width = .unicode, .graphics = false, .clipboard = plain },
         .{ .env = "TERM=screen-256color SSH_CONNECTION=1", .reply = "\x1bP>|tmux 3.8\x1b\\", .mux = .tmux, .osc52 = true, .width = .unicode, .graphics = false, .clipboard = tmux },
+        .{ .env = "ZELLIJ=0 TERM=tmux-256color", .mux = .zellij, .osc52 = true, .width = .wcwidth, .graphics = true, .clipboard = plain },
         .{ .env = "ZELLIJ=0 SSH_CONNECTION=1", .mux = .none, .osc52 = false, .width = .unicode, .graphics = true, .clipboard = plain },
-        .{ .env = "TERM=tmux-256color SSH_CONNECTION=1", .mux = .none, .osc52 = false, .width = .unicode, .graphics = true, .clipboard = plain },
+        .{ .env = "TMUX=/tmp/tmux-1000/default,1,0 SSH_CONNECTION=1", .mux = .none, .osc52 = false, .width = .unicode, .graphics = false, .clipboard = plain },
+        .{ .env = "TERM=tmux-256color SSH_CONNECTION=1", .mux = .none, .osc52 = false, .width = .unicode, .graphics = false, .clipboard = plain },
+        .{ .env = "TMUX=/tmp/tmux-1000/default,1,0 SSH_CONNECTION=1", .reply = "\x1bP>|tmux 3.8\x1b\\", .mux = .tmux, .osc52 = true, .width = .unicode, .graphics = false, .clipboard = tmux },
+        .{ .env = "TMUX= SSH_CONNECTION=1", .mux = .none, .osc52 = false, .width = .unicode, .graphics = true, .clipboard = plain },
+        .{ .env = "TERM=xterm-256color TMUX=/gone SSH_CONNECTION=1", .reply = "\x1b[?62;4c", .mux = .none, .osc52 = false, .width = .unicode, .graphics = false, .sixel = true, .clipboard = plain },
     };
     for (rows, 0..) |row, index| {
         errdefer std.debug.print("multiplexer row {d}\n", .{index});
@@ -1839,14 +1824,16 @@ test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query,
         if (row.reply.len > 0) term.processCapabilityResponse(row.reply);
         try testing.expectEqual(row.mux, term.multiplexer);
         try testing.expectEqual(row.osc52, term.caps.osc52);
-        try testing.expectEqual(row.mux != .none, term.caps.explicit_cursor_positioning);
+        try testing.expectEqual(row.mux == .tmux or row.mux == .screen, term.caps.explicit_cursor_positioning);
         try testing.expectEqual(row.width, term.caps.unicode);
+        try testing.expectEqual(row.sixel, term.caps.sixel);
         writer.reset();
         try term.writeClipboard(&writer, .clipboard, "test");
         try testing.expectEqualStrings(row.clipboard, writer.getWritten());
-        // A notification takes the clipboard's framing and terminator, also past one screen chunk. Screen
-        // forwards only the low byte of a code point (U+4E07 as BEL, U+4E1B as ESC, U+039C as ST, U+0134
-        // as '4'; a C locale ends its DCS at the 9C in U+00DC), so there non-ASCII text becomes spaces.
+        // A notification takes the clipboard's framing, also past one screen chunk, but ends with ST outside
+        // screen (doubled like any ESC in tmux). Screen forwards only the low byte of a code point (U+4E07 as
+        // BEL, U+4E1B as ESC, U+039C as ST, U+0134 as '4'; a C locale ends its DCS at the 9C in U+00DC), so
+        // there non-ASCII text becomes spaces.
         term.caps.notifications = true;
         for ([_]struct { Terminal.NotificationProtocol, []const u8, []const u8, ?[]const u8 }{
             .{ .osc99, "test", "99;i=opentui-1:p=body:e=1:d=1;dGVzdA==", null },
@@ -1860,7 +1847,10 @@ test "multiplexer sets clipboard framing, OSC 52, widths and the graphics query,
             writer.reset();
             try testing.expect(try term.writeNotification(testing.allocator, &writer, case[1], null));
             const sent = if (row.mux == .screen) case[3] orelse case[2] else case[2];
-            const notification = try std.mem.replaceOwned(u8, testing.allocator, row.clipboard, "52;c;dGVzdA==", sent);
+            const end = if (row.mux == .screen) "\x07" else if (row.mux == .tmux) "\x1b\x1b\\" else "\x1b\\";
+            const body = try std.mem.concat(testing.allocator, u8, &.{ sent, end });
+            defer testing.allocator.free(body);
+            const notification = try std.mem.replaceOwned(u8, testing.allocator, row.clipboard, "52;c;dGVzdA==\x07", body);
             defer testing.allocator.free(notification);
             try testing.expectEqualStrings(notification, writer.getWritten());
         }

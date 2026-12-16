@@ -1,0 +1,1030 @@
+{
+  "format": [
+    "Terminal reply vectors: what a session reports after a terminal's replies, from terminal_test.zig and the DECRPM rules in terminal.zig. Native (terminal_replies_test.zig) runs this file through the C ABI. A row is [name, reads, expected, context?].",
+    "A read is one chunk of terminal input, a string of its bytes. Every byte of a row is part of a reply: none is typed, unless context.keys is \"host\".",
+    "The host sets the session up as the bindings do: 20x4 cells, alternate screen, Kitty keyboard flag 1, the DA1 reply sentinel. It expects the sentinel and cursor reports until a DA1 reply arrives, gives each reply to the session as a capability response, and reads the capabilities.",
+    "expected lists what must hold: +NAME or -NAME for a capability flag (OT_CAP_NAME in lowercase) or xtversion (the name came from XTVERSION); width=, multiplexer= and osc52= with the names in opentui.h; name= and version= of the terminal; unchanged: the same record as no reply gives.",
+    "context.env is the host environment, forwarded in remote mode, or in auto mode with context.mode \"auto\". context.screen \"main\" sets up without the alternate screen. context.pending [\"pixel\"]: the host asked for the pixel size and expects replies until it comes. context.keys \"host\": the row holds a row-1 cursor report after the startup one (CSI 1;2R, CSI 1;3R). Native reports it as a reply while cursor reports are expected; Core types it as a modified F3 (renderer.ts). Only the capabilities are pinned."
+  ],
+  "rows": [
+    [
+      "XTVERSION kitty",
+      ["\u001bP>|kitty(0.40.1)\u001b\\"],
+      [
+        "name=kitty",
+        "version=0.40.1",
+        "+xtversion",
+        "+osc52",
+        "+kitty_keyboard",
+        "+hyperlinks",
+        "+rgb",
+        "+kitty_graphics",
+        "-sixel",
+        "-explicit_cursor_positioning"
+      ]
+    ],
+    [
+      "XTVERSION ghostty",
+      ["\u001bP>|ghostty 1.1.3\u001b\\"],
+      [
+        "name=ghostty",
+        "version=1.1.3",
+        "+xtversion",
+        "+osc52",
+        "+hyperlinks",
+        "+rgb",
+        "+kitty_graphics",
+        "-sixel",
+        "-explicit_cursor_positioning"
+      ]
+    ],
+    [
+      "XTVERSION terminology",
+      ["\u001bP>|terminology 1.14.0\u001b\\"],
+      ["name=terminology", "version=1.14.0", "+hyperlinks", "+notifications"]
+    ],
+    [
+      "XTVERSION tmux",
+      ["\u001bP>|tmux 3.5a\u001b\\"],
+      [
+        "name=tmux",
+        "version=3.5a",
+        "multiplexer=tmux",
+        "+osc52",
+        "+explicit_cursor_positioning",
+        "-kitty_graphics",
+        "-sixel",
+        "width=wcwidth"
+      ]
+    ],
+    [
+      "XTVERSION after a cursor report in the same read",
+      ["\u001b[1;1R\u001bP>|tmux 3.5a\u001b\\"],
+      ["name=tmux", "version=3.5a", "+xtversion"]
+    ],
+    [
+      "XTVERSION with a name only",
+      ["\u001bP>|wezterm\u001b\\"],
+      ["name=wezterm", "version=", "+xtversion", "+osc52", "+hyperlinks", "+rgb"]
+    ],
+    ["empty XTVERSION", ["\u001bP>|\u001b\\"], ["unchanged", "-xtversion"]],
+    ["XTVERSION alacritty", ["\u001bP>|alacritty 0.13.0\u001b\\"], ["+explicit_cursor_positioning"]],
+    ["XTVERSION xterm.js", ["\u001bP>|xterm.js(6.0.0)\u001b\\"], ["+hyperlinks"]],
+    [
+      "XTVERSION foot without parentheses",
+      ["\u001bP>|foot 1.17.2\u001b\\"],
+      ["+osc52", "+hyperlinks", "-explicit_cursor_positioning"]
+    ],
+    ["Sixel from XTVERSION foot(1.2.0)", ["\u001bP>|foot(1.2.0)\u001b\\"], ["+sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot(1.1.0)", ["\u001bP>|foot(1.1.0)\u001b\\"], ["-sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot", ["\u001bP>|foot\u001b\\"], ["-sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot(1.10.0)", ["\u001bP>|foot(1.10.0)\u001b\\"], ["+sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot(1.2.3)", ["\u001bP>|foot(1.2.3)\u001b\\"], ["+sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot(next)", ["\u001bP>|foot(next)\u001b\\"], ["-sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot(1.2)", ["\u001bP>|foot(1.2)\u001b\\"], ["-sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot(1.2.invalid)", ["\u001bP>|foot(1.2.invalid)\u001b\\"], ["-sixel", "-kitty_graphics"]],
+    ["Sixel from XTVERSION foot(1.2.0-rc1)", ["\u001bP>|foot(1.2.0-rc1)\u001b\\"], ["-sixel", "-kitty_graphics"]],
+    [
+      "Sixel from XTVERSION foot(1.2.0-36-g7db8e06f)",
+      ["\u001bP>|foot(1.2.0-36-g7db8e06f)\u001b\\"],
+      ["+sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200620-160318-e00b076c",
+      ["\u001bP>|WezTerm 20200620-160318-e00b076c\u001b\\"],
+      ["+sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200619-000000-old",
+      ["\u001bP>|WezTerm 20200619-000000-old\u001b\\"],
+      ["-sixel", "-kitty_graphics"]
+    ],
+    ["Sixel from XTVERSION WezTerm nightly", ["\u001bP>|WezTerm nightly\u001b\\"], ["-sixel", "-kitty_graphics"]],
+    [
+      "Sixel from XTVERSION WezTerm 20200620invalid",
+      ["\u001bP>|WezTerm 20200620invalid\u001b\\"],
+      ["-sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20201340-160318-abcdef12",
+      ["\u001bP>|WezTerm 20201340-160318-abcdef12\u001b\\"],
+      ["-sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200620-256199-abcdef12",
+      ["\u001bP>|WezTerm 20200620-256199-abcdef12\u001b\\"],
+      ["-sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200620-160318-invalid!",
+      ["\u001bP>|WezTerm 20200620-160318-invalid!\u001b\\"],
+      ["-sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200620-160318-abcdef12-extra",
+      ["\u001bP>|WezTerm 20200620-160318-abcdef12-extra\u001b\\"],
+      ["+sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200620-160318-abcdef12-",
+      ["\u001bP>|WezTerm 20200620-160318-abcdef12-\u001b\\"],
+      ["-sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200620.160318.abcdef12.package",
+      ["\u001bP>|WezTerm 20200620.160318.abcdef12.package\u001b\\"],
+      ["+sixel", "-kitty_graphics"]
+    ],
+    [
+      "Sixel from XTVERSION WezTerm 20200620_160318_abcdef12_package",
+      ["\u001bP>|WezTerm 20200620_160318_abcdef12_package\u001b\\"],
+      ["+sixel", "-kitty_graphics"]
+    ],
+    ["XTVERSION names Kitty exactly", ["\u001bP>|notkitty(1.0)\u001b\\"], ["-kitty_graphics", "-sixel", "-rgb"]],
+    ["XTVERSION Kitty in capitals", ["\u001bP>|KITTY(0.47.2)\u001b\\"], ["+kitty_graphics"]],
+    ["XTVERSION names Ghostty exactly", ["\u001bP>|ghostty-wrapper 1.3.1\u001b\\"], ["-kitty_graphics"]],
+    ["XTVERSION libghostty", ["\u001bP>|libghostty\u001b\\"], ["-rgb"]],
+    ["XTVERSION Zellij", ["\u001bP>|Zellij 0.41.2\u001b\\"], ["-kitty_graphics", "-sixel", "multiplexer=zellij"]],
+    [
+      "XTVERSION Zellij in parentheses",
+      ["\u001bP>|Zellij(0.44.1)\u001b\\"],
+      ["-rgb", "multiplexer=zellij", "name=Zellij", "version=0.44.1"]
+    ],
+    ["24-bit color from XTVERSION ghostty 1.3.1", ["\u001bP>|ghostty 1.3.1\u001b\\"], ["+rgb", "+ansi256"]],
+    [
+      "24-bit color from XTVERSION WezTerm 20260716-195552-76b606ec",
+      ["\u001bP>|WezTerm 20260716-195552-76b606ec\u001b\\"],
+      ["+rgb", "+ansi256"]
+    ],
+    ["24-bit color from XTVERSION foot(1.28.0)", ["\u001bP>|foot(1.28.0)\u001b\\"], ["+rgb", "+ansi256"]],
+    ["24-bit color from XTVERSION XTerm(411)", ["\u001bP>|XTerm(411)\u001b\\"], ["+rgb", "+ansi256"]],
+    ["24-bit color from XTVERSION tmux 3.8", ["\u001bP>|tmux 3.8\u001b\\"], ["+rgb", "+ansi256"]],
+    ["notifications from XTVERSION kitty(0.46.2)", ["\u001bP>|kitty(0.46.2)\u001b\\"], ["+notifications"]],
+    ["notifications from XTVERSION ghostty 1.3.1", ["\u001bP>|ghostty 1.3.1\u001b\\"], ["+notifications"]],
+    ["notifications from XTVERSION iTerm2 3.6.9", ["\u001bP>|iTerm2 3.6.9\u001b\\"], ["+notifications"]],
+    ["notifications from XTVERSION ConEmu 230724", ["\u001bP>|ConEmu 230724\u001b\\"], ["-notifications"]],
+    [
+      "text sizing from XTVERSION kitty(0.49.2) on the main screen",
+      ["\u001bP>|kitty(0.49.2)\u001b\\"],
+      ["+explicit_width", "+scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION kitty(0.40.0) on the main screen",
+      ["\u001bP>|kitty(0.40.0)\u001b\\"],
+      ["+explicit_width", "+scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION kitty(0.39.1) on the main screen",
+      ["\u001bP>|kitty(0.39.1)\u001b\\"],
+      ["-explicit_width", "-scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION kitty(1.0.0) on the main screen",
+      ["\u001bP>|kitty(1.0.0)\u001b\\"],
+      ["+explicit_width", "+scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION kitty(0.9.0) on the main screen",
+      ["\u001bP>|kitty(0.9.0)\u001b\\"],
+      ["-explicit_width", "-scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION kitty(0.49.2) on the main screen, forced off",
+      ["\u001bP>|kitty(0.49.2)\u001b\\"],
+      ["-explicit_width", "-scaled_text"],
+      { "screen": "main", "env": { "OPENTUI_FORCE_EXPLICIT_WIDTH": "0" } }
+    ],
+    [
+      "text sizing from XTVERSION foot(1.28.0) on the main screen",
+      ["\u001bP>|foot(1.28.0)\u001b\\"],
+      ["+explicit_width", "-scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION foot(1.21.0) on the main screen",
+      ["\u001bP>|foot(1.21.0)\u001b\\"],
+      ["+explicit_width", "-scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION foot(1.20.2) on the main screen",
+      ["\u001bP>|foot(1.20.2)\u001b\\"],
+      ["-explicit_width", "-scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "text sizing from XTVERSION foot(1.28.0) on the main screen, forced off",
+      ["\u001bP>|foot(1.28.0)\u001b\\"],
+      ["-explicit_width", "-scaled_text"],
+      { "screen": "main", "env": { "OPENTUI_FORCE_EXPLICIT_WIDTH": "0" } }
+    ],
+    [
+      "text sizing from XTVERSION tmux 3.5a on the main screen",
+      ["\u001bP>|tmux 3.5a\u001b\\"],
+      ["-explicit_width", "-scaled_text"],
+      { "screen": "main" }
+    ],
+    [
+      "XTVERSION replaces the environment identity",
+      ["\u001bP>|kitty(0.40.1)\u001b\\"],
+      ["name=kitty", "version=0.40.1", "+xtversion"],
+      { "env": { "TERM_PROGRAM": "vscode", "TERM_PROGRAM_VERSION": "1.0.0" } }
+    ],
+    [
+      "malformed XTVERSION keeps no environment version",
+      ["\u001bP>|foot(\u001b\\"],
+      ["version=", "-sixel"],
+      { "env": { "TERM_PROGRAM": "foot", "TERM_PROGRAM_VERSION": "1.20.2" } }
+    ],
+    [
+      "FORCE_HYPERLINK=0 wins over XTVERSION kitty",
+      ["\u001bP>|kitty(0.40.1)\u001b\\"],
+      ["-hyperlinks"],
+      { "env": { "TERM": "xterm-kitty", "FORCE_HYPERLINK": "0" } }
+    ],
+    [
+      "XTVERSION rex",
+      ["\u001bP>|rex 0.0.1793047680-g2db882\u001b\\"],
+      ["+hyperlinks"],
+      { "env": { "TERM": "xterm-256color" } }
+    ],
+    [
+      "XTVERSION kitty in a forwarded tmux environment",
+      ["\u001bP>|kitty(0.40.1)\u001b\\"],
+      ["+rgb", "+osc52"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM": "screen-256color",
+          "TERM_PROGRAM": "iTerm.app",
+          "WT_SESSION": "test-session"
+        }
+      }
+    ],
+    [
+      "width method from XTVERSION tmux 3.5a",
+      ["\u001bP>|tmux 3.5a\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux 3.6",
+      ["\u001bP>|tmux 3.6\u001b\\"],
+      ["+explicit_cursor_positioning", "width=unicode"]
+    ],
+    [
+      "width method from XTVERSION tmux 3.6a",
+      ["\u001bP>|tmux 3.6a\u001b\\"],
+      ["+explicit_cursor_positioning", "width=unicode"]
+    ],
+    [
+      "width method from XTVERSION tmux 3.6-rc",
+      ["\u001bP>|tmux 3.6-rc\u001b\\"],
+      ["+explicit_cursor_positioning", "width=unicode"]
+    ],
+    [
+      "width method from XTVERSION tmux 3.10",
+      ["\u001bP>|tmux 3.10\u001b\\"],
+      ["+explicit_cursor_positioning", "width=unicode"]
+    ],
+    [
+      "width method from XTVERSION tmux 4.0",
+      ["\u001bP>|tmux 4.0\u001b\\"],
+      ["+explicit_cursor_positioning", "width=unicode"]
+    ],
+    [
+      "width method from XTVERSION tmux next-3.8",
+      ["\u001bP>|tmux next-3.8\u001b\\"],
+      ["+explicit_cursor_positioning", "width=unicode"]
+    ],
+    [
+      "width method from XTVERSION tmux next-3.5",
+      ["\u001bP>|tmux next-3.5\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux 2.9",
+      ["\u001bP>|tmux 2.9\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux (no version)",
+      ["\u001bP>|tmux \u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux openbsd-7.8",
+      ["\u001bP>|tmux openbsd-7.8\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux 3",
+      ["\u001bP>|tmux 3\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux 3.x",
+      ["\u001bP>|tmux 3.x\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux x.6",
+      ["\u001bP>|tmux x.6\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    [
+      "width method from XTVERSION tmux 99999999999.1",
+      ["\u001bP>|tmux 99999999999.1\u001b\\"],
+      ["+explicit_cursor_positioning", "width=wcwidth"]
+    ],
+    ["Kitty graphics reply with the query id", ["\u001b_Gi=31337;OK\u001b\\"], ["+kitty_graphics"]],
+    ["Kitty graphics reply with another id", ["\u001b_Gi=313370;OK\u001b\\"], ["-kitty_graphics"]],
+    [
+      "Kitty graphics reply inside tmux",
+      ["\u001b_Gi=31337;OK\u001b\\"],
+      ["-kitty_graphics"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "Kitty graphics reply, then XTVERSION tmux",
+      ["\u001b_Gi=31337;OK\u001b\\\u001bP>|tmux 3.5a\u001b\\"],
+      ["-kitty_graphics", "multiplexer=tmux"]
+    ],
+    [
+      "Kitty graphics reply upgrades an unknown terminal",
+      ["\u001bP>|unknown 1.0\u001b\\", "\u001b_Gi=31337;OK\u001b\\", "\u001bP>|another-unknown 2.0\u001b\\"],
+      ["+kitty_graphics", "name=another-unknown"]
+    ],
+    [
+      "a new XTVERSION drops identity graphics",
+      ["\u001bP>|kitty(0.47.2)\u001b\\", "\u001bP>|unknown 1.0\u001b\\"],
+      ["-kitty_graphics", "name=unknown"]
+    ],
+    [
+      "OPENTUI_GRAPHICS=0 ignores Kitty graphics",
+      ["\u001bP>|kitty(0.47.2)\u001b\\", "\u001b_Gi=31337;OK\u001b\\"],
+      ["-kitty_graphics"],
+      { "env": { "OPENTUI_GRAPHICS": "0" } }
+    ],
+    [
+      "OPENTUI_GRAPHICS=0 ignores Sixel",
+      ["\u001bP>|foot(1.20.2)\u001b\\", "\u001b[?62;1;2;4;6c"],
+      ["-sixel"],
+      { "env": { "OPENTUI_GRAPHICS": "0" } }
+    ],
+    ["DA1 with Sixel", ["\u001b[?1;2;4c"], ["+sixel"]],
+    ["a later DA1 with Sixel", ["\u001b[?62;22c\u001b[?62;1;2;4;6c"], ["+sixel"]],
+    ["DA1 without Sixel", ["\u001b[?62;14;40c"], ["-sixel"]],
+    [
+      "DA1 with Sixel inside tmux",
+      ["\u001b[?1;2;4c"],
+      ["-sixel"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "DA1 without Sixel inside tmux",
+      ["\u001b[?1;2c"],
+      ["-sixel"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "DA1 with Sixel, then XTVERSION tmux, in one read",
+      ["\u001b[?1;2;4c\u001bP>|tmux 3.7b\u001b\\"],
+      ["-sixel", "multiplexer=tmux"]
+    ],
+    [
+      "DA1 with Sixel, then XTVERSION tmux",
+      ["\u001b[?1;2;4c", "\u001bP>|tmux 3.7b\u001b\\"],
+      ["-sixel", "multiplexer=tmux"]
+    ],
+    [
+      "XTVERSION tmux, then DA1 with Sixel",
+      ["\u001bP>|tmux 3.7b\u001b\\", "\u001b[?1;2;4c"],
+      ["-sixel", "multiplexer=tmux"]
+    ],
+    ["DA1 upgrades an old foot to Sixel", ["\u001bP>|foot(1.1.0)\u001b\\", "\u001b[?62;1;2;4;6c"], ["+sixel"]],
+    [
+      "tmux DA1 does not describe the Sixel endpoint",
+      ["\u001bP>|tmux 3.5a\u001b\\", "\u001b[?62;4c"],
+      ["-sixel"],
+      { "env": { "TERM_PROGRAM": "Apple_Terminal" } }
+    ],
+    ["Kitty keyboard flags 0", ["\u001b[?0u"], ["+kitty_keyboard"]],
+    ["Kitty keyboard flags 1", ["\u001b[?1u"], ["+kitty_keyboard"]],
+    ["DECRPM 1016;2", ["\u001b[?1016;2$y"], ["+sgr_pixels"]],
+    ["DECRPM 1016;1", ["\u001b[?1016;1$y"], ["-sgr_pixels"]],
+    ["DECRPM 2031;1", ["\u001b[?2031;1$y"], ["+color_scheme_updates"]],
+    ["DECRPM 2031;2", ["\u001b[?2031;2$y"], ["+color_scheme_updates"]],
+    ["DECRPM 2031;0", ["\u001b[?2031;0$y"], ["-color_scheme_updates"]],
+    ["DECRPM 1004;0", ["\u001b[?1004;0$y"], ["unchanged"]],
+    ["DECRPM 2026;1", ["\u001b[?2026;1$y"], ["+sync"]],
+    ["DECRPM 2026;2", ["\u001b[?2026;2$y"], ["+sync"]],
+    ["DECRPM 2026;0", ["\u001b[?2026;0$y"], ["-sync"]],
+    ["DECRPM 2004;0", ["\u001b[?2004;0$y"], ["unchanged"]],
+    [
+      "Kitty startup replies in one read",
+      [
+        "\u001b[?1016;2$y\u001b[?2027;0$y\u001b[?2031;2$y\u001b[?1004;1$y\u001b[?2026;2$y\u001b[1;2R\u001b[1;3R\u001bP>|kitty(0.40.1)\u001b\\\u001b[?0u\u001b_Gi=31337;OK\u001b\\\u001b[?62;c"
+      ],
+      [
+        "name=kitty",
+        "version=0.40.1",
+        "+kitty_keyboard",
+        "+kitty_graphics",
+        "+osc52",
+        "+sgr_pixels",
+        "+color_scheme_updates",
+        "+sync"
+      ],
+      { "keys": "host" }
+    ],
+    [
+      "Ghostty startup replies in one read",
+      [
+        "\u001b[?1016;1$y\u001b[?2027;1$y\u001b[?2031;2$y\u001b[?1004;1$y\u001b[?2004;2$y\u001b[?2026;2$y\u001b[1;1R\u001b[1;1R\u001bP>|ghostty 1.1.3\u001b\\\u001b[?0u\u001b_Gi=1;OK\u001b\\\u001b[?62;22c"
+      ],
+      [
+        "name=ghostty",
+        "version=1.1.3",
+        "+xtversion",
+        "-sgr_pixels",
+        "+color_scheme_updates",
+        "+sync",
+        "+kitty_keyboard"
+      ]
+    ],
+    [
+      "width method: tmux 3.5a environment, XTVERSION tmux 3.7c",
+      ["\u001bP>|tmux 3.7c\u001b\\"],
+      ["width=unicode"],
+      {
+        "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "TERM_PROGRAM": "tmux", "TERM_PROGRAM_VERSION": "3.5a" },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: tmux 3.7c environment, XTVERSION tmux 3.5a",
+      ["\u001bP>|tmux 3.5a\u001b\\"],
+      ["width=wcwidth"],
+      {
+        "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "TERM_PROGRAM": "tmux", "TERM_PROGRAM_VERSION": "3.7c" },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: DECRPM 2027 unknown, XTVERSION tmux 3.7c",
+      ["\u001b[?2027;0$y\u001bP>|tmux 3.7c\u001b\\"],
+      ["width=unicode"],
+      { "env": {}, "mode": "auto" }
+    ],
+    [
+      "width method: a title naming tmux, XTVERSION kitty",
+      ["\u001b]0;tmux\u0007\u001bP>|kitty(0.40.1)\u001b\\"],
+      ["width=unicode"],
+      { "env": {}, "mode": "auto" }
+    ],
+    [
+      "width method: Alacritty DECRPM 2027 unknown",
+      ["\u001b[?2027;0$y"],
+      ["width=wcwidth"],
+      { "env": { "TERM": "alacritty" }, "mode": "auto" }
+    ],
+    ["width method: DECRPM 2027 unknown", ["\u001b[?2027;0$y"], ["width=wcwidth"], { "env": {}, "mode": "auto" }],
+    [
+      "width method: XTerm with DECRPM 2027 unknown",
+      ["\u001b[?2027;0$y\u001bP>|XTerm(411)\u001b\\"],
+      ["width=wcwidth"],
+      { "env": { "TERM": "xterm-256color" }, "mode": "auto" }
+    ],
+    [
+      "width method: XTVERSION XTerm",
+      ["\u001bP>|XTerm(411)\u001b\\"],
+      ["width=wcwidth"],
+      { "env": {}, "mode": "auto" }
+    ],
+    [
+      "width method: XTVERSION VTE",
+      ["\u001bP>|VTE(7800)\u001b\\"],
+      ["width=wcwidth"],
+      { "env": { "VTE_VERSION": "7800" }, "mode": "auto" }
+    ],
+    [
+      "width method: xterm.js 5",
+      ["\u001bP>|xterm.js(5.5.0)\u001b\\"],
+      ["width=wcwidth"],
+      { "env": { "TERM_PROGRAM": "vscode" }, "mode": "auto" }
+    ],
+    [
+      "width method: xterm.js 7 with DECRPM 2027 reset",
+      ["\u001b[?2027;2$y\u001bP>|xterm.js(7.0.0)\u001b\\"],
+      ["width=unicode"],
+      { "env": { "TERM_PROGRAM": "vscode" }, "mode": "auto" }
+    ],
+    [
+      "width method: XTVERSION Zellij",
+      ["\u001bP>|Zellij(4501)\u001b\\"],
+      ["width=wcwidth"],
+      { "env": {}, "mode": "auto" }
+    ],
+    [
+      "width method: foot with DECRPM 2027 permanently reset",
+      ["\u001b[?2027;4$y\u001bP>|foot(1.28.0)\u001b\\"],
+      ["width=wcwidth"],
+      { "env": { "TERM": "foot" }, "mode": "auto" }
+    ],
+    [
+      "width method: foot with DECRPM 2027 set",
+      ["\u001b[?2027;1$y\u001bP>|foot(1.28.0)\u001b\\"],
+      ["width=unicode"],
+      { "env": { "TERM": "foot" }, "mode": "auto" }
+    ],
+    [
+      "width method: Ghostty environment in kitty, DECRPM 2027 unknown",
+      ["\u001b[?2027;0$y"],
+      ["width=unicode"],
+      { "env": { "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.3.1", "TERM": "xterm-kitty" }, "mode": "auto" }
+    ],
+    [
+      "width method: Ghostty environment, DECRPM 2027 unknown",
+      ["\u001b[?2027;0$y"],
+      ["width=wcwidth"],
+      { "env": { "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.3.1" }, "mode": "auto" }
+    ],
+    [
+      "width method: Ghostty environment, DECRPM 2027 unknown, XTVERSION kitty",
+      ["\u001b[?2027;0$y", "\u001bP>|kitty(0.48.2)\u001b\\"],
+      ["width=unicode"],
+      { "env": { "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.3.1" }, "mode": "auto" }
+    ],
+    [
+      "width method: Ghostty environment, XTVERSION WezTerm",
+      ["\u001b[?2027;2$y\u001bP>|WezTerm 20240203-110809-5046fc22\u001b\\"],
+      ["width=unicode"],
+      { "env": { "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.3.1" }, "mode": "auto" }
+    ],
+    [
+      "width method: XTVERSION Ghostty 1.3.1",
+      ["\u001b[?2027;2$y\u001bP>|ghostty 1.3.1\u001b\\"],
+      ["width=unicode_wide"],
+      { "env": { "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.3.1" }, "mode": "auto" }
+    ],
+    [
+      "width method: XTVERSION Ghostty 1.3.1 with OPENTUI_FORCE_WCWIDTH",
+      ["\u001b[?2027;2$y\u001bP>|ghostty 1.3.1\u001b\\"],
+      ["width=wcwidth"],
+      {
+        "env": { "TERM_PROGRAM": "ghostty", "TERM_PROGRAM_VERSION": "1.3.1", "OPENTUI_FORCE_WCWIDTH": "1" },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: XTVERSION Ghostty 1.3.1 over SSH",
+      ["\u001b[?2027;1$y\u001bP>|ghostty 1.3.1\u001b\\"],
+      ["width=unicode_wide"],
+      { "env": { "SSH_CONNECTION": "192.0.2.1 54231 192.0.2.2 22" }, "mode": "auto" }
+    ],
+    [
+      "width method: XTVERSION Ghostty 1.1.3",
+      ["\u001b[?2027;1$y\u001bP>|ghostty 1.1.3\u001b\\"],
+      ["width=unicode"],
+      { "env": {}, "mode": "auto" }
+    ],
+    [
+      "width method: XTVERSION libghostty",
+      ["\u001b[?2027;2$y\u001bP>|libghostty\u001b\\"],
+      ["width=unicode_wide"],
+      { "env": {}, "mode": "auto" }
+    ],
+    [
+      "width method: iTerm2",
+      ["\u001b[?2027;4$y\u001bP>|iTerm2 3.7.6\u001b\\"],
+      ["width=unicode"],
+      { "env": { "TERM_PROGRAM": "iTerm.app" }, "mode": "auto" }
+    ],
+    [
+      "width method: WezTerm",
+      ["\u001b[?2027;3$y\u001bP>|WezTerm 20260716-195552-76b606ec\u001b\\"],
+      ["width=unicode"],
+      { "env": { "TERM_PROGRAM": "WezTerm" }, "mode": "auto" }
+    ],
+    [
+      "width method: Windows Terminal, DECRPM 2027 permanently set",
+      ["\u001b[?2027;3$y"],
+      ["width=unicode"],
+      { "env": { "WT_SESSION": "fixture" }, "mode": "auto" }
+    ],
+    [
+      "width method: OPENTUI_FORCE_WCWIDTH over XTVERSION kitty",
+      ["\u001bP>|kitty(0.48.2)\u001b\\"],
+      ["width=wcwidth"],
+      { "env": { "OPENTUI_FORCE_WCWIDTH": "1" }, "mode": "auto" }
+    ],
+    [
+      "width method: OPENTUI_FORCE_UNICODE over DECRPM 2027 unknown",
+      ["\u001b[?2027;0$y"],
+      ["width=unicode"],
+      { "env": { "OPENTUI_FORCE_UNICODE": "1" }, "mode": "auto" }
+    ],
+    [
+      "width method: OPENTUI_FORCE_NOZWJ in tmux",
+      ["\u001bP>|tmux 3.7c\u001b\\"],
+      ["width=no_zwj"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "OPENTUI_FORCE_NOZWJ": "1" }, "mode": "auto" }
+    ],
+    [
+      "width method: OPENTUI_FORCE_WCWIDTH in tmux 3.8 over SSH",
+      ["\u001bP>|tmux 3.8\u001b\\", "\u001b[?2027;0$y"],
+      ["width=wcwidth"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM_PROGRAM": "tmux",
+          "TERM_PROGRAM_VERSION": "3.8",
+          "SSH_CONNECTION": "192.0.2.1 54231 192.0.2.2 22",
+          "OPENTUI_FORCE_WCWIDTH": "1"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: OPENTUI_FORCE_WCWIDTH, Ghostty over SSH",
+      ["\u001b[?2027;1$y\u001bP>|ghostty 1.3.1\u001b\\"],
+      ["width=wcwidth"],
+      {
+        "env": {
+          "TERM_PROGRAM": "ghostty",
+          "TERM_PROGRAM_VERSION": "1.3.1",
+          "SSH_CONNECTION": "192.0.2.1 54231 192.0.2.2 22",
+          "OPENTUI_FORCE_WCWIDTH": "1"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: OPENTUI_FORCE_UNICODE, Alacritty over SSH",
+      ["\u001b[?2027;0$y"],
+      ["width=unicode"],
+      {
+        "env": { "SSH_CONNECTION": "192.0.2.1 54231 192.0.2.2 22", "TERM": "alacritty", "OPENTUI_FORCE_UNICODE": "1" },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: OPENTUI_FORCE_NOZWJ over SSH",
+      ["\u001b[?2027;0$y"],
+      ["width=no_zwj"],
+      { "env": { "SSH_CONNECTION": "192.0.2.1 54231 192.0.2.2 22", "OPENTUI_FORCE_NOZWJ": "1" }, "mode": "auto" }
+    ],
+    [
+      "width method: tmux 3.8",
+      ["\u001bP>|tmux 3.8\u001b\\", "\u001b[?2027;0$y"],
+      ["width=unicode"],
+      {
+        "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "TERM_PROGRAM": "tmux", "TERM_PROGRAM_VERSION": "3.8" },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: screen inside tmux 3.8",
+      ["\u001b[?1;2c"],
+      ["width=wcwidth"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM_PROGRAM": "tmux",
+          "TERM_PROGRAM_VERSION": "3.8",
+          "STY": "1.pts-0.box",
+          "TERM": "screen"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: Zellij inside tmux 3.8",
+      ["\u001bP>|Zellij(4501)\u001b\\"],
+      ["width=wcwidth"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM_PROGRAM": "tmux",
+          "TERM_PROGRAM_VERSION": "3.8",
+          "ZELLIJ": "0"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: Alacritty inside tmux 3.8",
+      ["\u001b[?2027;0$y\u001b[?6c"],
+      ["width=wcwidth"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM_PROGRAM": "tmux",
+          "TERM_PROGRAM_VERSION": "3.8",
+          "TERM": "alacritty"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: urxvt inside tmux 3.8",
+      ["\u001b[?2027;0$y\u001b[?1;2c"],
+      ["width=wcwidth"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM_PROGRAM": "tmux",
+          "TERM_PROGRAM_VERSION": "3.8",
+          "TERM": "rxvt-unicode-256color"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: tmux 3.8 inside screen",
+      ["\u001bP>|tmux 3.8\u001b\\"],
+      ["width=unicode"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM_PROGRAM": "tmux",
+          "TERM_PROGRAM_VERSION": "3.8",
+          "STY": "1.pts-0.box"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: tmux 3.8 inside Zellij",
+      ["\u001bP>|tmux 3.8\u001b\\"],
+      ["width=unicode"],
+      {
+        "env": {
+          "TMUX": "/tmp/tmux-1000/default,12345,0",
+          "TERM_PROGRAM": "tmux",
+          "TERM_PROGRAM_VERSION": "3.8",
+          "ZELLIJ": "0"
+        },
+        "mode": "auto"
+      }
+    ],
+    [
+      "width method: explicit widths with DECRPM 2027 reset",
+      ["\u001b[?2027;2$y", "\u001b[1;1R\u001b[2;2R\u001b[2;3R"],
+      ["width=unicode"],
+      { "env": {}, "mode": "auto" }
+    ],
+    [
+      "width method: explicit widths with DECRPM 2027 set",
+      ["\u001b[?2027;1$y", "\u001b[1;1R\u001b[2;2R\u001b[2;3R"],
+      ["width=unicode"],
+      { "env": {}, "mode": "auto" }
+    ],
+    ["XTGETTCAP Ms", ["\u001bP1+r4d73=2570312573\u001b\\"], ["-rgb", "+osc52", "osc52=supported"]],
+    [
+      "XTGETTCAP all negative keeps the iTerm2 heuristics",
+      ["\u001bP>|iTerm2 3.5.0\u001b\\", "\u001bP0+r\u001b\\"],
+      ["+rgb", "+osc52", "osc52=unknown"]
+    ],
+    [
+      "XTGETTCAP Ms negative keeps the kitty heuristics",
+      ["\u001bP>|kitty(0.40.1)\u001b\\", "\u001bP0+r4D73\u001b\\"],
+      ["+rgb", "+osc52", "osc52=unknown"]
+    ],
+    [
+      "malformed XTGETTCAP Ms",
+      [
+        "\u001bP1+r4d73\u001b\\",
+        "\u001bP1+r4d73=\u001b\\",
+        "\u001bP1+r4d73=abc\u001b\\",
+        "\u001bP1+r4d73=zz\u001b\\",
+        "\u001bP1+r544e=787465726d\u001b\\"
+      ],
+      ["-rgb", "osc52=unknown"]
+    ],
+    ["XTGETTCAP RGB", ["\u001bP1+r524742=38\u001b\\"], ["+rgb", "+ansi256", "osc52=unknown"]],
+    ["XTGETTCAP Tc", ["\u001bP1+r5463\u001b\\"], ["+rgb", "+ansi256"]],
+    [
+      "XTGETTCAP Ms and RGB from WezTerm",
+      ["\u001bP1+r4D73=1B5D35323B25703125733B257032257307\u001b\\", "\u001bP1+r524742=382F382F38\u001b\\"],
+      ["+rgb", "osc52=supported"]
+    ],
+    ["XTGETTCAP Tc with a value", ["\u001bP1+r5463=31\u001b\\"], ["+rgb"]],
+    [
+      "XTGETTCAP negative RGB and Tc",
+      ["\u001bP0+r524742\u001b\\", "\u001bP0+r5463\u001b\\", "\u001bP0+r\u001b\\"],
+      ["-rgb", "osc52=unknown"]
+    ],
+    [
+      "malformed XTGETTCAP RGB and Tc",
+      [
+        "\u001bP1+r524742=zz\u001b\\",
+        "\u001bP1+r524742=3\u001b\\",
+        "\u001bP1+r52474\u001b\\",
+        "\u001bP1+r5463524742\u001b\\",
+        "\u001bP2+r5463\u001b\\",
+        "\u001bP1+r524742=\u001b\\",
+        "\u001bP1+r5463=\u001b\\"
+      ],
+      ["-rgb", "osc52=unknown"]
+    ],
+    ["XTGETTCAP RGB without a value", ["\u001bP1+r524742\u001b\\"], ["+rgb"]],
+    [
+      "Alacritty XTVERSION, Tc and DA1 in one read",
+      ["\u001bP>|alacritty 0.13.0\u001b\\\u001bP1+r5463\u001b\\\u001b[?6c"],
+      ["+rgb"]
+    ],
+    [
+      "an inherited TERM_PROGRAM does not name the terminal",
+      ["\u001b[?62;22c"],
+      ["-rgb"],
+      { "env": { "TERM_PROGRAM": "tmux" } }
+    ],
+    [
+      "no reply counts for 24-bit color inside screen",
+      ["\u001bP1+r524742=38\u001b\\", "\u001bP>|kitty(0.40.1)\u001b\\"],
+      ["-rgb"],
+      { "env": { "STY": "1234.session" } }
+    ],
+    [
+      "no reply counts for 24-bit color behind a screen TERM",
+      ["\u001bP1+r5463\u001b\\", "\u001bP>|ghostty 1.3.1\u001b\\"],
+      ["-rgb"],
+      { "env": { "TERM": "screen.xterm-256color" } }
+    ],
+    [
+      "XTGETTCAP Tc in tmux with a screen TERM",
+      ["\u001bP1+r5463\u001b\\"],
+      ["+rgb"],
+      { "env": { "TERM": "screen-256color", "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "XTVERSION tmux behind a screen TERM",
+      ["\u001bP>|tmux 3.4\u001b\\"],
+      ["+rgb"],
+      { "env": { "TERM": "screen-256color" } }
+    ],
+    [
+      "OSC 99 notification reply",
+      ["\u001b]99;i=opentui-notifications:p=?;p=title,body:o=always:u=0,1,2\u001b\\"],
+      ["+notifications"]
+    ],
+    ["OSC 99 reply for another identifier", ["\u001b]99;i=other:p=?;p=title,body\u001b\\"], ["-notifications"]],
+    ["iTerm2 feature report with notifications", ["\u001b]1337;Capabilities=T2NoH\u001b\\"], ["+notifications"]],
+    ["iTerm2 feature report without notifications", ["\u001b]1337;Capabilities=T2H\u001b\\"], ["-notifications"]],
+    [
+      "Zellij ignores an iTerm2 feature report",
+      ["\u001b]1337;Capabilities=T2NoH\u001b\\"],
+      ["-notifications", "multiplexer=zellij", "name=Zellij"],
+      {
+        "env": {
+          "ZELLIJ": "0",
+          "ZELLIJ_PANE_ID": "1",
+          "TERM": "xterm-256color",
+          "TERM_PROGRAM": "ghostty",
+          "WT_SESSION": "outer-windows-terminal-session",
+          "TERM_FEATURES": "T2NoH"
+        }
+      }
+    ],
+    [
+      "Zellij takes an OSC 99 reply",
+      ["\u001b]1337;Capabilities=T2NoH\u001b\\", "\u001b]99;i=opentui-notifications:p=?;p=title,body:o=always\u001b\\"],
+      ["+notifications", "multiplexer=zellij"],
+      {
+        "env": {
+          "ZELLIJ": "0",
+          "ZELLIJ_PANE_ID": "1",
+          "TERM": "xterm-256color",
+          "TERM_PROGRAM": "ghostty",
+          "WT_SESSION": "outer-windows-terminal-session",
+          "TERM_FEATURES": "T2NoH"
+        }
+      }
+    ],
+    [
+      "XTVERSION Zellij in an inherited tmux environment",
+      ["\u001bP>|Zellij(0.44.1)\u001b\\"],
+      ["multiplexer=zellij", "name=Zellij", "version=0.44.1", "-notifications"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "TERM": "screen-256color", "TERM_PROGRAM": "ghostty" } }
+    ],
+    [
+      "XTVERSION Zellij, then an OSC 99 reply",
+      ["\u001bP>|Zellij(0.44.1)\u001b\\", "\u001b]99;i=opentui-notifications:p=?;p=title,body:o=always\u001b\\"],
+      ["multiplexer=zellij", "+notifications"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0", "TERM": "screen-256color", "TERM_PROGRAM": "ghostty" } }
+    ],
+    [
+      "DA1 with Sixel, then XTVERSION XTerm, in an inherited tmux environment",
+      ["\u001b[?62;4c", "\u001bP>|XTerm(390)\u001b\\"],
+      ["multiplexer=none", "+sixel"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "notifications turned off ignore an OSC 99 reply",
+      ["\u001b]99;i=opentui-notifications:p=?;p=title,body:o=always\u001b\\"],
+      ["-notifications"],
+      { "env": { "OPENTUI_NOTIFICATION_PROTOCOL": "none" } }
+    ],
+    ["OSC 7501 ?", ["\u001b]7501;?\u001b\\"], ["+program_status"]],
+    ["OSC 7501 ? ended by BEL", ["\u001b]7501;?\u0007"], ["+program_status"]],
+    [
+      "OSC 7501 ? with spaced fields",
+      ["\u001b]7501; ? : states=idle,working,done,blocked,error : kinds=permission,question,auth\u001b\\"],
+      ["+program_status"]
+    ],
+    [
+      "OSC 7501 ? with fields",
+      ["\u001b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\u001b\\"],
+      ["+program_status"]
+    ],
+    ["OSC 7501 state report", ["\u001b]7501;state=idle\u001b\\"], ["-program_status"]],
+    ["OSC 7501 ??", ["\u001b]7501;??\u001b\\"], ["-program_status"]],
+    ["OSC 7501 empty", ["\u001b]7501;\u001b\\"], ["-program_status"]],
+    ["OSC 75010 is not program status", ["\u001b]75010;?\u001b\\"], ["-program_status"]],
+    ["OSC 99 query echo is not program status", ["\u001b]99;?\u001b\\"], ["-program_status"]],
+    [
+      "startup cursor report and both probe reports",
+      ["\u001b[7;11R\u001b[2;2R\u001b[2;3R"],
+      ["+explicit_width", "+scaled_text"]
+    ],
+    [
+      "startup cursor report on row 1, then the probes",
+      ["\u001b[1;5R", "\u001b[2;2R", "\u001b[2;3R"],
+      ["+explicit_width", "+scaled_text"]
+    ],
+    ["a lone cursor report is no probe answer", ["\u001b[1;5R"], ["-explicit_width", "-scaled_text"]],
+    [
+      "probe reports in the wrong columns",
+      ["\u001b[7;11R\u001b[2;12R\u001b[2;8R"],
+      ["-explicit_width", "-scaled_text"]
+    ],
+    [
+      "probe reports on row 1",
+      ["\u001b[7;11R\u001b[1;2R\u001b[1;3R"],
+      ["-explicit_width", "-scaled_text"],
+      { "keys": "host" }
+    ],
+    [
+      "repeated reports that did not move",
+      ["\u001b[2;2R\u001b[2;2R\u001b[2;1R\u001b[2;1R"],
+      ["-explicit_width", "-scaled_text"]
+    ],
+    ["foot probe reports (width only)", ["\u001b[7;11R\u001b[2;2R\u001b[2;2R"], ["+explicit_width", "-scaled_text"]],
+    [
+      "OPENTUI_FORCE_EXPLICIT_WIDTH=0 sends no probe",
+      ["\u001b[7;11R\u001b[2;2R\u001b[2;2R"],
+      ["-explicit_width", "-scaled_text"],
+      { "env": { "OPENTUI_FORCE_EXPLICIT_WIDTH": "0" } }
+    ],
+    [
+      "OPENTUI_FORCE_EXPLICIT_WIDTH=true",
+      ["\u001b[7;11R\u001b[2;2R\u001b[2;2R"],
+      ["+explicit_width", "-scaled_text"],
+      { "env": { "OPENTUI_FORCE_EXPLICIT_WIDTH": "true" } }
+    ],
+    [
+      "probe reports, then the sentinel DA1",
+      ["\u001b[7;11R", "\u001b[2;2R", "\u001b[2;3R", "\u001b[?62;4c"],
+      ["+explicit_width", "+scaled_text", "+sixel"]
+    ],
+    [
+      "probe reports and the sentinel DA1 in one read",
+      ["\u001b[7;11R\u001b[2;2R\u001b[2;3R\u001b[?62;4c"],
+      ["+explicit_width", "+sixel"]
+    ],
+    [
+      "the sentinel DA1 ends the probe reports",
+      ["\u001b[7;11R", "\u001b[?62;4c", "\u001b[2;2R", "\u001b[2;3R"],
+      ["-explicit_width", "+sixel"]
+    ],
+    [
+      "probe reports, then the sentinel DA1, inside tmux",
+      ["\u001b[7;11R", "\u001b[2;2R", "\u001b[2;3R", "\u001b[?62;4c"],
+      ["+explicit_width", "-sixel"],
+      { "env": { "TMUX": "/tmp/tmux-1000/default,12345,0" } }
+    ],
+    [
+      "probe reports, then the sentinel DA1, inside screen",
+      ["\u001b[7;11R", "\u001b[2;2R", "\u001b[2;3R", "\u001b[?62;4c"],
+      ["+explicit_width", "-sixel"],
+      { "env": { "STY": "fixture" } }
+    ],
+    ["OSC 11 background reply", ["\u001b]11;rgb:0000/0000/0000\u0007"], ["unchanged"]],
+    ["OSC 11 background reply ended by ST", ["\u001b]11;rgb:ffff/ffff/ffff\u001b\\"], ["unchanged"]],
+    ["OSC 10 foreground reply", ["\u001b]10;rgb:ffff/ffff/ffff\u0007"], ["unchanged"]],
+    ["OSC 11 background reply in #rrggbb", ["\u001b]11;#1e1e1e\u0007"], ["unchanged"]],
+    [
+      "DECRPM 2031 and the OSC 10 and 11 replies",
+      ["\u001b[?2031;2$y", "\u001b]10;rgb:ffff/ffff/ffff\u0007\u001b]11;rgb:0000/0000/0000\u0007"],
+      ["+color_scheme_updates"]
+    ],
+    ["color scheme notice", ["\u001b[?997;1n"], ["unchanged"]],
+    ["pixel size reply", ["\u001b[4;800;1200t"], ["unchanged"], { "pending": ["pixel"] }]
+  ]
+}

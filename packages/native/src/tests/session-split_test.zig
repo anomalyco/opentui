@@ -230,6 +230,7 @@ test "Session detached sync copies parent terminal capabilities only into an idl
     const foreign = try other.raw().getSession(foreign_handle);
 
     const source = parent.renderer.?;
+    source.terminal.processCapabilityResponse("\x1bP>|xterm.js(6.1.0)\x1b\\");
     source.terminal.caps.kitty_graphics = true;
     source.terminal.caps.unicode = .unicode;
     source.terminal.image_protocol = .kitty;
@@ -248,6 +249,7 @@ test "Session detached sync copies parent terminal capabilities only into an idl
     try child.syncDetached(parent);
     const target = child.renderer.?;
     try testing.expectEqualDeep(source.terminal.caps, target.terminal.caps);
+    try testing.expectEqualDeep(source.terminal.term_info, target.terminal.term_info);
     try testing.expectEqual(.kitty, target.terminal.image_protocol);
     try testing.expectEqualDeep(source.image_resolution, target.image_resolution);
     try testing.expectEqual(.unicode, target.getNextBuffer().width_method);
