@@ -53,7 +53,7 @@ This spec describes the startup flow for `createCliRenderer()` with `testing !==
 
 ## Current Gaps
 
-- Remote callers must explicitly provide any local terminal environment they want native detection to use via `forwardEnvKeys` or equivalent forwarding. Auto-detected remote sessions do not use the remote process environment for terminal capability heuristics.
+- Remote callers must explicitly provide any local terminal environment they want native detection to use via `forwardEnvKeys` or equivalent forwarding. Auto-detected remote sessions take only color depth, GNU Screen's `STY` or `TERM`, the tmux hint (`TMUX` or a `TERM` starting with `tmux`), and the app overrides (`OPENTUI_FORCE_TRUECOLOR`, the width overrides and `FORCE_HYPERLINK`) from the remote process environment.
 
 - Terminals are not required to answer `XTVERSION`. If no `TMUX` env was forwarded and `XTVERSION` never arrives, OpenTUI cannot infer tmux and will use non-tmux palette query behavior.
 
