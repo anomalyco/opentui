@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { createTestRenderer, ManualClock } from "@opentui/core/testing"
-import { act, memo, startTransition, Suspense, use, useEffect, useState } from "react"
+import { act, memo, Suspense, use, useEffect, useState, useTransition } from "react"
 import { useKeyboard } from "../src/hooks/use-keyboard.js"
 import { createRoot, flushSync, type Root } from "../src/reconciler/renderer.js"
 import { testRender } from "../src/test-utils.js"
@@ -14,7 +14,10 @@ beforeEach(async () => {
   root = createRoot(setup.renderer)
 })
 
-afterEach(() => setup.dispose())
+afterEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false })
+  return setup.dispose()
+})
 
 test.each(["unmount", "destroy"] as const)("rerenders preserve state and clean up effects on %s", async (teardown) => {
   const listeners = setup.renderer.listenerCount("destroy")
@@ -105,31 +108,28 @@ test.each(["destroy", "dispose"] as const)("testRender %s logs no error", async 
   expect(errors).not.toHaveBeenCalled()
 })
 
-test("a transition keeps the previous page visible while the next page suspends", async () => {
+// A transition that suspends keeps the committed page on screen, marked pending, until its data arrives.
+test("a suspending transition keeps the previous page visible", async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const next = Promise.withResolvers<string>()
-  let navigate!: (page: string | Promise<string>) => void
+  let navigate!: () => void
   function Page() {
-    const [page, setPage] = useState<string | Promise<string>>("first")
-    navigate = setPage
-    return <text>{typeof page === "string" ? page : use(page)}</text>
+    const [pending, startTransition] = useTransition()
+    const [page, setPage] = useState<Promise<string>>()
+    navigate = () => startTransition(() => setPage(next.promise))
+    return <text>{`${pending ? "pending " : ""}${page ? use(page) : "first"}`}</text>
   }
-
-  await act(async () => {
+  await act(async () =>
     root.render(
       <Suspense fallback={<text>loading</text>}>
         <Page />
       </Suspense>,
-    )
-  })
-  await act(async () => startTransition(() => navigate("second")))
+    ),
+  )
+  await act(async () => navigate())
+  await setup.renderOnce()
+  expect(setup.captureCharFrame().trim()).toBe("pending first")
+  await act(async () => next.resolve("second"))
   await setup.renderOnce()
   expect(setup.captureCharFrame().trim()).toBe("second")
-  await act(async () => startTransition(() => navigate(next.promise)))
-  await setup.renderOnce()
-  expect(setup.captureCharFrame().trim()).toBe("second")
-  await act(async () => next.resolve("third"))
-  await setup.renderOnce()
-  expect(setup.captureCharFrame().trim()).toBe("third")
-  await act(async () => root.unmount())
 })
