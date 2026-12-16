@@ -2526,7 +2526,7 @@ test.each<{ action: string; sync: string[]; settled: string[] }>([
     rawMode.push(`${enabled ? "on" : "off"}${mouseBytes ? " after mouse bytes" : ""}${closed ? " after close" : ""}`)
     return stdin
   }
-  const listeners = process.listenerCount("SIGUSR2")
+  const listeners = process.listenerCount("SIGUSR2") + process.listenerCount("SIGTSTP")
   const renderer = await createCliRenderer({ stdin, stdout, exitSignals: ["SIGUSR2"] })
   driver = renderer.nativeScene.driver
   try {
@@ -2545,7 +2545,7 @@ test.each<{ action: string; sync: string[]; settled: string[] }>([
     await done
     await renderer.idle()
     const suspended = renderer.controlState === "explicit_suspended"
-    const exitListeners = process.listenerCount("SIGUSR2") - listeners
+    const exitListeners = process.listenerCount("SIGUSR2") + process.listenerCount("SIGTSTP") - listeners
     expect({ sync: log, settled: rawMode, suspended, exitListeners }).toEqual({
       sync,
       settled,

@@ -1381,6 +1381,30 @@ export class CliRenderer extends EventEmitter implements RenderContext {
       .catch((error) => console.error("Native scene shutdown failed:", error))
   }).bind(this)
 
+  // An outside SIGTSTP (`kill -TSTP`, a job-control shell; raw mode makes Ctrl-Z a key) suspends the renderer, stops
+  // the process group as Rust's host does, and resumes after the stop. The listener lives with the exit listeners, so
+  // the stop of an app that suspended the renderer itself stays the default one, and an app with its own SIGTSTP
+  // listener handles the signal alone.
+  private readonly stopHandler = (): void => {
+    if (this._isDestroyed || process.listenerCount("SIGTSTP") > 1) return
+    if (this.nativeTerminalTransition) {
+      void this.nativeTerminalTransition.catch(() => {}).then(this.stopHandler)
+      return
+    }
+    if (!this._terminalIsSetup || this._controlState === RendererControlState.EXPLICIT_SUSPENDED) return
+    // Settled, the suspension removed this listener, so the stop takes its default action inside kill(), which returns
+    // once the process continues, or at once in an orphaned process group, which drops the stop. Then resume, as Rust's
+    // host does.
+    void this.suspend()
+      .then(() => {
+        process.kill(0, "SIGTSTP")
+        const resumed = this.resume()
+        // A raw-mode failure rejects before the Session resumes, so no transition reports it.
+        if (!this.nativeTerminalTransition) void resumed.catch(this.handleError)
+      })
+      .catch(() => {})
+  }
+
   private nativeProcessExitHandler = (): void => {
     // A disposed Session cannot restore, but raw mode must still go off.
     const disposed = this.nativeSession.disposed
@@ -1711,11 +1735,12 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   }
 
   private addExitListeners(): void {
-    if (this._exitListenersAdded || this.exitSignals.length === 0) return
+    if (this._exitListenersAdded) return
 
     this.exitSignals.forEach((signal) => {
       process.addListener(signal, this.exitHandler)
     })
+    if (this._usesProcessStdout && process.platform !== "win32") process.addListener("SIGTSTP", this.stopHandler)
 
     this._exitListenersAdded = true
   }
@@ -1732,11 +1757,12 @@ export class CliRenderer extends EventEmitter implements RenderContext {
   }
 
   private removeExitListeners(): void {
-    if (!this._exitListenersAdded || this.exitSignals.length === 0) return
+    if (!this._exitListenersAdded) return
 
     this.exitSignals.forEach((signal) => {
       this.removeCleanupListener(process, signal, this.exitHandler)
     })
+    this.removeCleanupListener(process, "SIGTSTP", this.stopHandler)
 
     this._exitListenersAdded = false
   }
