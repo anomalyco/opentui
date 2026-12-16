@@ -56,6 +56,6 @@ runs:
       if: inputs.smoke-test == 'true'
       shell: bash
       run: |
-        for package in core solid keymap ssh; do
+        for package in core solid keymap ssh video; do
           (cd "packages/$package" && bun run test:dist --skip-build)
         done

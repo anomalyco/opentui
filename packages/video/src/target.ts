@@ -14,7 +14,7 @@ const VIDEO_FILE_NAMES = {
 } as const
 
 export function normalizeVideoPath(value: string): string {
-  if (value.includes("$bunfs") || /^B:[\\/]~BUN/i.test(value)) {
+  if (value.startsWith("/$bunfs/") || /^B:[\\/]~BUN[\\/]/i.test(value)) {
     return value.replace(/\.\.[/\\]/g, "")
   }
   return resolve(value)

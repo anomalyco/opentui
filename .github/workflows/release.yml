@@ -851,10 +851,18 @@ jobs:
             test -s "$source"
             cp "$source" "release-assets/opentui-symbols-v${FULL_TAG}-${target}.zip"
           done
+          # Include the matching FFmpeg source archive alongside the release binaries (LGPL-2.1).
+          FFMPEG_VERSION=$(sed -n 's/^const VERSION = "\([^"]*\)".*/\1/p' packages/native/scripts/build-ffmpeg.ts)
+          FFMPEG_SHA256=$(sed -n 's/^const SHA256 = "\([^"]*\)".*/\1/p' packages/native/scripts/build-ffmpeg.ts)
+          test -n "$FFMPEG_VERSION" && test -n "$FFMPEG_SHA256"
+          FFMPEG_TARBALL="$WORK_DIR/release-assets/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          curl -fsSL --retry 5 "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o "$FFMPEG_TARBALL"
+          printf '%s  %s\n' "$FFMPEG_SHA256" "$FFMPEG_TARBALL" | sha256sum -c -
+
           echo ""
           echo "Verifying all release assets..."
-          EXPECTED_ASSETS=28  # 8 native + 8 video decoder + 8 symbol archives + 4 examples
-          ACTUAL_ASSETS=$(ls -1 release-assets/*.zip 2>/dev/null | wc -l | tr -d ' ')
+          EXPECTED_ASSETS=29  # 8 native + 8 video decoder + 8 symbol archives + 4 examples + 1 FFmpeg source tarball
+          ACTUAL_ASSETS=$(ls -1 release-assets 2>/dev/null | wc -l | tr -d ' ')
 
           if [ "$ACTUAL_ASSETS" -ne "$EXPECTED_ASSETS" ]; then
             echo "❌ Expected $EXPECTED_ASSETS release assets, found $ACTUAL_ASSETS"
@@ -888,7 +896,7 @@ jobs:
           name: ${{ needs.prepare.outputs.releaseTitle }}
           make_latest: ${{ needs.prepare.outputs.makeLatest }}
           previous_tag: ${{ needs.prepare.outputs.previousTag }}
-          files: release-assets/*.zip
+          files: release-assets/*
           body_path: release-notes.md
           generate_release_notes: true
           draft: false

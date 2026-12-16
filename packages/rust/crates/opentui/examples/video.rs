@@ -48,7 +48,8 @@ const CLIP: &str =
 
 fn main() -> opentui::Result<()> {
     if let Some(decoder) = find_decoder() {
-        opentui::load_video_decoder(decoder)?;
+        // SAFETY: points to the matching OpenTUI video decoder plugin selected by the user or checkout build.
+        unsafe { opentui::load_video_decoder(decoder) }?;
     }
     let path = std::env::args().nth(1).unwrap_or_else(|| CLIP.into());
     let app = App::new(AppOptions::default())?;

@@ -61,9 +61,13 @@ const tile = new VideoRenderable(renderer, {
 ```tsx
 import { createCliRenderer } from "@opentui/core"
 import { createRoot } from "@opentui/react"
+import { enableVideo } from "@opentui/video"
 
+await enableVideo()
 const renderer = await createCliRenderer()
-createRoot(renderer).render(<video source="./clip.mp4" autoplay loop style={{ width: 60, height: 20 }} />)
+createRoot(renderer).render(
+  <video source="./clip.mp4" autoplay loop onError={console.error} style={{ width: 60, height: 20 }} />,
+)
 ```
 
 ## Solid
@@ -71,9 +75,14 @@ createRoot(renderer).render(<video source="./clip.mp4" autoplay loop style={{ wi
 ```tsx
 import { createCliRenderer } from "@opentui/core"
 import { render } from "@opentui/solid"
+import { enableVideo } from "@opentui/video"
 
+await enableVideo()
 const renderer = await createCliRenderer()
-await render(() => <video source="./clip.mp4" autoplay loop style={{ width: 60, height: 20 }} />, renderer)
+await render(
+  () => <video source="./clip.mp4" autoplay loop onError={console.error} style={{ width: 60, height: 20 }} />,
+  renderer,
+)
 ```
 
 ## Playback

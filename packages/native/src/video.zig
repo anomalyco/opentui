@@ -240,7 +240,10 @@ const NativeLib = struct {
     handle: *anyopaque,
 
     const win32 = if (builtin.os.tag == .windows) struct {
+        const load_library_search_dll_load_dir: u32 = 0x0000_0100;
+        const load_library_search_default_dirs: u32 = 0x0000_1000;
         extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn LoadLibraryExW(lpLibFileName: [*:0]const u16, hFile: ?*anyopaque, dwFlags: u32) callconv(.winapi) ?*anyopaque;
         extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
         extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) i32;
     } else struct {};
@@ -253,7 +256,20 @@ const NativeLib = struct {
             };
             defer std.heap.page_allocator.free(wide);
             if (wide.len > 32767) return error.InvalidArgument;
-            const handle = win32.LoadLibraryW(wide.ptr) orelse return error.LoadFailed;
+            // LoadLibraryExW requires backslashes when specifying a full path.
+            for (wide) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            const is_abs = (wide.len >= 3 and wide[1] == ':' and wide[2] == '\\') or
+                (wide.len >= 2 and wide[0] == '\\' and wide[1] == '\\');
+            const handle = (if (is_abs)
+                win32.LoadLibraryExW(
+                    wide.ptr,
+                    null,
+                    win32.load_library_search_dll_load_dir | win32.load_library_search_default_dirs,
+                )
+            else
+                win32.LoadLibraryW(wide.ptr)) orelse return error.LoadFailed;
             return .{ .handle = handle };
         }
         if (builtin.link_libc) {
@@ -261,7 +277,10 @@ const NativeLib = struct {
             // non-relocating ElfDynLib on static musl and omits Windows entirely.
             const path_z = std.heap.page_allocator.dupeSentinel(u8, path, 0) catch return error.LoadFailed;
             defer std.heap.page_allocator.free(path_z);
-            const handle = std.c.dlopen(path_z.ptr, .{ .NOW = true }) orelse return error.LoadFailed;
+            var flags: std.c.RTLD = .{ .NOW = true };
+            // macOS defaults to RTLD_GLOBAL when neither LOCAL nor GLOBAL is set.
+            if (@hasField(std.c.RTLD, "LOCAL")) flags.LOCAL = true;
+            const handle = std.c.dlopen(path_z.ptr, flags) orelse return error.LoadFailed;
             return .{ .handle = handle };
         }
         return error.LoadFailed;
@@ -307,6 +326,7 @@ fn parseDecoderVTable(raw: *const anyopaque) error{ InvalidArgument, Unsupported
     if (addr % @alignOf(RawDecoderVTable) != 0) return error.InvalidArgument;
     const words: [*]const u32 = @ptrCast(@alignCast(raw));
     const struct_size = words[0];
+    // Guard words[1] before reading abi_version on allocations smaller than 8 bytes.
     if (struct_size < 2 * @sizeOf(u32)) return error.InvalidArgument;
     const abi_version = words[1];
     if (abi_version != decoder_abi_version) return error.UnsupportedVersion;

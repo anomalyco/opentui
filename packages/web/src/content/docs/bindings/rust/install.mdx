@@ -137,7 +137,7 @@ The Rust crates, `libopentui`, and `opentui-native-*` release archives are MIT-l
 Ship these notices with an app that links OpenTUI statically, or with `opentui.dll`.
 Each release archive also includes them, along with the notices for the library's other bundled code.
 
-To play video with `VideoView`, download the matching `opentui-video-v<version>-<platform>.zip` archive (licensed `LGPL-2.1-or-later` for FFmpeg; ship its `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-ZLIB`, and bundled runtime `LICENSE-*` files) and load its shared library at runtime with `opentui::load_video_decoder(path)`, or register a custom decoder matching `opentui-video.h` via `opentui::register_video_decoder`. (Statically linked musl binaries with `crt-static` cannot call `dlopen` at runtime.)
+To play video with `VideoView`, download the matching `opentui-video-v<version>-<platform>.zip` archive (licensed `LGPL-2.1-or-later` for FFmpeg; ship its `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-ZLIB`, and bundled runtime `LICENSE-*` files) and load its shared library at runtime with `unsafe { opentui::load_video_decoder(path) }`, or register a custom decoder matching `opentui-video.h` via `opentui::register_video_decoder`. (Statically linked musl binaries with `crt-static` cannot call `dlopen` at runtime.)
 
 ## Windows consoles
 

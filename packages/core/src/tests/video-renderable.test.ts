@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { resolve } from "node:path"
+import { extname, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { isDeepStrictEqual } from "node:util"
 
@@ -34,8 +35,8 @@ function findHostVideoDecoder(): string {
   let dir = resolve(FIXTURE, "..")
   for (let i = 0; i < 8; i++) {
     for (const candidate of [
-      resolve(dir, "video", "node_modules", "@opentui", `video-${variant}`, file),
       resolve(dir, "native", "lib", zigDir, file),
+      resolve(dir, "video", "node_modules", "@opentui", `video-${variant}`, file),
     ]) {
       if (existsSync(candidate)) return candidate
     }
@@ -90,6 +91,71 @@ describe("VideoRenderable", () => {
     } finally {
       loadVideoDecoder(hostVideoDecoder)
     }
+  })
+
+  test("replays owned vtable snapshot after caller overwrites buffer and rejects unvalidated init", () => {
+    const testFile = fileURLToPath(import.meta.url)
+    const ext = extname(testFile)
+    const workspaceRoot = resolve(
+      testFile,
+      testFile.includes(`${sep}.node-test${sep}`) ? "../../../../../.." : "../../../../..",
+    )
+    const zigUrl = JSON.stringify(new URL(`../zig${ext}`, import.meta.url).href)
+    const ffiUrl = JSON.stringify(new URL(`../platform/ffi${ext}`, import.meta.url).href)
+    const assetsUrl = JSON.stringify(
+      new URL(`../platform/runtime-assets.${process.versions.bun ? "bun" : "node"}${ext}`, import.meta.url).href,
+    )
+    const nodeArgs = process.versions.bun
+      ? []
+      : [
+          "--permission",
+          `--allow-fs-read=${workspaceRoot}`,
+          `--allow-fs-read=${resolve(hostVideoDecoder, "..")}`,
+          "--allow-ffi",
+          "--experimental-ffi",
+          "--input-type=module",
+        ]
+    const script = `
+      const zig = await import(${zigUrl})
+      const ffi = await import(${ffiUrl})
+      const assets = await import(${assetsUrl})
+      const corePath = await assets.resolveNativeLibraryPath()
+      const plugin = ffi.dlopen(${JSON.stringify(hostVideoDecoder)}, { ot_video_decoder_vtable_get: { args: [], returns: "ptr" } })
+      const raw = plugin.symbols.ot_video_decoder_vtable_get()
+      const temp = new BigUint64Array(11)
+      const owner = temp.buffer
+      const view = new Uint8Array(owner)
+      view.set(new Uint8Array(ffi.toArrayBuffer(raw, 0, 88)))
+      zig.registerVideoDecoder(ffi.ptr(view))
+      // Overwrite original header before switching render library; replay must use the owned copy.
+      temp[0] = 0n
+      zig.setRenderLibPath(corePath)
+      zig.resolveRenderLib()
+      console.log("replayed-ok")
+      process.exit(0)`
+    const run = spawnSync(process.execPath, [...nodeArgs, "-e", script], {
+      env: { ...process.env, OPENTUI_VIDEO_LIB_PATH: "" },
+      timeout: 10_000,
+    })
+    if (run.status !== 0) throw new Error(`replay child failed: ${run.stderr.toString()}`)
+    expect(run.stdout.toString().trim()).toBe("replayed-ok")
+
+    const failScript = `
+      const zig = await import(${zigUrl})
+      const ffi = await import(${ffiUrl})
+      const buf = new BigUint64Array(11)
+      void buf.buffer
+      try { zig.registerVideoDecoder(ffi.ptr(new Uint8Array(buf.buffer))); console.log("unexpected-ok") }
+      catch (e) { console.log("rejected:" + e.message) }
+      process.exit(0)`
+    const failRun = spawnSync(process.execPath, [...nodeArgs, "-e", failScript], {
+      env: { ...process.env, OPENTUI_LIB_PATH: "/nonexistent/libopentui.so", OPENTUI_VIDEO_LIB_PATH: "" },
+      timeout: 10_000,
+    })
+    expect(failRun.status).toBe(0)
+    expect(failRun.stdout.toString().trim().startsWith("rejected:Failed to initialize OpenTUI render library")).toBe(
+      true,
+    )
   })
 
   test("opens metadata and paints the first frame natively while paused", async () => {

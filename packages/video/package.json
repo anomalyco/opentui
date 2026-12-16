@@ -33,6 +33,7 @@
     "build:lib": "bun scripts/build.ts --lib",
     "typecheck": "tsc --noEmit -p tsconfig.build.json",
     "test": "bun test",
+    "test:dist": "bun scripts/dist-test.ts",
     "publish": "bun ../../scripts/npm-publish.ts publish @opentui/video"
   },
   "peerDependencies": {

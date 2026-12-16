@@ -1376,16 +1376,15 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
     for ([_]usize{ 1, 4 }) |offset| {
         try testing.expectError(error.InvalidArgument, video.registerDecoder(@ptrCast(&unaligned[offset])));
     }
-    for ([_]struct { size: u32, ver: u32, err: anyerror }{
-        .{ .size = 0, .ver = video.decoder_abi_version, .err = error.InvalidArgument },
-        .{ .size = 4, .ver = video.decoder_abi_version, .err = error.InvalidArgument },
-        .{ .size = 8, .ver = video.decoder_abi_version, .err = error.InvalidArgument },
-        .{ .size = @sizeOf(video.DecoderVTable) + 8, .ver = video.decoder_abi_version, .err = error.InvalidArgument },
-        .{ .size = @sizeOf(video.DecoderVTable), .ver = 0, .err = error.UnsupportedVersion },
-        .{ .size = @sizeOf(video.DecoderVTable), .ver = video.decoder_abi_version + 1, .err = error.UnsupportedVersion },
-    }) |row| {
-        var hdr: [2]u32 align(@alignOf(video.DecoderVTable)) = .{ row.size, row.ver };
-        try testing.expectError(row.err, video.registerDecoder(@ptrCast(&hdr)));
+    // Sizes < 8 must report InvalidArgument even when the trailing word is a wrong version (proves words[1] is unread).
+    for ([_]u32{ 0, 4, 8, @sizeOf(video.DecoderVTable) - 8, @sizeOf(video.DecoderVTable) + 8 }) |size| {
+        const ver: u32 = if (size < 8) 99 else video.decoder_abi_version;
+        var hdr: [2]u32 align(@alignOf(video.DecoderVTable)) = .{ size, ver };
+        try testing.expectError(error.InvalidArgument, video.registerDecoder(@ptrCast(&hdr)));
+    }
+    for ([_]u32{ 0, video.decoder_abi_version + 1, 99 }) |ver| {
+        var hdr: [2]u32 align(@alignOf(video.DecoderVTable)) = .{ @sizeOf(video.DecoderVTable), ver };
+        try testing.expectError(error.UnsupportedVersion, video.registerDecoder(@ptrCast(&hdr)));
     }
 
     // Minimal fake non-FFmpeg decoder (zero FFmpeg) proving the seam and bounds checks.
@@ -1405,9 +1404,9 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
                 .duration_us = 1_000_000,
                 .width = if (mode == 1) 0 else 4,
                 .height = if (mode == 5) 0 else 4,
-                .fps_num = 24,
-                .fps_den = 1,
-                .has_audio = 1,
+                .fps_num = if (mode == 11) 1 else 24,
+                .fps_den = if (mode == 11) std.math.maxInt(u32) else 1,
+                .has_audio = if (mode == 11) 0 else 1,
                 .audio_sample_rate = if (mode == 2) 44_100 else video.audio_sample_rate,
                 .audio_channels = if (mode == 6) 1 else 2,
                 .reserved = if (mode == 7) 1 else 0,
@@ -1504,5 +1503,14 @@ test "video decoder registration validates vtables, checks decoder bounds, and p
     var pcm: [8]f32 = @splat(0);
     try testing.expectError(error.DecodeFailed, player.readAudio(&pcm, 4));
     player.deinit();
-    try testing.expectEqual(Fake.opens, Fake.closes);
+
+    // Tiny fps_num / fps_den clamps Player.intervalUs to u32 without float-to-int overflow.
+    try video.registerDecoder(&valid);
+    Fake.mode = 11;
+    const slow = try video.Player.open(testing.allocator, "fake://slow", false, &detail);
+    defer slow.deinit();
+    try slow.play();
+    slow.cost_frame = 0;
+    slow.observeFrameCost(1, 1_000);
+    try testing.expectEqual(Fake.opens, Fake.closes + 1);
 }

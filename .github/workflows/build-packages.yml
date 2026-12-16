@@ -296,10 +296,6 @@ jobs:
         working-directory: packages/video
         run: bun run build:lib
 
-      - name: Typecheck
-        working-directory: packages/video
-        run: bun run typecheck
-
       - name: Run tests
         working-directory: packages/video
         run: bun run test

@@ -26,6 +26,6 @@ statically or ships `opentui.dll`.
 Optional FFmpeg video decoding ships separately as `opentui-video-v<version>-<platform>.zip`
 under `LGPL-2.1-or-later`, carrying `libopentui-video.{so,dylib}` (or `opentui-video.dll`),
 `opentui-video.h`, `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, and `LICENSE-ZLIB`.
-Load it at runtime with `opentui::load_video_decoder(path)` (or register a custom decoder
+Load it at runtime with `unsafe { opentui::load_video_decoder(path) }` (or register a custom decoder
 vtable with `opentui::register_video_decoder`). Without a registered decoder, opening a
 video reports that decoding is unavailable.

@@ -32,10 +32,10 @@ jobs:
             | sort -u > "$RUNNER_TEMP/changed-packages"
           # JS tests import the host native library. bun install only has the
           # published optionalDependency, which does not include this branch's ABI.
-          if grep -E -qx 'packages/(native|core|react|solid|three|examples|ssh)' "$RUNNER_TEMP/changed-packages"; then
+          if grep -E -qx 'packages/(native|core|video|react|solid|three|examples|ssh)' "$RUNNER_TEMP/changed-packages"; then
             echo "build_native=true" >> "$GITHUB_OUTPUT"
           fi
-          if grep -qx packages/core "$RUNNER_TEMP/changed-packages"; then
+          if grep -E -qx 'packages/(core|video)' "$RUNNER_TEMP/changed-packages"; then
             echo "core=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -61,7 +61,7 @@ jobs:
       - name: Install dependencies
         run: bun install
 
-      # Native video statically links FFmpeg. Its static libraries depend only on the pinned build script.
+      # The optional opentui-video plugin statically links FFmpeg. Its objects depend only on the pinned build script.
       - name: Restore FFmpeg build cache
         if: steps.changes.outputs.build_native == 'true'
         uses: actions/cache@v5
@@ -74,6 +74,11 @@ jobs:
       - name: Build native library
         if: steps.changes.outputs.build_native == 'true'
         working-directory: packages/core
+        run: bun run build:native --skip-symbols
+
+      - name: Stage video decoder package
+        if: steps.changes.outputs.build_native == 'true'
+        working-directory: packages/video
         run: bun run build:native --skip-symbols
 
       - name: Build core library

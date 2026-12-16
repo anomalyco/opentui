@@ -34,9 +34,9 @@ Read [Runtime and platform support](/docs/getting-started/runtime-support) befor
 
 The default native library (`libopentui` in `@opentui/core-<platform>`) does not include FFmpeg and is licensed under MIT. A `bun build --compile` executable that does not import `@opentui/video` embeds no FFmpeg code.
 
-FFmpeg video decoding ships separately as `@opentui/video` (and its `@opentui/video-<platform>` packages, licensed `MIT AND LGPL-2.1-or-later`). When you distribute `libopentui-video`, include `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-ZLIB`, and the package's bundled runtime `LICENSE-*` files (`LICENSE-ZIG`, `LICENSE-MINGW-W64`, `LICENSE-GDTOA`) with your release.
+FFmpeg video decoding ships separately as `@opentui/video` (and its `@opentui/video-<platform>` packages, licensed `MIT AND LGPL-2.1-or-later`). FFmpeg is statically linked inside `libopentui-video`, so any distribution of `libopentui-video` must include the base MIT `LICENSE`, `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-ZLIB`, and the bundled runtime notices (`LICENSE-ZIG`, `LICENSE-MINGW-W64`, `LICENSE-GDTOA`), state that the plugin uses FFmpeg under LGPL-2.1-or-later, permit modification and debugging/reverse engineering for that library, and provide corresponding source (the exact `ffmpeg-*.tar.xz` tarball is attached to each GitHub release alongside `opentui-video-*.zip`, and `FFMPEG-SOURCE.md` carries a matching three-year written offer and relink inputs).
 
-To keep `libopentui-video` outside a compiled Bun executable (for example, as a replaceable sidecar), pass `--external '@opentui/video-*'` to `bun build --compile`, ship the shared library beside the executable, and point `OPENTUI_VIDEO_LIB_PATH` or `enableVideo(path)` at it. Users can also override the core library with `OPENTUI_LIB_PATH` or `setRenderLibPath(path)` (and skip compiling `libopentui-video` in a checkout with `zig build -Dvideo=false -Doptimize=ReleaseFast`).
+For an MIT-only single executable, do not import `@opentui/video`, or — when video is optional — pass `--external '@opentui/video-*'` to `bun build --compile`, ship `libopentui-video` and its notices as a replaceable sidecar beside the executable, and load it with `OPENTUI_VIDEO_LIB_PATH` or `enableVideo(path)`. Without `--external '@opentui/video-*'` (as in the prebuilt `opentui-examples` executables), Bun embeds `libopentui-video` inside the executable itself; an environment-variable override alone does not replace the embedded copy, so redistributing an embedded executable must satisfy LGPL-2.1 §6 relinking/source requirements (such as §6(a)) for the combined executable, not only the sidecar. Users can also override the core library with `OPENTUI_LIB_PATH` or `setRenderLibPath(path)` (and skip compiling `libopentui-video` in a checkout with `zig build -Dvideo=false -Doptimize=ReleaseFast`).
 
 ## Build Bun executables
 
@@ -64,6 +64,7 @@ The accepted Node.js SEA workflow has these constraints:
 - Extract each exact key to a filesystem directory at startup.
 - Set an absolute `OTUI_ASSET_ROOT` before any bundled Core module executes.
 - Install the matching native package on the build machine.
+- If the app also uses `@opentui/video`, include the extra `@opentui/video-<target>/<fileName>` asset (because `getNodeAssets()` omits video) and extract it beneath `OTUI_ASSET_ROOT`, or load a sidecar file with `OPENTUI_VIDEO_LIB_PATH` or `enableVideo(path)`.
 
 The tested SEA configuration uses these values:
 

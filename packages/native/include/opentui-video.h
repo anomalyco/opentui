@@ -14,7 +14,9 @@ extern "C" {
  *
  * Ownership and threading:
  * - OpenTUI copies the vtable struct during registration. The referenced functions and any
- *   backing shared library must remain valid while any decoder opened from it is alive.
+ *   backing shared library must remain valid while any decoder opened from it is alive and
+ *   until every ot_video_open that could have read the registration has returned. In
+ *   practice, do not unload a registered decoder while other threads may open videos.
  * - Every pointer returned by the decoder (otv_decoder, RGBA frame buffer, error strings)
  *   is owned and freed exclusively by the decoder. OpenTUI copies pixels and error text
  *   synchronously during each call.
@@ -27,6 +29,11 @@ extern "C" {
  * - On failure, open() writes a NUL-terminated UTF-8 message into error_out (when
  *   error_cap > 0) and should leave *out_decoder NULL. otv_info.reserved must be 0.
  *   decode_frame() must emit nonzero out_serial values (0 is reserved for "no frame").
+ *   *out_rgba must address at least (*out_stride) * (*out_height) readable bytes (including
+ *   last-row padding), valid until the next decode_frame, set_output_size, seek, or close
+ *   on that decoder, with width * 4 <= stride <= width * 4 + 4096.
+ *   Strings returned by last_error and stream_error must be NUL-terminated (or NULL), are
+ *   read up to 256 bytes, and must remain valid until the next call on that stream (or close).
  *   read_audio() returns OTV_OK, OTV_EOF (with *out_frames = 0), or OTV_ERROR.
  */
 #define OT_VIDEO_DECODER_ABI_VERSION UINT32_C(1)

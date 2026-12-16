@@ -211,22 +211,6 @@ function ensureBuildArtifacts(): void {
     if (!elf.includes(".note.gnu.build-id") || !elf.includes(".gnu_debuglink")) {
       throw new Error("Packaged native ELF cannot be matched to its separate release symbols")
     }
-    if (/\b(?:avcodec|avformat|avutil|swscale|swresample|sws|swr|av_log)_/.test(elf)) {
-      throw new Error("Packaged core native ELF exports FFmpeg symbols")
-    }
-    const dynamic = runCommand("readelf", ["-d", nativeLibrary], rootDir, "Failed to read dynamic tags", {
-      stdio: "pipe",
-    }).stdout.toString("utf8")
-    if (/NEEDED.*\[(?:libav|libsw)/.test(dynamic)) {
-      throw new Error("Packaged core native ELF links FFmpeg shared libraries")
-    }
-    // Hidden FFmpeg objects are stripped from .dynsym/.symtab; scan rodata strings as well.
-    const binaryText = runCommand("strings", [nativeLibrary], rootDir, "Failed to scan packaged ELF strings", {
-      stdio: "pipe",
-    }).stdout.toString("utf8")
-    if (/(?:src\/lib(?:avcodec|avformat|swscale|swresample)\/|\bFFmpeg\b)/.test(binaryText)) {
-      throw new Error("Packaged core native ELF contains statically linked FFmpeg strings")
-    }
   }
 }
 

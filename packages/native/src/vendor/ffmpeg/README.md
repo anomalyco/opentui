@@ -5,7 +5,8 @@ AAC audio decoding, file I/O, libswscale, and libswresample. On macOS it also en
 decoding, which playback uses only when the experimental `OPENTUI_EXPERIMENTAL_VIDEO_HWACCEL=1` is set. GPL and nonfree
 components are disabled.
 
-- Source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+- Release source asset (distributed beside the binaries): `ffmpeg-9.0.2.tar.xz` in the matching GitHub release (`https://github.com/anomalyco/opentui/releases/tag/v<version>`)
+- Upstream source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
 - SHA-256: `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`
 - License: LGPL-2.1-or-later (`COPYING.LGPLv2.1`)
 - zlib 1.4: https://zlib.net/fossils/zlib-1.4.tar.gz
@@ -28,6 +29,14 @@ macOS with `bun scripts/build-ffmpeg.ts --target=x86_64-windows` and copy
 `ffmpeg-x86_64-windows` artifact of a Build Core CI run. Without it, Windows builds skip `opentui-video.dll` and
 FFmpeg-backed native and Rust video tests are skipped.
 
-The FFmpeg source is unmodified; OpenTUI integrates it only through `src/video-shim.c` and the public vtable header
-`include/opentui-video.h`. `libopentui` itself contains no FFmpeg code. The OpenTUI source, the build script, and the
-pinned FFmpeg source provide what is needed to rebuild and relink `libopentui-video` with a modified FFmpeg.
+The FFmpeg source is unmodified; OpenTUI integrates it only through the MIT-licensed shim and build inputs in the
+matching GitHub release tag archive: `packages/native/src/video-shim.c`, `packages/native/include/opentui-video.h`,
+`packages/native/build.zig`, `packages/native/build.zig.zon`, and `packages/native/scripts/build-ffmpeg.ts`.
+`libopentui` itself contains no FFmpeg code. Together with `ffmpeg-9.0.2.tar.xz` and `zlib-1.4.tar.gz`, these files
+provide what is needed to rebuild and relink `libopentui-video` with a modified FFmpeg.
+
+Written offer (LGPL-2.1 §6): for at least three years after distributing a binary that carries this notice (including
+the `@opentui/video-<platform>` npm packages), you may obtain a complete machine-readable copy of the corresponding
+FFmpeg source code and OpenTUI build scripts from `https://github.com/anomalyco/opentui/releases` or by requesting it
+through `https://github.com/anomalyco/opentui/issues` for no more than the cost of distribution. This offer is valid
+for anyone in receipt of this information.

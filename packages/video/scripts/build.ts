@@ -146,7 +146,8 @@ if (buildNative) {
       `## ${nativeName}\n\nPrebuilt ${suffix} FFmpeg video decoder binary for \`@opentui/video\`. Statically links decode-only FFmpeg under LGPL-2.1-or-later; see \`LICENSE-FFMPEG\` and \`FFMPEG-SOURCE.md\`.\n`,
     )
 
-    if (existsSync(licensePath)) copyFileSync(licensePath, join(nativeDir, "LICENSE"))
+    if (!existsSync(licensePath)) throw new Error(`Required MIT LICENSE file is missing: ${licensePath}`)
+    copyFileSync(licensePath, join(nativeDir, "LICENSE"))
     for (const [source, destination] of [
       [join(nativeRoot, "src", "vendor", "ffmpeg", "COPYING.LGPLv2.1"), "LICENSE-FFMPEG"],
       [join(nativeRoot, "src", "vendor", "ffmpeg", "README.md"), "FFMPEG-SOURCE.md"],
@@ -250,6 +251,7 @@ if (buildLib) {
   )
 
   copyFileSync(join(rootDir, "README.md"), join(distDir, "README.md"))
-  if (existsSync(licensePath)) copyFileSync(licensePath, join(distDir, "LICENSE"))
+  if (!existsSync(licensePath)) throw new Error(`Required MIT LICENSE file is missing: ${licensePath}`)
+  copyFileSync(licensePath, join(distDir, "LICENSE"))
   console.log("Library built at:", distDir)
 }

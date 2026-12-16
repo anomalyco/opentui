@@ -444,7 +444,7 @@ The build generates eight MIT platform packages for `@opentui/core`:
 
 And eight matching optional `MIT AND LGPL-2.1-or-later` platform packages for `@opentui/video` (`@opentui/video-<target>` for each target above).
 
-Each package has one default export that resolves the native library path. These packages are internal distribution surfaces, not application APIs. Let `@opentui/core` select the correct package. See [Runtime and platform support](/docs/getting-started/runtime-support).
+Each package has one default export that resolves the native library path. These packages are internal distribution surfaces, not application APIs. Let `@opentui/core` select core platform packages and `@opentui/video` select video decoder packages. See [Runtime and platform support](/docs/getting-started/runtime-support).
 
 ## `opentui.h`
 
