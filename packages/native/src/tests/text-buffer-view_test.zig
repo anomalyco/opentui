@@ -4436,6 +4436,7 @@ fn expectSameWrap(edited: *TextBufferView) !void {
     fresh.setWrapMode(edited.wrap_mode);
     fresh.setWrapWidth(edited.wrap_width);
     fresh.setFirstLineOffset(edited.first_line_offset);
+    fresh.setPreserveWrappedWhitespace(edited.preserve_wrapped_whitespace);
     const expected = fresh.getVirtualLines();
     const actual = edited.getVirtualLines();
     errdefer std.debug.print("text \"{f}\" width {?d} mode {s} method {s}\n", .{ std.zig.fmtString(bytes[0..len]), edited.wrap_width, @tagName(edited.wrap_mode), @tagName(tb.widthMethod()) });
@@ -4548,7 +4549,7 @@ test "TextBufferView edited text wraps like freshly loaded text" {
         "a",              "b",        " ",                  "\t",        "\n",        "\u{65e5}",  "e\u{301}", "\u{1f44d}\u{1f3fd}", "\u{1f468}\u{200d}\u{1f469}",
         "-",              "\u{200b}", "\u{1f1fa}\u{1f1f8}", "x",         "\u{ac00}",  "\u{301}",   "\u{304b}", "\r\n",               "\r",
         "word ",          "\u{fe0f}", "\u{200d}",           "\u{1f3fd}", "\u{1f1fa}", "\u{1f1f8}", "\u{1100}", "\u{1161}",           "\u{e33}",
-        "\u{915}\u{94d}", "\u{937}",  ")",                  ",",         "\u{3002}",  "\u{300d}",
+        "\u{915}\u{94d}", "\u{937}",  ")",                  ",",         "\u{3002}",  "\u{300d}",  "   ",      "\u{3000}",           "\u{00a0}",
     };
     const modes = [_]text_buffer_view.WrapMode{ .none, .char, .word };
     const widths = [_]u32{ 1, 2, 3, 4, 7, 80 };
@@ -4567,6 +4568,7 @@ test "TextBufferView edited text wraps like freshly loaded text" {
                 view.*.setWrapMode(modes[index / widths.len]);
                 view.*.setWrapWidth(widths[index % widths.len]);
                 if (iteration % 3 == 0) view.*.setFirstLineOffset(2);
+                if (iteration % 2 == 1) view.*.setPreserveWrappedWhitespace(true);
                 // A viewport as wide as the wrap width truncates the lines wider than it.
                 if (iteration % 4 == 1) {
                     view.*.setViewport(.{ .x = 0, .y = 0, .width = widths[index % widths.len], .height = 1_000 });
@@ -4605,9 +4607,10 @@ test "TextBufferView edited text wraps like freshly loaded text" {
                     edit.setTabWidth(if (random.boolean()) 2 else 4);
                 } else for (&views) |*pair| for (pair) |view| {
                     // One setting per step, so a measure at an unchanged width meets each one.
-                    if (step % 3 == 0) view.setWrapWidth(view.wrap_width.? % 7 + 1);
-                    if (step % 3 == 1) view.setWrapMode(modes[(@backingInt(view.wrap_mode) + 1) % modes.len]);
-                    if (step % 3 == 2) view.setFirstLineOffset(view.first_line_offset ^ 2);
+                    if (step % 4 == 0) view.setWrapWidth(view.wrap_width.? % 7 + 1);
+                    if (step % 4 == 1) view.setWrapMode(modes[(@backingInt(view.wrap_mode) + 1) % modes.len]);
+                    if (step % 4 == 2) view.setFirstLineOffset(view.first_line_offset ^ 2);
+                    if (step % 4 == 3) view.setPreserveWrappedWhitespace(!view.preserve_wrapped_whitespace);
                 },
                 else => unreachable,
             }

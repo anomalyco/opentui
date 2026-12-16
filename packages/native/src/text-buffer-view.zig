@@ -366,14 +366,18 @@ pub const UnifiedTextBufferView = struct {
     tab_indicator: ?u32,
     tab_indicator_color: ?RGBA,
     truncate: bool,
+    preserve_wrapped_whitespace: bool = false,
     ellipsis_chunk: TextChunk,
 
     // Retain intrinsic and two constrained widths in most-recent-first order.
     // All entries share buffer/epoch/wrap/offset state; epochs prevent stale hits
     // when rendering clears a view's dirty flag.
     cached_measure_entries: [3]struct { width: u32, result: MeasureResult },
-    cached_measure_count: u8,
-    cached_measure_wrap_mode: WrapMode,
+    cached_measure_meta: packed struct(u8) {
+        count: u2 = 0,
+        wrap_mode: u2 = 0,
+        _pad: u4 = 0,
+    } = .{},
     cached_measure_first_line_offset: u32,
     cached_measure_epoch: u64,
     cached_measure_buffer: ?*UnifiedTextBuffer,
@@ -446,8 +450,7 @@ pub const UnifiedTextBufferView = struct {
                 .cold = null,
             },
             .cached_measure_entries = undefined,
-            .cached_measure_count = 0,
-            .cached_measure_wrap_mode = .none,
+            .cached_measure_meta = .{},
             .cached_measure_first_line_offset = 0,
             .cached_measure_epoch = 0,
             .cached_measure_buffer = null,
@@ -749,8 +752,8 @@ pub const UnifiedTextBufferView = struct {
         const width = self.layoutWrapWidth() orelse return calculateUnwrappedVirtualLines(allocator, self.text_buffer, range, output);
         return switch (self.wrap_mode) {
             .none => unreachable,
-            .char => calculateVirtualLinesGeneric(.render, .char, allocator, self.text_buffer, range, width, self.first_line_offset, output, null),
-            .word => calculateVirtualLinesGeneric(.render, .word, allocator, self.text_buffer, range, width, self.first_line_offset, output, word_layout),
+            .char => calculateVirtualLinesGeneric(.render, .char, allocator, self.text_buffer, range, width, self.first_line_offset, {}, output, null),
+            .word => calculateVirtualLinesGeneric(.render, .word, allocator, self.text_buffer, range, width, self.first_line_offset, self.preserve_wrapped_whitespace, output, word_layout),
         };
     }
 
@@ -1096,7 +1099,7 @@ pub const UnifiedTextBufferView = struct {
     }
 
     pub fn switchToBuffer(self: *Self, buffer: *UnifiedTextBuffer) void {
-        if (self.text_buffer != buffer) self.cached_measure_count = 0;
+        if (self.text_buffer != buffer) self.cached_measure_meta.count = 0;
         self.dropLedger();
         self.word_layout.reset(.free_all);
         self.text_buffer = buffer;
@@ -1690,6 +1693,16 @@ pub const UnifiedTextBufferView = struct {
         return self.truncate;
     }
 
+    pub fn setPreserveWrappedWhitespace(self: *Self, preserve: bool) void {
+        if (self.preserve_wrapped_whitespace == preserve) return;
+        self.preserve_wrapped_whitespace = preserve;
+        self.virtual_lines_dirty = true;
+        self.truncation_applied = false;
+        self.baseline = null;
+        self.cached_measure_meta.count = 0;
+        self.dropLedger();
+    }
+
     fn ensureTruncation(self: *Self) void {
         if (!self.truncate or self.viewport == null) return;
 
@@ -1884,10 +1897,10 @@ pub const UnifiedTextBufferView = struct {
         const epoch = self.text_buffer.getContentEpoch();
         const cache_matches = self.cached_measure_buffer == self.text_buffer and
             self.cached_measure_epoch == epoch and
-            self.cached_measure_wrap_mode == self.wrap_mode and
+            self.cached_measure_meta.wrap_mode == @backingInt(self.wrap_mode) and
             self.cached_measure_first_line_offset == self.first_line_offset;
         if (cache_matches) {
-            for (self.cached_measure_entries[0..self.cached_measure_count], 0..) |entry, index| {
+            for (self.cached_measure_entries[0..self.cached_measure_meta.count], 0..) |entry, index| {
                 if (entry.width != width) continue;
                 std.mem.copyBackwards(
                     @TypeOf(entry),
@@ -1902,15 +1915,16 @@ pub const UnifiedTextBufferView = struct {
         const result = try self.measureUncached(width);
 
         // Publish only completed measurements, preserving earlier entries on failure.
-        if (!cache_matches) self.cached_measure_count = 0;
-        self.cached_measure_count = @min(self.cached_measure_count + 1, self.cached_measure_entries.len);
+        comptime std.debug.assert(self.cached_measure_entries.len <= std.math.maxInt(u2) and @bitSizeOf(WrapMode) <= 2);
+        if (!cache_matches) self.cached_measure_meta.count = 0;
+        self.cached_measure_meta.count = @intCast(@min(@as(usize, self.cached_measure_meta.count) + 1, self.cached_measure_entries.len));
         std.mem.copyBackwards(
             @TypeOf(self.cached_measure_entries[0]),
-            self.cached_measure_entries[1..self.cached_measure_count],
-            self.cached_measure_entries[0 .. self.cached_measure_count - 1],
+            self.cached_measure_entries[1..self.cached_measure_meta.count],
+            self.cached_measure_entries[0 .. self.cached_measure_meta.count - 1],
         );
         self.cached_measure_entries[0] = .{ .width = width, .result = result };
-        self.cached_measure_wrap_mode = self.wrap_mode;
+        self.cached_measure_meta.wrap_mode = @backingInt(self.wrap_mode);
         self.cached_measure_first_line_offset = self.first_line_offset;
         self.cached_measure_epoch = epoch;
         self.cached_measure_buffer = self.text_buffer;
@@ -1956,8 +1970,8 @@ pub const UnifiedTextBufferView = struct {
             };
             if (!switch (self.wrap_mode) {
                 .none => unreachable,
-                .char => calculateVirtualLinesGeneric(.measure, .char, allocator, self.text_buffer, range, width, self.first_line_offset, &out, null),
-                .word => calculateVirtualLinesGeneric(.measure, .word, allocator, self.text_buffer, range, width, self.first_line_offset, &out, null),
+                .char => calculateVirtualLinesGeneric(.measure, .char, allocator, self.text_buffer, range, width, self.first_line_offset, {}, &out, null),
+                .word => calculateVirtualLinesGeneric(.measure, .word, allocator, self.text_buffer, range, width, self.first_line_offset, self.preserve_wrapped_whitespace, &out, null),
             }) return TextBufferViewError.OutOfMemory;
         }
         // The other lines keep their measurements. If the ledger cannot take the new ones it goes,
@@ -2079,6 +2093,7 @@ pub const UnifiedTextBufferView = struct {
         range: LineRange,
         wrap_w: u32,
         first_line_offset: u32,
+        preserve_wrapped_whitespace: if (wrap_mode == .word) bool else void,
         result: if (calculation == .render) VirtualLineOutput else *MeasureOutput,
         word_layout: ?*WordLayoutStorage,
     ) bool {
@@ -2104,6 +2119,7 @@ pub const UnifiedTextBufferView = struct {
             pending_word_last_class: if (wrap_mode == .word) utf8.WordClass else void = if (wrap_mode == .word) .other else {},
             pending_punctuation_break: if (wrap_mode == .word) bool else void = if (wrap_mode == .word) false else {},
             source_line_has_non_whitespace: if (wrap_mode == .word) bool else void = if (wrap_mode == .word) false else {},
+            preserve_wrapped_whitespace: if (wrap_mode == .word) bool else void,
             word_chunk: if (wrap_mode == .word) ?*const TextChunk else void = if (wrap_mode == .word) null else {},
             word_chunk_col_start: if (wrap_mode == .word) u32 else void = if (wrap_mode == .word) 0 else {},
             word_chunk_byte_start: if (wrap_mode == .word) u32 else void = if (wrap_mode == .word) 0 else {},
@@ -2439,17 +2455,16 @@ pub const UnifiedTextBufferView = struct {
                 }
 
                 // Logical-line indentation is content; only later separators may be elided.
-                const preserve_leading = !wctx.source_line_has_non_whitespace;
-                const wrap_limit_cols = wctx.wordWrapWidth();
-                if (!preserve_leading and wctx.current_vline_width_cols + wrap_break.width_cols > wrap_limit_cols) {
-                    if (wctx.current_vline_width_cols > 0 and !commitVirtualLineSticky(wctx)) return;
-                    consumeDroppedWhitespace(wctx, wrap_break.width_cols);
-                    return;
-                }
-
-                if (!preserve_leading and wctx.current_vline_width_cols == 0) {
-                    consumeDroppedWhitespace(wctx, wrap_break.width_cols);
-                    return;
+                if (wctx.source_line_has_non_whitespace and !wctx.preserve_wrapped_whitespace) {
+                    if (wctx.current_vline_width_cols + wrap_break.width_cols > wctx.wordWrapWidth()) {
+                        if (wctx.current_vline_width_cols > 0 and !commitVirtualLineSticky(wctx)) return;
+                        consumeDroppedWhitespace(wctx, wrap_break.width_cols);
+                        return;
+                    }
+                    if (wctx.current_vline_width_cols == 0) {
+                        consumeDroppedWhitespace(wctx, wrap_break.width_cols);
+                        return;
+                    }
                 }
 
                 placeCompleteWordPiece(
@@ -2815,6 +2830,7 @@ pub const UnifiedTextBufferView = struct {
             .result = result,
             .word_layout = word_layout,
             .wrap_w = wrap_w,
+            .preserve_wrapped_whitespace = preserve_wrapped_whitespace,
             .current_wrap_width = if (range.first == 0 and first_line_offset > 0 and first_line_offset < wrap_w)
                 wrap_w - first_line_offset
             else

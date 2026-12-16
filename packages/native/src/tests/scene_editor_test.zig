@@ -209,14 +209,16 @@ test "Scene editor cursor stays on the editor's columns" {
     const fixture = try setup(owner, 1, 3);
     const view = (try owner.raw().getEditorView(fixture.view)).view;
     try owner.sceneSetFocus(fixture.node, true);
-    inline for (.{ .char, .word, .none }) |mode| for (1..5) |width| for ([_][]const u8{ "x", "\u{754c}" }) |glyph| {
+    inline for (.{ .char, .word, .none }) |mode| for (1..5) |width| for ([_][]const u8{ "x", " ", "\u{754c}" }) |glyph| {
         try dimensions(owner, fixture.node, @floatFromInt(width), 3);
         view.setWrapMode(mode);
-        try owner.editSetText(fixture.edit, "", false);
+        try owner.editSetText(fixture.edit, if (glyph[0] == ' ') "x" else "", false);
+        if (glyph[0] == ' ') try owner.editSetCursor(fixture.edit, 0, 1);
         for (0..width + 1) |_| {
             try owner.editInsertText(fixture.edit, glyph);
             try repaint(owner, fixture.session, background, true, 0);
             const at = view.getVisualCursor();
+            if (mode == .word and glyph[0] == ' ') try testing.expectEqual((at.logical_col - 1) / @as(u32, @intCast(width)), at.visual_row);
             const last: u32 = @intCast(width - 1);
             const cursor = try owner.sceneGetCursorState(fixture.session);
             try testing.expect(cursor.visible);
