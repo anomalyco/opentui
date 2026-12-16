@@ -11,6 +11,11 @@ const CLIP: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../../core/src/tests/fixtures/video/testsrc-160x90-24fps-2s.mp4");
 
 fn main() -> opentui::Result<()> {
+    if let Ok(decoder) = std::env::var("OPENTUI_VIDEO_LIB_PATH")
+        && !decoder.is_empty()
+    {
+        opentui::load_video_decoder(decoder)?;
+    }
     let path = std::env::args().nth(1).unwrap_or_else(|| CLIP.into());
     let app = App::new(AppOptions::default())?;
     let video = VideoView::new(&app).grow(1.0).autoplay(true);

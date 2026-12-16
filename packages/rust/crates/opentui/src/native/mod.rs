@@ -53,7 +53,7 @@ pub use text::{
     Crop, Image, ImageFit, ImageInfo, ImageProtocol, TextBuffer, TextBufferInfo, TextMeasure, TextView, VisualLine,
 };
 pub(crate) use video::video_path;
-pub use video::{VideoInfo, VideoState};
+pub use video::{VideoInfo, VideoState, load_video_decoder, register_video_decoder};
 
 /// Debug output for handles whose state lives in native code: only the type's name.
 macro_rules! opaque_debug {

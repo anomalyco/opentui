@@ -37,6 +37,30 @@ pub struct VideoState {
     pub quality_tier: u32,
 }
 
+/// Loads a shared video decoder library (such as `libopentui-video`) exporting `ot_video_decoder_vtable_get` and
+/// registers it process-wide. Successfully registered libraries stay loaded for the lifetime of the process.
+pub fn load_video_decoder(path: impl AsRef<Path>) -> Result<()> {
+    const OPERATION: &str = "ot_video_load_decoder";
+    let invalid = Error::Native { operation: OPERATION, status: Status::InvalidArgument };
+    let text = path.as_ref().to_str().filter(|text| !text.is_empty()).ok_or(invalid)?;
+    let length = count(OPERATION, text.len())?;
+    // SAFETY: `text` stays valid for the call and `length` equals its exact byte length.
+    check(OPERATION, unsafe { sys::ot_video_load_decoder(text.as_ptr(), length) })
+}
+
+/// Registers a process-wide video decoder vtable implementing `opentui-video.h`, or clears the active decoder when
+/// `vtable` is null. Existing open players keep the vtable snapshot copied when they opened.
+///
+/// # Safety
+///
+/// When non-null, `vtable` must point to a valid, properly aligned `ot_video_decoder_vtable` matching
+/// `opentui-video.h` ABI version 1 whose `struct_size` is accurate for its readable allocation. Every function
+/// pointer in the table and any backing library must remain valid for as long as any player opened from it is alive.
+pub unsafe fn register_video_decoder(vtable: *const core::ffi::c_void) -> Result<()> {
+    // SAFETY: caller upholds the vtable validity and lifetime contract above; native copies the struct during the call.
+    check("ot_video_register_decoder", unsafe { sys::ot_video_register_decoder(vtable) })
+}
+
 /// A path [`Node::video_open`] takes: UTF-8 and not empty, which would close the player instead.
 pub(crate) fn video_path(path: &Path) -> Result<&str> {
     let invalid = Error::Native { operation: "ot_video_open", status: Status::InvalidArgument };
