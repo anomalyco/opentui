@@ -36,6 +36,7 @@ const defaultSelectKeybindings: SelectKeyBinding[] = [
   { name: "up", shift: true, action: "move-up-fast" },
   { name: "down", shift: true, action: "move-down-fast" },
   { name: "return", action: "select-current" },
+  { name: "kpenter", action: "select-current" },
   { name: "linefeed", action: "select-current" },
 ]
 

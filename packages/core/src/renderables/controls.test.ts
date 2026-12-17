@@ -83,7 +83,7 @@ const custom = {
 // "s" for itemSelected, and a "!" prefix when a key is not handled. Select emits on every move, also at an edge;
 // TabSelect emits only when the index changes.
 const navigation: [string, typeof Select | typeof Tabs, object, string, string][] = [
-  ["Select keys", Select, { selectedIndex: 1 }, "down up j k a return linefeed", "2c 1c 2c 1c !1 1s 1s"],
+  ["Select keys", Select, { selectedIndex: 1 }, "down up j k a return kpenter linefeed", "2c 1c 2c 1c !1 1s 1s 1s"],
   ["Select edges", Select, { fastScrollStep: 3 }, "up shift+down shift+up shift+down down down", "0c 3c 0c 3c 4c 4c"],
   ["Select wrap", Select, { wrapSelection: true }, "up down wrapSelection=false up", "4c 0c 0 0c"],
   ["Select index", Select, {}, "#3 #-1 #5 selectedIndex=1 fastScrollStep=2 shift+down", "3c 3 3 1 1 3c"],
@@ -105,7 +105,7 @@ const navigation: [string, typeof Select | typeof Tabs, object, string, string][
     "1c !1 4c",
   ],
   ["Select custom", Select, custom, "ㅓ@106 tab keyBindings=x:move-down x", "1c 1s 1 2c"],
-  ["Tabs keys", Tabs, {}, "left right ] [ return linefeed a", "0 1c 2c 1c 1s 1s !1"],
+  ["Tabs keys", Tabs, {}, "left right ] [ return kpenter linefeed a", "0 1c 2c 1c 1s 1s 1s !1"],
   ["Tabs edges", Tabs, {}, "#4 right #-1 #5", "4c 4 4 4"],
   [
     "Tabs wrap",
