@@ -801,6 +801,16 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
     defer if (self.hyperlinks_override) |enabled| {
         self.caps.hyperlinks = enabled;
     };
+    // The notification overrides apply in a remote session too. Their source priority keeps later heuristics and replies
+    // from replacing them.
+    if (env_map.get("OPENTUI_NOTIFICATION_PROTOCOL")) |protocol| {
+        self.applyNotificationProtocolOverride(protocol);
+    }
+    if (env_map.get("OPENTUI_NOTIFICATIONS")) |value| {
+        if (std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off")) {
+            self.applyNotificationProtocolOverride("none");
+        }
+    }
     if (remote_env) return;
 
     if (env_map.get("TERM")) |term| {
@@ -883,15 +893,6 @@ pub fn checkEnvironmentOverrides(self: *Terminal) void {
     if (env_map.get("WT_SESSION") != null) {
         if (!self.insideScreen()) self.caps.rgb = true;
         self.setNotificationProtocol(.osc777, .heuristic);
-    }
-
-    if (env_map.get("OPENTUI_NOTIFICATION_PROTOCOL")) |protocol| {
-        self.applyNotificationProtocolOverride(protocol);
-    }
-    if (env_map.get("OPENTUI_NOTIFICATIONS")) |value| {
-        if (std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off")) {
-            self.applyNotificationProtocolOverride("none");
-        }
     }
 
     self.enforceNotificationProtocolForMultiplexer();
