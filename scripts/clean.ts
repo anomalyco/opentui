@@ -31,7 +31,7 @@ Removes build artifacts from the OpenTUI workspace.
 Scopes (combine freely; if none given, lib + native + caches are cleaned):
   --lib        Library outputs: packages/*/dist, *.tsbuildinfo, *.tgz, out/, packed/
   --native     Native (Zig) artifacts under packages/native,
-               and prebuilt @opentui/core-<platform>-<arch> in node_modules
+               and prebuilt @opentui/{core,video}-<platform>-<arch> in node_modules
   --caches     Caches & coverage: .cache/, coverage/, *.lcov
   --deps       node_modules in the root and every package (full reset)
   --all        Same as --lib --native --caches --deps
@@ -152,10 +152,13 @@ function collectTargets(flags: Flags): CleanTarget[] {
     add(join(legacyZigDir, "lib"), "zig prebuilt libs")
     add(join(legacyZigDir, "zig-pkg"), "zig dependencies")
 
-    const coreOpentui = join(packagesDir, "core", "node_modules", "@opentui")
-    for (const entry of safeReaddir(coreOpentui)) {
-      if (entry.isDirectory() && /^core-(darwin|linux|win32)-(x64|arm64)(?:-musl)?$/.test(entry.name)) {
-        add(join(coreOpentui, entry.name), "prebuilt native package")
+    for (const pkg of ["core", "video"] as const) {
+      const scopeDir = join(packagesDir, pkg, "node_modules", "@opentui")
+      const pattern = new RegExp(`^${pkg}-(darwin|linux|win32)-(x64|arm64)(?:-musl)?$`)
+      for (const entry of safeReaddir(scopeDir)) {
+        if (entry.isDirectory() && pattern.test(entry.name)) {
+          add(join(scopeDir, entry.name), "prebuilt native package")
+        }
       }
     }
   }

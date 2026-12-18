@@ -6,7 +6,11 @@ const image = @import("image.zig");
 
 const Allocator = std.mem.Allocator;
 
-const Decoder = opaque {};
+pub const Decoder = opaque {};
+pub const decoder_abi_version: u32 = 1;
+pub const unavailable_error = "video decoding is unavailable: no video decoder is registered";
+const max_decoder_path_bytes = 32 * 1024;
+const max_loaded_decoders = 64;
 pub const audio_sample_rate: u32 = 48_000;
 const audio_capacity_frames: u32 = 24_000;
 const audio_decode_frames: u32 = 4096;
@@ -28,6 +32,7 @@ pub const Info = extern struct {
     has_audio: u32 = 0,
     audio_sample_rate: u32 = 0,
     audio_channels: u32 = 0,
+    reserved: u32 = 0,
 };
 
 pub const State = extern struct {
@@ -153,19 +158,26 @@ const ProduceOutcome = struct {
     elapsed_us: u32 = 0,
 };
 
-const OtvLimits = extern struct { max_pixels: u64, max_width: u32, max_height: u32 };
-extern fn otv_open(
+pub const OtvLimits = extern struct { max_pixels: u64, max_width: u32, max_height: u32 };
+
+pub const DecoderOpenFn = fn (
     path: [*:0]const u8,
     limits: *const OtvLimits,
     out_decoder: *?*Decoder,
     out_info: *Info,
     error_out: [*]u8,
     error_cap: u32,
-) c_int;
-extern fn otv_close(decoder: *?*Decoder) void;
-extern fn otv_seek(decoder: *Decoder, target_us: i64, video_target_us: i64) c_int;
-extern fn otv_set_output_size(decoder: *Decoder, width: u32, height: u32, cover: u32, crop: image.Region) c_int;
-extern fn otv_decode_frame(
+) callconv(.c) i32;
+pub const DecoderCloseFn = fn (decoder: *?*Decoder) callconv(.c) void;
+pub const DecoderSeekFn = fn (decoder: *Decoder, target_us: i64, video_target_us: i64) callconv(.c) i32;
+pub const DecoderSetOutputSizeFn = fn (
+    decoder: *Decoder,
+    width: u32,
+    height: u32,
+    cover: u32,
+    crop: ?*const image.Region,
+) callconv(.c) i32;
+pub const DecoderDecodeFrameFn = fn (
     decoder: *Decoder,
     target_us: i64,
     out_rgba: *?[*]const u8,
@@ -174,12 +186,240 @@ extern fn otv_decode_frame(
     out_stride: *u32,
     out_pts_us: *i64,
     out_serial: *u64,
-) c_int;
-extern fn otv_read_audio(decoder: *Decoder, out_samples: ?[*]f32, capacity_frames: u32, out_frames: *u32) c_int;
-extern fn otv_last_error(decoder: *const Decoder) [*:0]const u8;
-extern fn otv_stream_error(decoder: *const Decoder, audio_stream: u32) [*:0]const u8;
-extern fn otv_decoded_frames(decoder: *const Decoder) u64;
-extern fn otv_cancel(decoder: *Decoder, cancel: u32) void;
+) callconv(.c) i32;
+pub const DecoderReadAudioFn = fn (
+    decoder: *Decoder,
+    out_samples: ?[*]f32,
+    capacity_frames: u32,
+    out_frames: *u32,
+) callconv(.c) i32;
+pub const DecoderLastErrorFn = fn (decoder: *const Decoder) callconv(.c) ?[*:0]const u8;
+pub const DecoderStreamErrorFn = fn (decoder: *const Decoder, audio_stream: u32) callconv(.c) ?[*:0]const u8;
+pub const DecoderDecodedFramesFn = fn (decoder: *const Decoder) callconv(.c) u64;
+pub const DecoderCancelFn = fn (decoder: *Decoder, cancel: u32) callconv(.c) void;
+
+pub const DecoderVTable = extern struct {
+    struct_size: u32 = @sizeOf(DecoderVTable),
+    abi_version: u32 = decoder_abi_version,
+    open: *const DecoderOpenFn,
+    close: *const DecoderCloseFn,
+    seek: *const DecoderSeekFn,
+    set_output_size: *const DecoderSetOutputSizeFn,
+    decode_frame: *const DecoderDecodeFrameFn,
+    read_audio: *const DecoderReadAudioFn,
+    last_error: *const DecoderLastErrorFn,
+    stream_error: *const DecoderStreamErrorFn,
+    decoded_frames: *const DecoderDecodedFramesFn,
+    cancel: *const DecoderCancelFn,
+};
+
+const RawDecoderVTable = extern struct {
+    struct_size: u32,
+    abi_version: u32,
+    open: ?*const DecoderOpenFn,
+    close: ?*const DecoderCloseFn,
+    seek: ?*const DecoderSeekFn,
+    set_output_size: ?*const DecoderSetOutputSizeFn,
+    decode_frame: ?*const DecoderDecodeFrameFn,
+    read_audio: ?*const DecoderReadAudioFn,
+    last_error: ?*const DecoderLastErrorFn,
+    stream_error: ?*const DecoderStreamErrorFn,
+    decoded_frames: ?*const DecoderDecodedFramesFn,
+    cancel: ?*const DecoderCancelFn,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Info) == 40);
+    std.debug.assert(@sizeOf(OtvLimits) == 16);
+    std.debug.assert(@sizeOf(image.Region) == 16);
+    std.debug.assert(@sizeOf(DecoderVTable) == @sizeOf(RawDecoderVTable));
+    std.debug.assert(@sizeOf(DecoderVTable) == 88 or @sizeOf(usize) != 8);
+}
+
+const NativeLib = struct {
+    handle: *anyopaque,
+
+    const win32 = if (builtin.os.tag == .windows) struct {
+        const load_library_search_dll_load_dir: u32 = 0x0000_0100;
+        const load_library_search_default_dirs: u32 = 0x0000_1000;
+        extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn LoadLibraryExW(lpLibFileName: [*:0]const u16, hFile: ?*anyopaque, dwFlags: u32) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) i32;
+    } else struct {};
+
+    fn open(path: []const u8) error{ InvalidArgument, LoadFailed }!NativeLib {
+        if (builtin.os.tag == .windows) {
+            const wide = std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, path) catch |err| return switch (err) {
+                error.InvalidUtf8 => error.InvalidArgument,
+                error.OutOfMemory => error.LoadFailed,
+            };
+            defer std.heap.page_allocator.free(wide);
+            if (wide.len > 32767) return error.InvalidArgument;
+            // LoadLibraryExW requires backslashes when specifying a full path.
+            for (wide) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            const is_abs = (wide.len >= 3 and wide[1] == ':' and wide[2] == '\\') or
+                (wide.len >= 2 and wide[0] == '\\' and wide[1] == '\\');
+            const handle = (if (is_abs)
+                win32.LoadLibraryExW(
+                    wide.ptr,
+                    null,
+                    win32.load_library_search_dll_load_dir | win32.load_library_search_default_dirs,
+                )
+            else
+                win32.LoadLibraryW(wide.ptr)) orelse return error.LoadFailed;
+            return .{ .handle = handle };
+        }
+        if (builtin.link_libc) {
+            // Use std.c.dlopen directly instead of std.DynLib: Zig 0.17 selects the
+            // non-relocating ElfDynLib on static musl and omits Windows entirely.
+            const path_z = std.heap.page_allocator.dupeSentinel(u8, path, 0) catch return error.LoadFailed;
+            defer std.heap.page_allocator.free(path_z);
+            var flags: std.c.RTLD = .{ .NOW = true };
+            // macOS defaults to RTLD_GLOBAL when neither LOCAL nor GLOBAL is set.
+            if (@hasField(std.c.RTLD, "LOCAL")) flags.LOCAL = true;
+            const handle = std.c.dlopen(path_z.ptr, flags) orelse return error.LoadFailed;
+            return .{ .handle = handle };
+        }
+        return error.LoadFailed;
+    }
+
+    fn lookup(self: NativeLib, comptime T: type, symbol: [:0]const u8) ?T {
+        if (builtin.os.tag == .windows) {
+            const addr = win32.GetProcAddress(self.handle, symbol.ptr) orelse return null;
+            return @ptrCast(@alignCast(addr));
+        }
+        if (builtin.link_libc) {
+            // Prevent tail-call optimization: glibc inspects dlsym's caller address.
+            const addr = @call(.never_tail, std.c.dlsym, .{ self.handle, symbol.ptr }) orelse return null;
+            return @ptrCast(@alignCast(addr));
+        }
+        return null;
+    }
+
+    fn close(self: NativeLib) void {
+        if (builtin.os.tag == .windows) {
+            _ = win32.FreeLibrary(self.handle);
+        } else if (builtin.link_libc) {
+            _ = std.c.dlclose(self.handle);
+        }
+    }
+};
+
+const LoadedDecoder = struct {
+    lib: NativeLib,
+    vtable_ptr: usize,
+};
+
+// Lock order: loaded_mutex before decoder_mutex.
+var loaded_mutex: std.Io.Mutex = .init;
+var loaded_decoders: [max_loaded_decoders]LoadedDecoder = undefined;
+var loaded_count: usize = 0;
+
+var decoder_mutex: std.Io.Mutex = .init;
+var active_decoder: ?DecoderVTable = null;
+
+fn parseDecoderVTable(raw: *const anyopaque) error{ InvalidArgument, UnsupportedVersion }!DecoderVTable {
+    const addr = @intFromPtr(raw);
+    if (addr % @alignOf(RawDecoderVTable) != 0) return error.InvalidArgument;
+    const words: [*]const u32 = @ptrCast(@alignCast(raw));
+    const struct_size = words[0];
+    // Guard words[1] before reading abi_version on allocations smaller than 8 bytes.
+    if (struct_size < 2 * @sizeOf(u32)) return error.InvalidArgument;
+    const abi_version = words[1];
+    if (abi_version != decoder_abi_version) return error.UnsupportedVersion;
+    if (struct_size != @sizeOf(RawDecoderVTable)) return error.InvalidArgument;
+    const table: *const RawDecoderVTable = @ptrCast(@alignCast(raw));
+    return .{
+        .struct_size = struct_size,
+        .abi_version = abi_version,
+        .open = table.open orelse return error.InvalidArgument,
+        .close = table.close orelse return error.InvalidArgument,
+        .seek = table.seek orelse return error.InvalidArgument,
+        .set_output_size = table.set_output_size orelse return error.InvalidArgument,
+        .decode_frame = table.decode_frame orelse return error.InvalidArgument,
+        .read_audio = table.read_audio orelse return error.InvalidArgument,
+        .last_error = table.last_error orelse return error.InvalidArgument,
+        .stream_error = table.stream_error orelse return error.InvalidArgument,
+        .decoded_frames = table.decoded_frames orelse return error.InvalidArgument,
+        .cancel = table.cancel orelse return error.InvalidArgument,
+    };
+}
+
+/// Registers a process-wide video decoder vtable, or clears it when null.
+/// Existing open Video instances keep the vtable snapshot taken when they opened.
+pub fn registerDecoder(raw: ?*const anyopaque) error{ InvalidArgument, UnsupportedVersion }!void {
+    const parsed = if (raw) |ptr| try parseDecoderVTable(ptr) else null;
+    decoder_mutex.lockUncancelable(io);
+    defer decoder_mutex.unlock(io);
+    active_decoder = parsed;
+}
+
+/// Returns a by-value copy of the active decoder vtable, if registered.
+pub fn activeDecoder() ?DecoderVTable {
+    decoder_mutex.lockUncancelable(io);
+    defer decoder_mutex.unlock(io);
+    return active_decoder;
+}
+
+/// Loads a shared decoder library exporting `ot_video_decoder_vtable_get` and registers it.
+/// Successfully registered libraries stay loaded for the lifetime of the process.
+pub fn loadDecoder(path: []const u8) error{ InvalidArgument, UnsupportedVersion, LoadFailed }!void {
+    if (path.len == 0 or path.len > max_decoder_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null) {
+        return error.InvalidArgument;
+    }
+    const lib = try NativeLib.open(path);
+    const getter = lib.lookup(*const fn () callconv(.c) ?*const anyopaque, "ot_video_decoder_vtable_get") orelse {
+        lib.close();
+        return error.LoadFailed;
+    };
+    const raw = getter() orelse {
+        lib.close();
+        return error.LoadFailed;
+    };
+    const parsed = parseDecoderVTable(raw) catch |err| {
+        lib.close();
+        return err;
+    };
+    const ptr = @intFromPtr(raw);
+    loaded_mutex.lockUncancelable(io);
+    defer loaded_mutex.unlock(io);
+    var already_pinned = false;
+    for (loaded_decoders[0..loaded_count]) |entry| {
+        if (entry.lib.handle == lib.handle and entry.vtable_ptr == ptr) {
+            already_pinned = true;
+            break;
+        }
+    }
+    if (!already_pinned) {
+        if (loaded_count >= loaded_decoders.len) {
+            lib.close();
+            return error.LoadFailed;
+        }
+        loaded_decoders[loaded_count] = .{ .lib = lib, .vtable_ptr = ptr };
+        loaded_count += 1;
+    } else {
+        lib.close();
+    }
+    decoder_mutex.lockUncancelable(io);
+    defer decoder_mutex.unlock(io);
+    active_decoder = parsed;
+}
+
+fn cErrorSpan(message: ?[*:0]const u8) []const u8 {
+    const ptr = message orelse return "";
+    var len: usize = 0;
+    while (len < 256 and ptr[len] != 0) : (len += 1) {}
+    return ptr[0..len];
+}
+
+fn validDimensions(width: u32, height: u32, limits: image.Limits) bool {
+    if (width == 0 or height == 0 or width > limits.max_width or height > limits.max_height) return false;
+    return @as(u64, width) * height <= limits.max_pixels;
+}
+
 const otv_eof = 1;
 const otv_cancelled = 2;
 
@@ -226,6 +466,7 @@ const Device = enum { idle, started, failed };
 /// and its PCM stream, whose played frames are the media clock.
 pub const Video = struct {
     allocator: Allocator,
+    vtable: DecoderVTable,
     decoder: *Decoder,
     info: Info,
     state: State = .{},
@@ -314,15 +555,28 @@ pub const Video = struct {
         var detail: [256]u8 = @splat(0);
         const limits: image.Limits = .{};
         const shim_limits: OtvLimits = .{ .max_pixels = limits.max_pixels, .max_width = limits.max_width, .max_height = limits.max_height };
-        if (otv_open(path_z.ptr, &shim_limits, &decoder, &info, &detail, detail.len) != 0 or decoder == null) {
+        const vtable = activeDecoder() orelse {
+            writeOpenError(error_out, unavailable_error);
+            return error.OpenFailed;
+        };
+        errdefer if (decoder != null) vtable.close(&decoder);
+        if (vtable.open(path_z.ptr, &shim_limits, &decoder, &info, &detail, detail.len) != 0 or decoder == null) {
             writeOpenError(error_out, std.mem.sliceTo(&detail, 0));
             return error.OpenFailed;
         }
-        errdefer otv_close(&decoder);
+        if (info.reserved != 0 or !validDimensions(info.width, info.height, limits)) {
+            writeOpenError(error_out, if (info.reserved != 0) "invalid video decoder metadata" else "video frame size exceeds limits");
+            return error.OpenFailed;
+        }
+        if (info.has_audio != 0 and (info.audio_sample_rate != audio_sample_rate or info.audio_channels != 2)) {
+            writeOpenError(error_out, "unsupported video audio format");
+            return error.OpenFailed;
+        }
         const video = try allocator.create(Video);
         errdefer allocator.destroy(video);
         video.* = .{
             .allocator = allocator,
+            .vtable = vtable,
             .decoder = decoder.?,
             .info = info,
             .output_width = info.width,
@@ -361,19 +615,19 @@ pub const Video = struct {
         if (self.audio_buffer) |buffer| self.allocator.free(buffer);
         for (self.frame_pool) |slot| if (slot) |value| value.deinit();
         var decoder: ?*Decoder = self.decoder;
-        otv_close(&decoder);
+        self.vtable.close(&decoder);
         self.allocator.destroy(self);
     }
 
     /// Converts the crop of each frame, or the whole frame, to width x height. Returns
     /// whether the output changed.
     pub fn configureOutput(self: *Video, width: u32, height: u32, cover: bool, crop: ?image.Region) !bool {
-        if (width == 0 or height == 0) return error.InvalidArgument;
+        if (!validDimensions(width, height, .{})) return error.InvalidArgument;
         if (width == self.output_width and height == self.output_height and cover == self.output_cover and
             std.meta.eql(crop, self.output_crop)) return false;
         self.quiesceWorker();
         const region = crop orelse image.Region{ .width = 0, .height = 0 };
-        if (otv_set_output_size(self.decoder, width, height, @intFromBool(cover), region) != 0) return error.DecodeFailed;
+        if (self.vtable.set_output_size(self.decoder, width, height, @intFromBool(cover), &region) != 0) return error.DecodeFailed;
         self.output_width = width;
         self.output_height = height;
         self.output_cover = cover;
@@ -395,7 +649,7 @@ pub const Video = struct {
         self.clearError();
         self.audio_decode_lock.lockUncancelable(io);
         // Video must not start past the frame due; a positive offset decodes forward to it.
-        const sought = otv_seek(self.decoder, target_us, @min(target_us, self.frameTarget(target_us))) == 0;
+        const sought = self.vtable.seek(self.decoder, target_us, @min(target_us, self.frameTarget(target_us))) == 0;
         if (sought and self.audio_engine != null) {
             // The audio thread replaces the stream, dropping the queued PCM of the old position.
             self.audio_lock.lockUncancelable(io);
@@ -407,7 +661,7 @@ pub const Video = struct {
         }
         self.audio_decode_lock.unlock(io);
         if (!sought) {
-            self.setError(std.mem.span(otv_last_error(self.decoder)));
+            self.setError(cErrorSpan(self.vtable.last_error(self.decoder)));
             return error.SeekFailed;
         }
         self.wakeAudio();
@@ -529,11 +783,17 @@ pub const Video = struct {
         var stride: u32 = 0;
         var pts_us: i64 = -1;
         var serial: u64 = 0;
-        const result = otv_decode_frame(self.decoder, request.target_us, &pixels, &width, &height, &stride, &pts_us, &serial);
+        const result = self.vtable.decode_frame(self.decoder, request.target_us, &pixels, &width, &height, &stride, &pts_us, &serial);
         if (result == otv_cancelled or result == otv_eof) return .{};
         if (result != 0 or pixels == null) return .{ .failed = error.DecodeFailed };
         if (serial == request.known_frame_serial or serial == request.known_prepared_serial) return .{};
-        const required = @as(usize, stride) * height;
+        const limits: image.Limits = .{};
+        const min_stride = std.math.mul(u32, width, 4) catch return .{ .failed = error.DecodeFailed };
+        const max_stride = min_stride +| 4096;
+        if (!validDimensions(width, height, limits) or stride < min_stride or stride > max_stride) {
+            return .{ .failed = error.DecodeFailed };
+        }
+        const required = std.math.mul(usize, stride, height) catch return .{ .failed = error.DecodeFailed };
         const source = pixels.?[0..required];
         const slot = &self.frame_pool[request.slot];
         if (slot.*) |value| {
@@ -605,9 +865,9 @@ pub const Video = struct {
     fn cancelLocked(self: *Video) void {
         self.worker_pending = null;
         if (self.worker_busy) {
-            otv_cancel(self.decoder, 1);
+            self.vtable.cancel(self.decoder, 1);
             while (self.worker_busy) self.worker_done.waitUncancelable(io, &self.worker_mutex);
-            otv_cancel(self.decoder, 0);
+            self.vtable.cancel(self.decoder, 0);
         }
         self.worker_result = null;
     }
@@ -621,7 +881,7 @@ pub const Video = struct {
     }
 
     fn captureVideoError(self: *Video) void {
-        self.setError(std.mem.span(otv_stream_error(self.decoder, 0)));
+        self.setError(cErrorSpan(self.vtable.stream_error(self.decoder, 0)));
     }
 
     /// Presents the prepared frame once the clock reaches its deadline.
@@ -733,7 +993,7 @@ pub const Video = struct {
         const required = @as(usize, capacity_frames) * self.info.audio_channels;
         if (samples.len < required) return error.InvalidArgument;
         var frames: u32 = 0;
-        if (otv_read_audio(self.decoder, if (samples.len == 0) null else samples.ptr, capacity_frames, &frames) < 0) {
+        if (self.vtable.read_audio(self.decoder, if (samples.len == 0) null else samples.ptr, capacity_frames, &frames) < 0 or frames > capacity_frames) {
             return error.DecodeFailed;
         }
         return frames;
@@ -909,7 +1169,7 @@ pub const Video = struct {
             self.applied_gain = control.gain;
         }
         if (wanted) self.refillAudio() catch {
-            const detail = std.mem.span(otv_stream_error(self.decoder, 1));
+            const detail = cErrorSpan(self.vtable.stream_error(self.decoder, 1));
             self.failAudio(if (detail.len > 0) detail else "audio stream failed");
         };
         const stream_state = self.publishAudioStatus(control.generation);
@@ -1004,7 +1264,7 @@ pub const Video = struct {
 
     /// Video frames decoded so far, including frames skipped on the way to a target.
     pub fn decodedFrames(self: *const Video) u64 {
-        return otv_decoded_frames(self.decoder);
+        return self.vtable.decoded_frames(self.decoder);
     }
 
     /// The last failure, or a non-fatal audio failure; empty when there is none.
@@ -1074,7 +1334,7 @@ pub const Player = struct {
         const info = self.video.info;
         const source_fps: f64 = if (info.fps_num > 0 and info.fps_den > 0) @as(f64, @floatFromInt(info.fps_num)) / @as(f64, @floatFromInt(info.fps_den)) else 0;
         const fps = if (source_fps > 0) @min(source_fps, @as(f64, @floatFromInt(self.max_fps))) else @as(f64, @floatFromInt(self.max_fps));
-        return @intFromFloat(@max(1, @round(1_000_000 / fps)));
+        return @intFromFloat(std.math.clamp(@round(1_000_000 / fps), 1, @as(f64, @floatFromInt(std.math.maxInt(u32)))));
     }
 
     fn normalize(self: *const Player, time_us: i64) i64 {

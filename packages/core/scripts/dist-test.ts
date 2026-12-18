@@ -159,10 +159,22 @@ function ensureBuildArtifacts(): void {
   if (!existsSync(join(nativePackageDir, "LICENSE-GHOSTTY"))) {
     throw new Error("Native package is missing the Ghostty and Unicode license notices")
   }
-  // C and Rust hosts compile against the header and link the DLL through its import library, opentui.lib.
-  const missingCFiles = (process.platform === "win32" ? ["opentui.h", "opentui.lib"] : ["opentui.h"]).filter(
-    (name) => !existsSync(join(nativePackageDir, name)),
+  const nativeManifest = JSON.parse(readFileSync(join(nativePackageDir, "package.json"), "utf8")) as {
+    license?: string
+  }
+  if (nativeManifest.license !== "MIT") {
+    throw new Error(`Expected MIT license on core native package, got ${JSON.stringify(nativeManifest.license)}`)
+  }
+  const leakedFfmpegNotices = ["LICENSE-FFMPEG", "FFMPEG-SOURCE.md", "LICENSE-ZLIB"].filter((name) =>
+    existsSync(join(nativePackageDir, name)),
   )
+  if (leakedFfmpegNotices.length > 0) {
+    throw new Error(`Core native package still ships FFmpeg notices: ${leakedFfmpegNotices.join(", ")}`)
+  }
+  // C and Rust hosts compile against the header and link the DLL through its import library, opentui.lib.
+  const missingCFiles = (
+    process.platform === "win32" ? ["opentui.h", "opentui-video.h", "opentui.lib"] : ["opentui.h", "opentui-video.h"]
+  ).filter((name) => !existsSync(join(nativePackageDir, name)))
   if (missingCFiles.length > 0) throw new Error(`Native package is missing ${missingCFiles.join(", ")}`)
   const leakedGhosttyFiles = readdirSync(nativePackageDir).filter(
     (name) => name.includes("ghostty-vt") || name.endsWith(".a") || (name.endsWith(".lib") && name !== "opentui.lib"),

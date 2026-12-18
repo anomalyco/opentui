@@ -5,7 +5,7 @@ use core::ffi::c_void;
 
 /// FNV-1a 64-bit hash of the `opentui.h` these declarations were generated from.
 /// The build script rejects native artifacts whose header has a different hash.
-pub const OPENTUI_HEADER_FNV1A64: u64 = 0x1a004de3cfada43a;
+pub const OPENTUI_HEADER_FNV1A64: u64 = 0xef2fb4a79999d019;
 
 pub type ot_status = i32;
 
@@ -586,6 +586,7 @@ pub const OT_VIDEO_BUFFERING: u32 = 4;
 pub const OT_VIDEO_AUDIO: u32 = 8;
 pub const OT_VIDEO_HAS_FRAME: u32 = 16;
 pub const OT_VIDEO_ERROR: u32 = 32;
+pub const OT_VIDEO_DECODER_ABI_VERSION: u32 = 1;
 pub const OT_AUDIO_START_NO_DEVICE: u32 = 1;
 pub const OT_TEXT_VIEW_WRAP_WIDTH: u32 = 0;
 pub const OT_TEXT_VIEW_WRAP_MODE: u32 = 1;
@@ -4797,6 +4798,8 @@ unsafe extern "C" {
     pub fn ot_video_set_max_fps(context: *mut ot_context, node: *const ot_handle, fps: u32) -> ot_status;
     pub fn ot_video_get_state(context: *mut ot_context, node: *const ot_handle, out_state: *mut ot_video_state) -> ot_status;
     pub fn ot_video_get_error(context: *mut ot_context, node: *const ot_handle, bytes: *mut u8, capacity: u32, out_count: *mut u32) -> ot_status;
+    pub fn ot_video_register_decoder(vtable: *const c_void) -> ot_status;
+    pub fn ot_video_load_decoder(path: *const u8, path_length: u32) -> ot_status;
     pub fn ot_audio_create(context: *mut ot_context, out_engine: *mut ot_handle) -> ot_status;
     pub fn ot_audio_destroy(context: *mut ot_context, engine: *const ot_handle) -> ot_status;
     pub fn ot_audio_start(context: *mut ot_context, engine: *const ot_handle, flags: u32) -> ot_status;

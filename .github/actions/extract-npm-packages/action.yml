@@ -28,7 +28,7 @@ runs:
         echo "Extracting npm packages..."
         unzip -q npm-packages.zip
 
-        for package in core three qrcode react solid keymap ssh; do
+        for package in core video three qrcode react solid keymap ssh; do
           if [ -d "npm-packages/$package-dist" ]; then
             cp -r "npm-packages/$package-dist" "packages/$package/dist"
             echo "Copied $package dist"
@@ -43,12 +43,19 @@ runs:
           echo "Copied native packages"
         fi
 
+        if [ -d "npm-packages/video-native-packages" ]; then
+          mkdir -p packages/video/node_modules/@opentui
+          rm -rf packages/video/node_modules/@opentui/video-*
+          cp -r npm-packages/video-native-packages/* packages/video/node_modules/@opentui/
+          echo "Copied video native packages"
+        fi
+
         echo "Package extraction complete"
 
     - name: Run packed Node smoke tests
       if: inputs.smoke-test == 'true'
       shell: bash
       run: |
-        for package in core solid keymap ssh; do
+        for package in core solid keymap ssh video; do
           (cd "packages/$package" && bun run test:dist --skip-build)
         done

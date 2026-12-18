@@ -47,6 +47,7 @@
   },
   "devDependencies": {
     "@opentui/keymap": "workspace:*",
+    "@opentui/video": "workspace:*",
     "@types/bun": "1.4.1",
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.0",

@@ -142,21 +142,9 @@ fn main() {
             }
         } else if target.ends_with("-apple-darwin") {
             // What OpenTUI's build links libopentui.dylib against: the clipboard uses AppKit, Foundation, ImageIO, and
-            // the Objective-C runtime, audio CoreFoundation, CoreAudio, and AudioToolbox, and video decoding the last
-            // five frameworks. macOS's libc++ includes libc++abi.
-            for framework in [
-                "AppKit",
-                "Foundation",
-                "ImageIO",
-                "CoreFoundation",
-                "CoreAudio",
-                "AudioToolbox",
-                "VideoToolbox",
-                "CoreMedia",
-                "CoreVideo",
-                "CoreServices",
-                "QuartzCore",
-            ] {
+            // the Objective-C runtime, and audio uses CoreFoundation, CoreAudio, and AudioToolbox. macOS's libc++
+            // includes libc++abi.
+            for framework in ["AppKit", "Foundation", "ImageIO", "CoreFoundation", "CoreAudio", "AudioToolbox"] {
                 println!("cargo:rustc-link-lib=framework={framework}");
             }
             for name in ["c++", "objc"] {

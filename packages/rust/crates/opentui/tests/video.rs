@@ -9,6 +9,7 @@ use opentui::widget::{Crop, ImageFit, VideoEvent, VideoInfo, VideoView};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// 160x90, 24 fps, 2 s, with an AAC track.
@@ -22,7 +23,89 @@ fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../core/src/tests/fixtures/video").join(name)
 }
 
-/// Opens a fixture, or returns `None` when the native library has no video decoding.
+static DECODER_LOCK: Mutex<()> = Mutex::new(());
+
+fn host_video_decoder() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("OPENTUI_VIDEO_LIB_PATH")
+        && !path.is_empty()
+    {
+        return Some(PathBuf::from(path));
+    }
+    let file = if cfg!(target_os = "macos") {
+        "libopentui-video.dylib"
+    } else if cfg!(target_os = "windows") {
+        "opentui-video.dll"
+    } else {
+        "libopentui-video.so"
+    };
+    if let Ok(dir) = std::env::var("OPENTUI_LIB_DIR") {
+        let candidate = PathBuf::from(dir).join(file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let arch = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_env = "musl") {
+        "linux-musl"
+    } else {
+        "linux"
+    };
+    let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../native/lib")
+        .join(format!("{arch}-{platform}"))
+        .join(file);
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(not(all(target_env = "musl", target_feature = "crt-static")))]
+fn resolve_required_decoder(
+    env_path: Option<&str>,
+    allow_missing: bool,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if let Some(path) = env_path.filter(|path| !path.is_empty()) {
+        let candidate = PathBuf::from(path);
+        return if candidate.is_file() {
+            Ok(Some(candidate))
+        } else {
+            Err(format!("OPENTUI_VIDEO_LIB_PATH points to missing file: {}", candidate.display()))
+        };
+    }
+    if let Some(candidate) = host_video_decoder() {
+        return Ok(Some(candidate));
+    }
+    if allow_missing {
+        return Ok(None);
+    }
+    Err("no libopentui-video plugin found; build packages/native, set OPENTUI_VIDEO_LIB_PATH, or set OPENTUI_ALLOW_MISSING_VIDEO_DECODER=1".into())
+}
+
+fn lock_decoder(load_ffmpeg: bool) -> MutexGuard<'static, ()> {
+    let guard = DECODER_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    if load_ffmpeg {
+        #[cfg(not(all(target_env = "musl", target_feature = "crt-static")))]
+        {
+            let env_path = std::env::var("OPENTUI_VIDEO_LIB_PATH").ok();
+            let allow_missing = std::env::var("OPENTUI_ALLOW_MISSING_VIDEO_DECODER").as_deref() == Ok("1");
+            if let Some(path) =
+                resolve_required_decoder(env_path.as_deref(), allow_missing).unwrap_or_else(|msg| panic!("{msg}"))
+            {
+                // SAFETY: built by this workspace or explicitly supplied via OPENTUI_VIDEO_LIB_PATH.
+                unsafe { opentui::load_video_decoder(&path) }
+                    .unwrap_or_else(|err| panic!("failed to load {}: {err}", path.display()));
+            }
+        }
+    } else {
+        // SAFETY: null clears the active decoder without dereferencing any pointer.
+        unsafe { opentui::register_video_decoder(std::ptr::null()) }.unwrap();
+    }
+    guard
+}
+
+/// Opens a fixture, or returns `None` when no video decoder library is available on this host.
 fn open(video: &VideoView, name: &str) -> Option<VideoInfo> {
     match video.open(fixture(name)) {
         Ok(info) => Some(info),
@@ -62,6 +145,7 @@ fn times(events: &[VideoEvent]) -> usize {
 
 #[test]
 fn opening_reports_metadata_and_paints_the_first_frame_while_paused() {
+    let _decoder = lock_decoder(true);
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
     let corner = Crop { left: 0, top: 0, width: 16, height: 9 };
@@ -96,6 +180,7 @@ fn opening_reports_metadata_and_paints_the_first_frame_while_paused() {
 
 #[test]
 fn playing_ticks_at_max_fps_until_paused() {
+    let _decoder = lock_decoder(true);
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
     if open(&video, SILENT).is_none() {
@@ -146,6 +231,7 @@ fn playing_ticks_at_max_fps_until_paused() {
 
 #[test]
 fn seeks_clamp_and_playback_reports_its_end_and_failures_drawn_or_not() {
+    let _decoder = lock_decoder(true);
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
     let Some(info) = open(&video, SILENT) else { return };
@@ -183,6 +269,7 @@ fn seeks_clamp_and_playback_reports_its_end_and_failures_drawn_or_not() {
 
 #[test]
 fn events_that_a_handler_made_stale_are_not_sent() {
+    let _decoder = lock_decoder(true);
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
     let Some(info) = open(&video, SILENT) else { return };
@@ -213,6 +300,7 @@ fn events_that_a_handler_made_stale_are_not_sent() {
 
 #[test]
 fn looping_wraps_and_autoplay_plays_each_file() {
+    let _decoder = lock_decoder(true);
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
     let Some(info) = open(&video.autoplay(true), SILENT) else { return };
@@ -226,6 +314,7 @@ fn looping_wraps_and_autoplay_plays_each_file() {
 
 #[test]
 fn failed_opens_return_the_detail_and_play_waits_for_the_next_file() {
+    let _decoder = lock_decoder(true);
     let app = TestApp::new(20, 6);
     let (video, events) = video(&app);
     if open(&video, SILENT).is_none() {
@@ -286,4 +375,51 @@ fn links_beside_the_c_runtime_strtod() {
     }
     // SAFETY: a NUL-terminated string and no end pointer.
     assert_eq!(unsafe { strtod(c"2.5".as_ptr(), std::ptr::null_mut()) }, 2.5);
+}
+
+#[test]
+fn reports_unavailable_without_decoder_and_rejects_bad_paths() {
+    let _decoder = lock_decoder(false);
+    let app = TestApp::new(20, 6);
+    let (video, _events) = video(&app);
+    let err = video.open(fixture(SILENT)).unwrap_err();
+    assert_eq!(err.status(), Some(Status::VideoFailed));
+    assert!(video.last_error().is_some_and(|detail| detail.contains("unavailable")));
+    // SAFETY: empty, interior-NUL, and nonexistent paths cannot open a shared library.
+    unsafe {
+        assert_eq!(opentui::load_video_decoder("").unwrap_err().status(), Some(Status::InvalidArgument));
+        assert_eq!(opentui::load_video_decoder("/tmp/a\0b").unwrap_err().status(), Some(Status::InvalidArgument));
+        assert_eq!(
+            opentui::load_video_decoder("/nonexistent/libopentui-video.so").unwrap_err().status(),
+            Some(Status::VideoFailed)
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        // Non-UTF-8 Unix paths reach the loader instead of failing UTF-8 validation.
+        let non_utf8 = OsStr::from_bytes(b"/nonexistent/libopentui-video-\xff.so");
+        // SAFETY: nonexistent path cannot open a shared library.
+        assert_eq!(unsafe { opentui::load_video_decoder(non_utf8) }.unwrap_err().status(), Some(Status::VideoFailed));
+    }
+    #[cfg(not(all(target_env = "musl", target_feature = "crt-static")))]
+    {
+        assert!(resolve_required_decoder(Some("/nonexistent/libopentui-video.so"), true).is_err());
+    }
+    #[repr(C, align(8))]
+    struct BadHeader([u32; 2]);
+    let bad_ver = BadHeader([88, 99]);
+    // SAFETY: aligned 8-byte header with struct_size=88 and unsupported abi_version; native stops at abi_version.
+    assert_eq!(
+        unsafe { opentui::register_video_decoder((&raw const bad_ver).cast()) }.unwrap_err().status(),
+        Some(Status::UnsupportedVersion)
+    );
+    // SAFETY: unaligned non-null pointer; native checks alignment before dereferencing.
+    assert_eq!(
+        unsafe { opentui::register_video_decoder((&raw const bad_ver).cast::<u8>().add(4).cast()) }
+            .unwrap_err()
+            .status(),
+        Some(Status::InvalidArgument)
+    );
 }

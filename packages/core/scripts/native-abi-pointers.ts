@@ -17,6 +17,7 @@ export type AddressFields = Record<
 >
 
 const context = { ffi: "ptr", nullable: "never", retention: "call", source: "native-address" } as const
+const optionalAddress = { ffi: "ptr", nullable: "optional", retention: "call", source: "native-address" } as const
 const buffer = { ffi: "buffer", nullable: "never", retention: "call", source: "view" } as const
 const optional = { ffi: "ptr", nullable: "optional", retention: "call", source: "view" } as const
 const empty = { ffi: "ptr", nullable: "empty", retention: "call", source: "view" } as const
@@ -101,6 +102,9 @@ export const nativePointerPolicies = {
   ot_video_set_max_fps: { 0: context, 1: buffer },
   ot_video_get_state: { 0: context, 1: buffer, 2: buffer },
   ot_video_get_error: { 0: context, 1: buffer, 2: empty, 4: buffer },
+  // The vtable struct is copied during the call; its code stays loaded while any player opened from it lives.
+  ot_video_register_decoder: { 0: optionalAddress },
+  ot_video_load_decoder: { 0: empty },
   ot_audio_create: { 0: context, 1: buffer },
   ot_audio_destroy: { 0: context, 1: buffer },
   ot_audio_start: { 0: context, 1: buffer },

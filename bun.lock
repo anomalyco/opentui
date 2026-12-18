@@ -48,6 +48,7 @@
         "@opentui/keymap": "workspace:*",
         "@opentui/qrcode": "workspace:*",
         "@opentui/three": "workspace:*",
+        "@opentui/video": "workspace:*",
         "bun-webgpu": "0.1.7",
         "fft.js": "^4.0.4",
         "planck": "^1.4.2",
@@ -125,6 +126,7 @@
       },
       "devDependencies": {
         "@opentui/keymap": "workspace:*",
+        "@opentui/video": "workspace:*",
         "@types/bun": "1.4.1",
         "@types/node": "^24.0.0",
         "@types/react": "^19.2.0",
@@ -158,6 +160,7 @@
       },
       "devDependencies": {
         "@opentui/keymap": "workspace:*",
+        "@opentui/video": "workspace:*",
         "@types/babel__core": "7.20.5",
         "@types/bun": "1.4.1",
         "@types/node": "^24.0.0",
@@ -218,6 +221,29 @@
         "@dimforge/rapier2d-simd-compat": "^0.17.3",
         "bun-webgpu": "0.1.7",
         "planck": "^1.4.2",
+      },
+    },
+    "packages/video": {
+      "name": "@opentui/video",
+      "version": "0.9.18",
+      "devDependencies": {
+        "@opentui/core": "workspace:*",
+        "@types/bun": "1.4.1",
+        "@types/node": "^24.0.0",
+        "typescript": "^5",
+      },
+      "optionalDependencies": {
+        "@opentui/video-darwin-arm64": "0.9.18",
+        "@opentui/video-darwin-x64": "0.9.18",
+        "@opentui/video-linux-arm64": "0.9.18",
+        "@opentui/video-linux-arm64-musl": "0.9.18",
+        "@opentui/video-linux-x64": "0.9.18",
+        "@opentui/video-linux-x64-musl": "0.9.18",
+        "@opentui/video-win32-arm64": "0.9.18",
+        "@opentui/video-win32-x64": "0.9.18",
+      },
+      "peerDependencies": {
+        "@opentui/core": "workspace:*",
       },
     },
     "packages/web": {
@@ -522,6 +548,8 @@
     "@opentui/ssh": ["@opentui/ssh@workspace:packages/ssh"],
 
     "@opentui/three": ["@opentui/three@workspace:packages/three"],
+
+    "@opentui/video": ["@opentui/video@workspace:packages/video"],
 
     "@opentui/web": ["@opentui/web@workspace:packages/web"],
 

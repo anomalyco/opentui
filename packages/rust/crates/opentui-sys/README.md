@@ -18,27 +18,14 @@ has the details.
 
 ## Licenses
 
-The crate's code is MIT-licensed, and it holds no FFmpeg code. The native
-library it links does: the release archives' library statically includes a
-decode-only FFmpeg build, licensed under LGPL-2.1-or-later, even if your app
-never plays video. The crate's license, `MIT AND LGPL-2.1-or-later`, names
-both, because the default build links that library into your program.
+The crate and `libopentui` are MIT-licensed and contain no FFmpeg code.
+This crate carries copies of the Yoga, Zig, LLVM, MinGW-w64, and gdtoa notices;
+ship the release archive's `LICENSE-*` files with an app that links OpenTUI
+statically or ships `opentui.dll`.
 
-An app that links the release library statically, or ships `opentui.dll`,
-must ship the release archive's notices with it: `LICENSE-FFMPEG`,
-`FFMPEG-SOURCE.md` (the exact FFmpeg source, and how to rebuild and relink the
-library with a modified FFmpeg), and the other `LICENSE-*` files. This crate
-carries copies of the FFmpeg, zlib, Yoga, Zig, LLVM, MinGW-w64, and gdtoa
-notices.
-
-To ship without FFmpeg, build the native library without video in a checkout
-of OpenTUI at the crate's release tag, and point `OPENTUI_LIB_DIR` at it:
-
-```sh
-cd packages/native
-sh scripts/prepare-zig-deps.sh
-zig build -Dvideo=false -Doptimize=ReleaseFast
-```
-
-The result is in `packages/native/lib/<artifact directory>`; opening a video
-then reports that decoding is unavailable.
+Optional FFmpeg video decoding ships separately as `opentui-video-v<version>-<platform>.zip`
+under `LGPL-2.1-or-later`, carrying `libopentui-video.{so,dylib}` (or `opentui-video.dll`),
+`opentui-video.h`, `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, and `LICENSE-ZLIB`.
+Load it at runtime with `unsafe { opentui::load_video_decoder(path) }` (or register a custom decoder
+vtable with `opentui::register_video_decoder`). Without a registered decoder, opening a
+video reports that decoding is unavailable.

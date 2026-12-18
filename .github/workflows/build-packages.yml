@@ -277,10 +277,33 @@ jobs:
         working-directory: packages/ssh
         run: bun run test
 
+  video:
+    name: Video
+    needs: changes
+    if: needs.changes.outputs.video == 'true'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up
+        uses: ./.github/actions/setup-build
+
+      - name: Build
+        working-directory: packages/video
+        run: bun run build:lib
+
+      - name: Run tests
+        working-directory: packages/video
+        run: bun run test
+
   # Gate job for branch protection
   build-complete:
     name: Packages - Build and Test
-    needs: [changes, react, solid, keymap, qrcode, ssh, ssh-macos]
+    needs: [changes, react, solid, keymap, qrcode, ssh, ssh-macos, video]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     if: always()
     steps:
@@ -301,6 +324,8 @@ jobs:
           SSH: ${{ needs.ssh.result }}
           SSH_CHANGED: ${{ needs.changes.outputs.ssh }}
           SSH_MACOS: ${{ needs.ssh-macos.result }}
+          VIDEO: ${{ needs.video.result }}
+          VIDEO_CHANGED: ${{ needs.changes.outputs.video }}
         run: |
           [ "$CHANGES" = success ] || { echo "Change detection: $CHANGES"; exit 1; }
           [ "$REACT" = success ] || [ "$REACT-$REACT_CHANGED" = skipped-false ] || { echo "React failed: $REACT"; exit 1; }
@@ -309,4 +334,5 @@ jobs:
           [ "$QRCODE" = success ] || [ "$QRCODE-$QRCODE_CHANGED" = skipped-false ] || { echo "QRCode failed: $QRCODE"; exit 1; }
           [ "$SSH" = success ] || [ "$SSH-$SSH_CHANGED" = skipped-false ] || { echo "SSH failed: $SSH"; exit 1; }
           [ "$SSH_MACOS" = success ] || [ "$SSH_MACOS-$EVENT" = skipped-pull_request ] || { echo "SSH (macOS) failed: $SSH_MACOS"; exit 1; }
+          [ "$VIDEO" = success ] || [ "$VIDEO-$VIDEO_CHANGED" = skipped-false ] || { echo "Video failed: $VIDEO"; exit 1; }
           echo "All tests passed"

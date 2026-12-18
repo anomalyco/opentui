@@ -1,7 +1,11 @@
+import { spawnSync } from "node:child_process"
+import { existsSync } from "node:fs"
+import { extname, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { isDeepStrictEqual } from "node:util"
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { loadVideoDecoder, registerVideoDecoder } from "../zig.js"
 import { BoxRenderable } from "../renderables/Box.js"
 import { ScrollBoxRenderable } from "../renderables/ScrollBox.js"
 import { VideoRenderable, type VideoMetadata } from "../renderables/Video.js"
@@ -13,7 +17,41 @@ const SILENT = fileURLToPath(new URL("./fixtures/video/testsrc-160x90-24fps-2s-v
 const SWITCH = fileURLToPath(new URL("./fixtures/video/resolution-switch-160x90-to-6000x5000.mp4", import.meta.url))
 const MISSING = fileURLToPath(new URL("./fixtures/video/missing.mp4", import.meta.url))
 
+function findHostVideoDecoder(): string {
+  if (process.env.OPENTUI_VIDEO_LIB_PATH) return resolve(process.env.OPENTUI_VIDEO_LIB_PATH)
+  const { platform, arch } = process
+  const musl = platform === "linux" && process.env.OPENTUI_LIBC === "musl"
+  const file =
+    platform === "darwin"
+      ? "libopentui-video.dylib"
+      : platform === "win32"
+        ? "opentui-video.dll"
+        : "libopentui-video.so"
+  const variant = `${platform}-${arch}${musl ? "-musl" : ""}`
+  const zigArch = arch === "x64" ? "x86_64" : "aarch64"
+  const zigOs = platform === "darwin" ? "macos" : platform === "win32" ? "windows" : "linux"
+  const zigDir = `${zigArch}-${zigOs}${musl ? "-musl" : ""}`
+  // Walk up to packages/ so both src/tests and .node-test/src/tests find the built plugin.
+  let dir = resolve(FIXTURE, "..")
+  for (let i = 0; i < 8; i++) {
+    for (const candidate of [
+      resolve(dir, "native", "lib", zigDir, file),
+      resolve(dir, "video", "node_modules", "@opentui", `video-${variant}`, file),
+    ]) {
+      if (existsSync(candidate)) return candidate
+    }
+    dir = resolve(dir, "..")
+  }
+  throw new Error(`Could not locate ${file}; build packages/native first or set OPENTUI_VIDEO_LIB_PATH`)
+}
+
+let hostVideoDecoder = ""
+
 describe("VideoRenderable", () => {
+  beforeAll(() => {
+    hostVideoDecoder = findHostVideoDecoder()
+    loadVideoDecoder(hostVideoDecoder)
+  })
   let setup: TestRendererSetup
   let renderer: TestRenderer
 
@@ -36,6 +74,88 @@ describe("VideoRenderable", () => {
 
   afterEach(() => {
     renderer.destroy()
+  })
+
+  test("reports unavailable with package hint when no decoder is registered", async () => {
+    registerVideoDecoder(null)
+    try {
+      expect(() => registerVideoDecoder(0)).toThrow(RangeError)
+      expect(() => registerVideoDecoder(0n)).toThrow(RangeError)
+      const errors: Error[] = []
+      const video = new VideoRenderable(renderer, { source: SILENT, onError: (error) => errors.push(error) })
+      renderer.root.add(video)
+      await renderUntil(() => errors.length > 0)
+      expect(video.ready).toBe(false)
+      expect(errors[0]?.message).toContain("unavailable")
+      expect(errors[0]?.message).toContain("@opentui/video")
+    } finally {
+      loadVideoDecoder(hostVideoDecoder)
+    }
+  })
+
+  test("replays owned vtable snapshot after caller overwrites buffer and rejects unvalidated init", () => {
+    const testFile = fileURLToPath(import.meta.url)
+    const ext = extname(testFile)
+    const workspaceRoot = resolve(
+      testFile,
+      testFile.includes(`${sep}.node-test${sep}`) ? "../../../../../.." : "../../../../..",
+    )
+    const zigUrl = JSON.stringify(new URL(`../zig${ext}`, import.meta.url).href)
+    const ffiUrl = JSON.stringify(new URL(`../platform/ffi${ext}`, import.meta.url).href)
+    const assetsUrl = JSON.stringify(
+      new URL(`../platform/runtime-assets.${process.versions.bun ? "bun" : "node"}${ext}`, import.meta.url).href,
+    )
+    const nodeArgs = process.versions.bun
+      ? []
+      : [
+          "--permission",
+          `--allow-fs-read=${workspaceRoot}`,
+          `--allow-fs-read=${resolve(hostVideoDecoder, "..")}`,
+          "--allow-ffi",
+          "--experimental-ffi",
+          "--input-type=module",
+        ]
+    const script = `
+      const zig = await import(${zigUrl})
+      const ffi = await import(${ffiUrl})
+      const assets = await import(${assetsUrl})
+      const corePath = await assets.resolveNativeLibraryPath()
+      const plugin = ffi.dlopen(${JSON.stringify(hostVideoDecoder)}, { ot_video_decoder_vtable_get: { args: [], returns: "ptr" } })
+      const raw = plugin.symbols.ot_video_decoder_vtable_get()
+      const temp = new BigUint64Array(11)
+      const owner = temp.buffer
+      const view = new Uint8Array(owner)
+      view.set(new Uint8Array(ffi.toArrayBuffer(raw, 0, 88)))
+      zig.registerVideoDecoder(ffi.ptr(view))
+      // Overwrite original header before switching render library; replay must use the owned copy.
+      temp[0] = 0n
+      zig.setRenderLibPath(corePath)
+      zig.resolveRenderLib()
+      console.log("replayed-ok")
+      process.exit(0)`
+    const run = spawnSync(process.execPath, [...nodeArgs, "-e", script], {
+      env: { ...process.env, OPENTUI_VIDEO_LIB_PATH: "" },
+      timeout: 10_000,
+    })
+    if (run.status !== 0) throw new Error(`replay child failed: ${run.stderr.toString()}`)
+    expect(run.stdout.toString().trim()).toBe("replayed-ok")
+
+    const failScript = `
+      const zig = await import(${zigUrl})
+      const ffi = await import(${ffiUrl})
+      const buf = new BigUint64Array(11)
+      void buf.buffer
+      try { zig.registerVideoDecoder(ffi.ptr(new Uint8Array(buf.buffer))); console.log("unexpected-ok") }
+      catch (e) { console.log("rejected:" + e.message) }
+      process.exit(0)`
+    const failRun = spawnSync(process.execPath, [...nodeArgs, "-e", failScript], {
+      env: { ...process.env, OPENTUI_LIB_PATH: "/nonexistent/libopentui.so", OPENTUI_VIDEO_LIB_PATH: "" },
+      timeout: 10_000,
+    })
+    expect(failRun.status).toBe(0)
+    expect(failRun.stdout.toString().trim().startsWith("rejected:Failed to initialize OpenTUI render library")).toBe(
+      true,
+    )
   })
 
   test("opens metadata and paints the first frame natively while paused", async () => {

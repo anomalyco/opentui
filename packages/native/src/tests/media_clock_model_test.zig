@@ -623,6 +623,7 @@ fn ok(status: c.ot_status) !void {
 }
 
 test "Media clock model: play, pause, seek, loop and source replacement follow one clock" {
+    try @import("video-test-decoder.zig").requireFfmpeg();
     var harness: Harness = .{};
     try model.check(Harness, &harness, .{ .seeds = 64, .steps = 24 });
     // A loop restarts at the time that ran past the end; the CI seeds reach no wall-clock loop.

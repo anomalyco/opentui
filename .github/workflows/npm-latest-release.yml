@@ -113,6 +113,10 @@ jobs:
           cd ../../ssh/dist && npm pack --dry-run
 
           echo ""
+          echo "📦 Checking @opentui/video..."
+          cd ../../video/dist && npm pack --dry-run
+
+          echo ""
           echo "=========================================="
           echo "DRY RUN COMPLETE - All packages validated"
           echo "=========================================="

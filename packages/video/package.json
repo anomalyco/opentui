@@ -1,0 +1,62 @@
+{
+  "name": "@opentui/video",
+  "version": "0.9.18",
+  "description": "Optional FFmpeg video decoder plugin for OpenTUI (H.264/AAC MP4)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/anomalyco/opentui",
+    "directory": "packages/video"
+  },
+  "type": "module",
+  "module": "src/index.ts",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "imports": {
+    "#opentui/video-assets": {
+      "bun": "./src/assets.bun.ts",
+      "node": "./src/assets.node.ts",
+      "default": "./src/assets.node.ts"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "bun": "./src/index.ts",
+      "node": "./src/index.ts",
+      "import": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "build": "bun scripts/build.ts --native --lib",
+    "build:native": "bun scripts/build.ts --native",
+    "build:lib": "bun scripts/build.ts --lib",
+    "typecheck": "tsc --noEmit -p tsconfig.build.json",
+    "test": "bun test",
+    "test:dist": "bun scripts/dist-test.ts",
+    "publish": "bun ../../scripts/npm-publish.ts publish @opentui/video"
+  },
+  "peerDependencies": {
+    "@opentui/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@opentui/core": "workspace:*",
+    "@types/bun": "1.4.1",
+    "@types/node": "^24.0.0",
+    "typescript": "^5"
+  },
+  "optionalDependencies": {
+    "@opentui/video-darwin-x64": "0.9.18",
+    "@opentui/video-darwin-arm64": "0.9.18",
+    "@opentui/video-linux-x64": "0.9.18",
+    "@opentui/video-linux-arm64": "0.9.18",
+    "@opentui/video-win32-x64": "0.9.18",
+    "@opentui/video-win32-arm64": "0.9.18",
+    "@opentui/video-linux-x64-musl": "0.9.18",
+    "@opentui/video-linux-arm64-musl": "0.9.18"
+  },
+  "engines": {
+    "bun": ">=1.3.14",
+    "node": ">=26.4.0"
+  }
+}

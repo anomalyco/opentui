@@ -82,6 +82,7 @@ mod tables {
 
 pub use app::{App, AppOptions};
 pub use error::{Error, Result, Status};
+pub use native::{load_video_decoder, register_video_decoder};
 
 /// The types most apps use.
 pub mod prelude {

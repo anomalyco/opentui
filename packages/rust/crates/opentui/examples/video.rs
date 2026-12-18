@@ -7,10 +7,50 @@ use opentui::prelude::*;
 use opentui::widget::{VideoEvent, VideoView};
 use std::time::Duration;
 
+fn find_decoder() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("OPENTUI_VIDEO_LIB_PATH")
+        && !path.is_empty()
+    {
+        return Some(path.into());
+    }
+    let file = if cfg!(target_os = "macos") {
+        "libopentui-video.dylib"
+    } else if cfg!(target_os = "windows") {
+        "opentui-video.dll"
+    } else {
+        "libopentui-video.so"
+    };
+    if let Ok(dir) = std::env::var("OPENTUI_LIB_DIR") {
+        let candidate = std::path::PathBuf::from(dir).join(file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let arch = if cfg!(target_arch = "x86_64") { "x86_64" } else { "aarch64" };
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_env = "musl") {
+        "linux-musl"
+    } else {
+        "linux"
+    };
+    let candidate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../native/lib")
+        .join(format!("{arch}-{platform}"))
+        .join(file);
+    candidate.is_file().then_some(candidate)
+}
+
 const CLIP: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../../core/src/tests/fixtures/video/testsrc-160x90-24fps-2s.mp4");
 
 fn main() -> opentui::Result<()> {
+    if let Some(decoder) = find_decoder() {
+        // SAFETY: points to the matching OpenTUI video decoder plugin selected by the user or checkout build.
+        unsafe { opentui::load_video_decoder(decoder) }?;
+    }
     let path = std::env::args().nth(1).unwrap_or_else(|| CLIP.into());
     let app = App::new(AppOptions::default())?;
     let video = VideoView::new(&app).grow(1.0).autoplay(true);

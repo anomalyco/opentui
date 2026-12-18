@@ -59,6 +59,9 @@ It draws frames with the same protocols as `ImageView`.
 Its events report the playback position, the end of the video, and failures:
 
 ```rust
+// SAFETY: trusted libopentui-video matching the crate version, kept loaded for the process.
+unsafe { opentui::load_video_decoder("/path/to/libopentui-video.so")? };
+
 let video = VideoView::new(&app).size(40, 12).looping(true).autoplay(true);
 video.on_event(|_cx, event| {
     if let VideoEvent::Error(detail) = event {
@@ -72,8 +75,8 @@ app.root().add(&video);
 Sound plays on the default audio device of the machine the app runs on.
 That stays true when the app serves a remote client over SSH.
 
-`VideoView` needs a native library built with FFmpeg. The release archives include it.
-[Video and licenses](/docs/bindings/rust/install#video-and-licenses) covers building it in a checkout and the license notices you need to ship.
+`VideoView` needs a registered video decoder. Load the optional `libopentui-video` library from `opentui-video-v<version>-<platform>.zip` with `unsafe { opentui::load_video_decoder(path) }` (or pass a custom vtable to `opentui::register_video_decoder`).
+[Video and licenses](/docs/bindings/rust/install#video-and-licenses) covers the archive layout and license notices.
 
 ## Sounds
 

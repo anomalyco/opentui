@@ -19,13 +19,15 @@ skill:
 | Solid           | `<video>` (automatic) |
 | Status          | Built in              |
 
-With a [build without FFmpeg](/docs/ship/deploy#native-library-and-ffmpeg), opening a source leaves `ready` false and calls `onError` with the native detail `video decoding is unavailable on this target`.
+`@opentui/core` and `libopentui` do not bundle FFmpeg. Install the optional `@opentui/video` package and call `await enableVideo()` (or register a custom decoder with `registerVideoDecoder` / `loadVideoDecoder`, or set `OPENTUI_VIDEO_LIB_PATH` before importing `@opentui/core`) before opening a source. Without a registered decoder, opening a source leaves `ready` false and calls `onError` with an unavailable message naming `@opentui/video`.
 
 ## Renderable API
 
 ```typescript
 import { VideoRenderable, createCliRenderer } from "@opentui/core"
+import { enableVideo } from "@opentui/video"
 
+await enableVideo()
 const renderer = await createCliRenderer()
 const video = new VideoRenderable(renderer, {
   id: "player",
@@ -59,9 +61,13 @@ const tile = new VideoRenderable(renderer, {
 ```tsx
 import { createCliRenderer } from "@opentui/core"
 import { createRoot } from "@opentui/react"
+import { enableVideo } from "@opentui/video"
 
+await enableVideo()
 const renderer = await createCliRenderer()
-createRoot(renderer).render(<video source="./clip.mp4" autoplay loop style={{ width: 60, height: 20 }} />)
+createRoot(renderer).render(
+  <video source="./clip.mp4" autoplay loop onError={console.error} style={{ width: 60, height: 20 }} />,
+)
 ```
 
 ## Solid
@@ -69,9 +75,14 @@ createRoot(renderer).render(<video source="./clip.mp4" autoplay loop style={{ wi
 ```tsx
 import { createCliRenderer } from "@opentui/core"
 import { render } from "@opentui/solid"
+import { enableVideo } from "@opentui/video"
 
+await enableVideo()
 const renderer = await createCliRenderer()
-await render(() => <video source="./clip.mp4" autoplay loop style={{ width: 60, height: 20 }} />, renderer)
+await render(
+  () => <video source="./clip.mp4" autoplay loop onError={console.error} style={{ width: 60, height: 20 }} />,
+  renderer,
+)
 ```
 
 ## Playback

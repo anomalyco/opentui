@@ -1157,6 +1157,7 @@ fn retainedTable(verify: bool, counts: []FrameWork) !void {
     try testing.expectEqual(@as(u32, 2), counts[rows.len + 2].damage_rows);
     // A video takes the full path like an image, although only its rows changed, and frames
     // retain again two frames after it goes.
+    try @import("video-test-decoder.zig").requireFfmpeg();
     const video_node = try placedAt(f, f.root, c.OT_SCENE_VIDEO, 12, 6, 7, 2, 1);
     _ = try f.owner.videoOpen(video_node, "../core/src/tests/fixtures/video/testsrc-160x90-24fps-2s.mp4", true);
     counts[rows.len + 3] = try presentWork(f, .{});
@@ -1185,6 +1186,7 @@ fn retainedTable(verify: bool, counts: []FrameWork) !void {
 // A video its parent clips away paints no cell, so frames keep their rows; VERIFY's repaint must
 // not draw it, which would put its image unclipped into the presented buffer.
 test "Scene frame retained paint keeps a clipped video out of every buffer" {
+    try @import("video-test-decoder.zig").requireFfmpeg();
     for ([_]bool{ false, true }) |verify| {
         errdefer std.debug.print("verify {}\n", .{verify});
         const f = try Fixture.init(testing.allocator, 10, 9, .{});

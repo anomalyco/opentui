@@ -1,75 +1,4 @@
-#include "video-shim.h"
-
-#ifdef OTV_NO_FFMPEG
-
-// Targets without a prebuilt FFmpeg (see build.zig) report video as unavailable.
-#include <stdio.h>
-
-int otv_open(const char *path, const otv_limits *limits, otv_decoder **out_decoder, otv_info *out_info,
-                  char *error_out, uint32_t error_cap) {
-    (void)path;
-    (void)limits;
-    (void)out_info;
-    if (out_decoder) *out_decoder = NULL;
-    if (error_out && error_cap > 0) snprintf(error_out, error_cap, "video decoding is unavailable on this target");
-    return OTV_ERROR;
-}
-void otv_close(otv_decoder **decoder) {
-    if (decoder) *decoder = NULL;
-}
-int otv_seek(otv_decoder *decoder, int64_t target_us, int64_t video_target_us) {
-    (void)decoder;
-    (void)target_us;
-    (void)video_target_us;
-    return OTV_ERROR;
-}
-int otv_set_output_size(otv_decoder *decoder, uint32_t width, uint32_t height, uint32_t cover, otv_region crop) {
-    (void)decoder;
-    (void)width;
-    (void)height;
-    (void)cover;
-    (void)crop;
-    return OTV_ERROR;
-}
-int otv_decode_frame(otv_decoder *decoder, int64_t target_us, const uint8_t **out_rgba,
-                          uint32_t *out_width, uint32_t *out_height, uint32_t *out_stride,
-                          int64_t *out_pts_us, uint64_t *out_serial) {
-    (void)decoder;
-    (void)target_us;
-    (void)out_rgba;
-    (void)out_width;
-    (void)out_height;
-    (void)out_stride;
-    (void)out_pts_us;
-    (void)out_serial;
-    return OTV_ERROR;
-}
-int otv_read_audio(otv_decoder *decoder, float *out_samples, uint32_t capacity_frames,
-                        uint32_t *out_frames) {
-    (void)decoder;
-    (void)out_samples;
-    (void)capacity_frames;
-    if (out_frames) *out_frames = 0;
-    return OTV_ERROR;
-}
-const char *otv_last_error(const otv_decoder *decoder) {
-    (void)decoder;
-    return "video decoding is unavailable on this target";
-}
-const char *otv_stream_error(const otv_decoder *decoder, uint32_t audio_stream) {
-    (void)audio_stream;
-    return otv_last_error(decoder);
-}
-uint64_t otv_decoded_frames(const otv_decoder *decoder) {
-    (void)decoder;
-    return 0;
-}
-void otv_cancel(otv_decoder *decoder, uint32_t cancel) {
-    (void)decoder;
-    (void)cancel;
-}
-
-#else
+#include "opentui-video.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -396,8 +325,10 @@ static void copy_open_error(const otv_decoder *decoder, char *error_out, uint32_
     snprintf(error_out, error_cap, "%s", decoder ? decoder->error : "video decoder allocation failed");
 }
 
-int otv_open(const char *path, const otv_limits *limits, otv_decoder **out_decoder, otv_info *out_info,
-                  char *error_out, uint32_t error_cap) {
+static void otv_close(otv_decoder **decoder_ptr);
+
+static int32_t otv_open(const char *path, const otv_limits *limits, otv_decoder **out_decoder, otv_info *out_info,
+                        char *error_out, uint32_t error_cap) {
     if (!path || !limits || !out_decoder || !out_info) return OTV_ERROR;
     *out_decoder = NULL;
     if (error_out && error_cap > 0) error_out[0] = '\0';
@@ -454,7 +385,7 @@ int otv_open(const char *path, const otv_limits *limits, otv_decoder **out_decod
     return OTV_OK;
 }
 
-void otv_close(otv_decoder **decoder_ptr) {
+static void otv_close(otv_decoder **decoder_ptr) {
     if (!decoder_ptr || !*decoder_ptr) return;
     otv_decoder *decoder = *decoder_ptr;
     free(decoder->audio_pending);
@@ -474,12 +405,12 @@ void otv_close(otv_decoder **decoder_ptr) {
     *decoder_ptr = NULL;
 }
 
-int otv_set_output_size(otv_decoder *decoder, uint32_t width, uint32_t height, uint32_t cover, otv_region crop) {
+static int32_t otv_set_output_size(otv_decoder *decoder, uint32_t width, uint32_t height, uint32_t cover, const otv_region *crop) {
     if (!decoder || width == 0 || height == 0) return OTV_ERROR;
     decoder->output_width = width;
     decoder->output_height = height;
     decoder->output_cover = cover != 0;
-    decoder->crop = crop;
+    decoder->crop = crop ? *crop : (otv_region){0};
     sws_freeContext(decoder->sws);
     decoder->sws = NULL;
     av_freep(&decoder->rgba);
@@ -518,7 +449,7 @@ static int seek_stream(otv_decoder *decoder, ot_stream_decoder *stream, int64_t 
     return OTV_OK;
 }
 
-int otv_seek(otv_decoder *decoder, int64_t target_us, int64_t video_target_us) {
+static int32_t otv_seek(otv_decoder *decoder, int64_t target_us, int64_t video_target_us) {
     if (!decoder) return OTV_ERROR;
     if (target_us < 0) target_us = 0;
     if (decoder->duration_us > 0 && target_us > decoder->duration_us) target_us = decoder->duration_us;
@@ -679,13 +610,13 @@ static int skip_to_keyframe(otv_decoder *decoder, int64_t target_us) {
     return OTV_OK;
 }
 
-void otv_cancel(otv_decoder *decoder, uint32_t cancel) {
+static void otv_cancel(otv_decoder *decoder, uint32_t cancel) {
     if (decoder) __atomic_store_n(&decoder->cancel, cancel, __ATOMIC_RELEASE);
 }
 
-int otv_decode_frame(otv_decoder *decoder, int64_t target_us, const uint8_t **out_rgba,
-                          uint32_t *out_width, uint32_t *out_height, uint32_t *out_stride,
-                          int64_t *out_pts_us, uint64_t *out_serial) {
+static int32_t otv_decode_frame(otv_decoder *decoder, int64_t target_us, const uint8_t **out_rgba,
+                                uint32_t *out_width, uint32_t *out_height, uint32_t *out_stride,
+                                int64_t *out_pts_us, uint64_t *out_serial) {
     if (!decoder || !out_rgba || !out_width || !out_height || !out_stride || !out_pts_us || !out_serial)
         return OTV_ERROR;
     if (skip_to_keyframe(decoder, target_us) != OTV_OK) return OTV_ERROR;
@@ -742,8 +673,8 @@ int otv_decode_frame(otv_decoder *decoder, int64_t target_us, const uint8_t **ou
     return OTV_OK;
 }
 
-int otv_read_audio(otv_decoder *decoder, float *out_samples, uint32_t capacity_frames,
-                        uint32_t *out_frames) {
+static int32_t otv_read_audio(otv_decoder *decoder, float *out_samples, uint32_t capacity_frames,
+                              uint32_t *out_frames) {
     if (!decoder || !out_frames || (capacity_frames > 0 && !out_samples)) return OTV_ERROR;
     *out_frames = 0;
     if (!decoder->has_audio || capacity_frames == 0) return OTV_OK;
@@ -822,17 +753,43 @@ int otv_read_audio(otv_decoder *decoder, float *out_samples, uint32_t capacity_f
     return OTV_OK;
 }
 
-const char *otv_last_error(const otv_decoder *decoder) {
+static const char *otv_last_error(const otv_decoder *decoder) {
     return decoder ? decoder->error : "invalid video decoder";
 }
 
-const char *otv_stream_error(const otv_decoder *decoder, uint32_t audio_stream) {
+static const char *otv_stream_error(const otv_decoder *decoder, uint32_t audio_stream) {
     if (!decoder) return "invalid video decoder";
     return audio_stream ? decoder->audio.error : decoder->video.error;
 }
 
-uint64_t otv_decoded_frames(const otv_decoder *decoder) {
+static uint64_t otv_decoded_frames(const otv_decoder *decoder) {
     return decoder ? __atomic_load_n(&decoder->decoded_frames, __ATOMIC_RELAXED) : 0;
 }
 
+
+static const ot_video_decoder_vtable otv_ffmpeg_vtable = {
+    .struct_size = sizeof(ot_video_decoder_vtable),
+    .abi_version = OT_VIDEO_DECODER_ABI_VERSION,
+    .open = otv_open,
+    .close = otv_close,
+    .seek = otv_seek,
+    .set_output_size = otv_set_output_size,
+    .decode_frame = otv_decode_frame,
+    .read_audio = otv_read_audio,
+    .last_error = otv_last_error,
+    .stream_error = otv_stream_error,
+    .decoded_frames = otv_decoded_frames,
+    .cancel = otv_cancel,
+};
+
+#ifdef OTV_STATIC_EXPORT
+#define OTV_EXPORT
+#elif defined(_WIN32)
+#define OTV_EXPORT __declspec(dllexport)
+#else
+#define OTV_EXPORT __attribute__((visibility("default")))
 #endif
+
+OTV_EXPORT const ot_video_decoder_vtable *ot_video_decoder_vtable_get(void) {
+    return &otv_ffmpeg_vtable;
+}

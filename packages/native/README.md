@@ -81,13 +81,13 @@ gdtoa number conversion ([`THIRD_PARTY_LICENSES/GDTOA`](THIRD_PARTY_LICENSES/GDT
 The release archives and npm packages ship them as `LICENSE-YOGA`,
 `LICENSE-ZIG`, `LICENSE-LLVM`, `LICENSE-MINGW-W64`, and `LICENSE-GDTOA`.
 
-Native video statically links a decode-only LGPL FFmpeg build into the libraries.
-`bun run build` builds it first with [`scripts/build-ffmpeg.ts`](scripts/build-ffmpeg.ts)
-and caches it under `.cache/ffmpeg`. On macOS, static linkage of video also needs the
-VideoToolbox, CoreMedia, CoreVideo, CoreServices, and QuartzCore frameworks, and
-Windows needs `bcrypt`. Targets outside the FFmpeg build configuration compile video
-as unavailable. [`src/vendor/ffmpeg/README.md`](src/vendor/ffmpeg/README.md) lists the
-pinned sources, licenses, and how to relink with a modified FFmpeg.
+`libopentui` contains no FFmpeg code. Optional FFmpeg decoding is built as a separate shared library
+(`libopentui-video`) exporting `ot_video_decoder_vtable_get` and matching `include/opentui-video.h`.
+`bun run build` prepares FFmpeg with [`scripts/build-ffmpeg.ts`](scripts/build-ffmpeg.ts) (cached under
+`.cache/ffmpeg`); pass `-Dvideo=false` to skip `libopentui-video` or `-Drequire-video` to require it.
+Targets outside the FFmpeg build configuration build `libopentui` without `libopentui-video`.
+[`src/vendor/ffmpeg/README.md`](src/vendor/ffmpeg/README.md) lists the pinned sources, licenses, and how
+to rebuild `libopentui-video` with a modified FFmpeg.
 `zig build -Dlibrary-target=<target>` builds one target.
 
 ```sh

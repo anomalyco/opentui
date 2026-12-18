@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test"
+import { afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test"
+import { enableVideo } from "@opentui/video"
+
+beforeAll(() => enableVideo())
 import { act, useState } from "react"
 import { fileURLToPath } from "node:url"
 import { VideoRenderable, resolveRenderLib } from "@opentui/core"

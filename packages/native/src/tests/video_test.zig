@@ -3,6 +3,7 @@ const testing = std.testing;
 const c = @import("context_abi_c");
 const audio = @import("../audio.zig");
 const video = @import("../video.zig");
+const video_decoder = @import("video-test-decoder.zig");
 const image = @import("../image.zig");
 const context = @import("../context.zig");
 const scene = @import("../scene.zig");
@@ -38,6 +39,7 @@ fn prebuffer(value: *video.Video) !void {
 }
 
 test "video open reports metadata and decodes the first frame natively" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     try testing.expectEqual(@as(u32, 160), value.info.width);
@@ -83,6 +85,7 @@ test "video open reports metadata and decodes the first frame natively" {
 }
 
 test "video open failures expose the native error detail" {
+    try video_decoder.requireFfmpeg();
     var detail: [256]u8 = undefined;
     try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, missing, false, &detail));
     try testing.expect(std.mem.sliceTo(&detail, 0).len > 0);
@@ -90,6 +93,7 @@ test "video open failures expose the native error detail" {
 }
 
 test "video frames reuse pooled images and skip busy ones" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
@@ -114,6 +118,7 @@ test "video frames reuse pooled images and skip busy ones" {
 }
 
 test "video production drops frames while every pooled image is busy" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     var held: [4]*image.Image = undefined;
@@ -131,6 +136,7 @@ test "video production drops frames while every pooled image is busy" {
 }
 
 test "video frame preparation runs asynchronously and the scheduler presents at its deadline" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
@@ -149,6 +155,7 @@ test "video frame preparation runs asynchronously and the scheduler presents at 
 }
 
 test "video seek clears the prepared slot" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
@@ -162,6 +169,7 @@ test "video seek clears the prepared slot" {
 }
 
 test "video shows the last frame at the end of the stream" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(value.info.duration_us));
@@ -169,6 +177,7 @@ test "video shows the last frame at the end of the stream" {
 }
 
 test "video audio streams PCM through the audio stream path and drives the media clock" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -197,6 +206,7 @@ test "video audio streams PCM through the audio stream path and drives the media
 }
 
 test "video mute outputs silence while the clock advances" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -210,6 +220,7 @@ test "video mute outputs silence while the clock advances" {
 }
 
 test "video seek replaces queued PCM and restarts the clock at the target" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -237,6 +248,7 @@ test "video seek replaces queued PCM and restarts the clock at the target" {
 // Seeks while the audio thread refills: a seek repositions the audio decoder only between
 // refills, so the new stream holds every frame from the target to the end.
 test "video seeks during audio refills keep every frame of the new position" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -251,6 +263,7 @@ test "video seeks during audio refills keep every frame of the new position" {
 }
 
 test "video external audio decodes PCM through manual reads" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(value.audio_engine == null);
@@ -272,6 +285,7 @@ test "video external audio decodes PCM through manual reads" {
 }
 
 test "video output reconfiguration keeps the current frame presentable" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
@@ -285,6 +299,7 @@ test "video output reconfiguration keeps the current frame presentable" {
 }
 
 test "video experimental hardware decoding matches software or falls back to it" {
+    try video_decoder.requireFfmpeg();
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const saved = try test_env.save(&.{"OPENTUI_EXPERIMENTAL_VIDEO_HWACCEL"});
     defer saved.restore();
@@ -331,6 +346,7 @@ fn paint(f: Fixture) !void {
 }
 
 test "video scene nodes paint the current frame through the image path" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -354,6 +370,7 @@ test "video scene nodes paint the current frame through the image path" {
 // A crop converts only its region of each frame: at 1:1 the frame equals that part of the
 // whole source. pixels names the source part of a 1:1 frame.
 test "video scene crop decodes only the source region" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -425,6 +442,7 @@ test "video scene crop decodes only the source region" {
 // A playing video changes its cells without any scene input changing, so retained paint must
 // never keep its rows. Its first decoded frame can arrive after paints that placed no image.
 test "video scene repaints every committed frame while playing" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     try f.owner.sceneSetDebugFlags(f.id, c.OT_SCENE_DEBUG_VERIFY);
@@ -450,6 +468,7 @@ test "video scene repaints every committed frame while playing" {
 }
 
 test "video scene playback advances frames natively and ends without looping" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -484,6 +503,7 @@ test "video scene playback advances frames natively and ends without looping" {
 }
 
 test "video scene loop restarts playback at the end" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -506,6 +526,7 @@ test "video scene loop restarts playback at the end" {
 // than the clip, with the wall clock moved back instead of sleeping; one row pauses and resumes at
 // every read. The end falls between reads. Each loop carries the time past the end, so none loses it.
 test "video player loops keep the clip duration at any tick interval" {
+    try video_decoder.requireFfmpeg();
     var detail: [256]u8 = undefined;
     const value = try video.Player.open(testing.allocator, video_only_asset, true, &detail);
     defer value.deinit();
@@ -551,6 +572,7 @@ fn sleepMs(ms: i64) void {
 }
 
 test "video scene playback keeps its audio queue filled without paints" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -572,6 +594,7 @@ test "video scene playback keeps its audio queue filled without paints" {
 // After one paint, the switch asset's worker decodes the 6000x5000 keyframe at 1 s; a state read
 // past the end, or past a loop's wrap, reports that failure instead of dropping it.
 test "video scene playback ends, loops and fails without paints" {
+    try video_decoder.requireFfmpeg();
     const rows = [_]struct { asset: []const u8, from_end_us: i64, loop: bool, failed: bool }{
         .{ .asset = gop_asset, .from_end_us = 10_000, .loop = false, .failed = false },
         .{ .asset = gop_asset, .from_end_us = 10_000, .loop = true, .failed = false },
@@ -603,6 +626,7 @@ test "video scene playback ends, loops and fails without paints" {
 }
 
 test "video scene loops a clip shorter than a paint without recursing" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -617,6 +641,7 @@ test "video scene loops a clip shorter than a paint without recursing" {
 }
 
 test "video rejects sources beyond the image limits" {
+    try video_decoder.requireFfmpeg();
     var detail: [256]u8 = undefined;
     try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, oversized_asset, false, &detail));
     try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&detail, 0), "limit") != null);
@@ -635,6 +660,7 @@ test "video rejects sources beyond the image limits" {
 // FFmpeg logs from the decode worker and the audio thread; on a terminal app, stderr is the
 // screen the renderer draws.
 test "video decoding of a damaged file writes nothing to stderr" {
+    try video_decoder.requireFfmpeg();
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     try decodeDamagedWithStderrCaptured();
 }
@@ -690,6 +716,7 @@ fn decodeDamagedWithStderrCaptured() !void {
 }
 
 test "video rejects sync offsets that would overflow the media clock" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -710,6 +737,7 @@ test "video rejects sync offsets that would overflow the media clock" {
 }
 
 test "video playback recovers from a failure on play and seek" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -730,6 +758,7 @@ test "video playback recovers from a failure on play and seek" {
 }
 
 test "video playback failure keeps the position for the retry" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -749,6 +778,7 @@ test "video playback failure keeps the position for the retry" {
 }
 
 test "video settings apply while playback is failed" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -767,6 +797,7 @@ test "video settings apply while playback is failed" {
 }
 
 test "video decode failures during playback fail the player" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -786,6 +817,7 @@ test "video decode failures during playback fail the player" {
 }
 
 test "video paused seek decodes its frame before the next paint" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -798,6 +830,7 @@ test "video paused seek decodes its frame before the next paint" {
 }
 
 fn openGop() !*video.Video {
+    try video_decoder.requireFfmpeg();
     var detail: [256]u8 = undefined;
     const value = try video.Video.open(testing.allocator, gop_asset, true, &detail);
     errdefer value.deinit();
@@ -825,6 +858,7 @@ test "video decoding jumps to a keyframe ahead instead of decoding the gap" {
 // checks for leaks. Destroying a node stops a long decode; destroying the Context stops a
 // playing video's audio thread.
 test "video scene teardown during a decode and during audio leaks nothing" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const decoding = try videoNode(f);
@@ -886,6 +920,7 @@ test "video paused output reconfiguration rescales the shown frame without decod
 }
 
 test "video presents frames early by the measured output latency" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
@@ -904,6 +939,7 @@ test "video presents frames early by the measured output latency" {
 }
 
 test "video A/V sync offset shifts frame selection and presentation" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try value.setAvSyncOffset(100_000);
@@ -921,6 +957,7 @@ test "video A/V sync offset shifts frame selection and presentation" {
 }
 
 test "video consecutive preparation steps one source frame at a time" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(true);
     defer value.deinit();
     try testing.expect(try value.update(0));
@@ -937,6 +974,7 @@ test "video consecutive preparation steps one source frame at a time" {
 }
 
 test "video audio underrun holds the clock and recovers" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -958,6 +996,7 @@ test "video audio underrun holds the clock and recovers" {
 }
 
 test "video pause keeps the queued audio and the clock" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -976,6 +1015,7 @@ test "video pause keeps the queued audio and the clock" {
 }
 
 test "video audio drains at the end of the stream" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -1011,6 +1051,7 @@ fn decodeAudioFrom(path: []const u8, target_us: ?i64, output: []f32) !usize {
 }
 
 test "video audio after a first seek starts at the target sample" {
+    try video_decoder.requireFfmpeg();
     const reference = try testing.allocator.alloc(f32, 100_000 * 2);
     defer testing.allocator.free(reference);
     const sought = try testing.allocator.alloc(f32, 100_000 * 2);
@@ -1070,6 +1111,7 @@ fn readAllAudio(value: *video.Video, output: []f32) !usize {
 }
 
 test "video output reconfiguration keeps the queued audio" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -1085,6 +1127,7 @@ test "video output reconfiguration keeps the queued audio" {
 }
 
 test "video volume scales the mixed audio" {
+    try video_decoder.requireFfmpeg();
     const value = try openAsset(false);
     defer value.deinit();
     value.setAudioOffline(true);
@@ -1104,6 +1147,7 @@ test "video volume scales the mixed audio" {
 }
 
 test "video scene audio failure continues playback silently from the audio position" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -1130,6 +1174,7 @@ test "video scene audio failure continues playback silently from the audio posit
 // The only state read comes 30 ms after the audio drained: playback then ends, or loops to the
 // time since the drain. The second pass seeks while playing after that loop.
 test "video scene playback ends or loops after the audio drains without paints" {
+    try video_decoder.requireFfmpeg();
     for ([_]bool{ false, true }) |loop| {
         const f = try Fixture.init(testing.allocator, 8, 4, .{});
         defer f.deinit();
@@ -1167,6 +1212,7 @@ test "video scene playback ends or loops after the audio drains without paints" 
 }
 
 test "video scene seek while playing continues from the target" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -1183,6 +1229,7 @@ test "video scene seek while playing continues from the target" {
 }
 
 test "video scene max fps accepts 1 to 120 and defaults to 30" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -1197,6 +1244,7 @@ test "video scene max fps accepts 1 to 120 and defaults to 30" {
 }
 
 test "video scene open failures keep their detail" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     const node = try videoNode(f);
@@ -1260,6 +1308,7 @@ fn paintWithFrameCost(f: Fixture, node: context.Handle, index: usize, cost_us: u
 }
 
 test "video scene decodes Kitty output smaller while frames overrun and recovers" {
+    try video_decoder.requireFfmpeg();
     const f = try Fixture.init(testing.allocator, 8, 4, .{});
     defer f.deinit();
     f.cli.terminal.image_protocol = .kitty;
@@ -1305,4 +1354,163 @@ test "video scene decodes Kitty output smaller while frames overrun and recovers
     f.cli.terminal.image_protocol = .blocks;
     for (0..20) |step| try paintWithFrameCost(f, node, step, frame_us * 4);
     try testing.expectEqual(@as(u32, 0), (try f.owner.videoGetState(node)).quality_tier);
+}
+
+test "video decoder registration validates vtables, checks decoder bounds, and preserves open players" {
+    const prev = video.activeDecoder();
+    defer video.registerDecoder(if (prev) |*p| p else null) catch {};
+    try video.registerDecoder(null);
+
+    // Unregistered opens fail with the unavailable detail.
+    var detail: [256]u8 = @splat(0);
+    try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, asset, true, &detail));
+    try testing.expectEqualStrings(video.unavailable_error, std.mem.sliceTo(&detail, 0));
+
+    // Invalid paths and missing libraries fail without registering.
+    try testing.expectError(error.InvalidArgument, video.loadDecoder(""));
+    try testing.expectError(error.InvalidArgument, video.loadDecoder("a\x00b"));
+    try testing.expectError(error.LoadFailed, video.loadDecoder("/nonexistent/libopentui-video.so"));
+
+    // Unaligned (including 4-byte offset on 64-bit), short, wrong-version, and wrong-size headers are rejected.
+    var unaligned: [128]u8 align(8) = @splat(0);
+    for ([_]usize{ 1, 4 }) |offset| {
+        try testing.expectError(error.InvalidArgument, video.registerDecoder(@ptrCast(&unaligned[offset])));
+    }
+    // Sizes < 8 must report InvalidArgument even when the trailing word is a wrong version (proves words[1] is unread).
+    for ([_]u32{ 0, 4, 8, @sizeOf(video.DecoderVTable) - 8, @sizeOf(video.DecoderVTable) + 8 }) |size| {
+        const ver: u32 = if (size < 8) 99 else video.decoder_abi_version;
+        var hdr: [2]u32 align(@alignOf(video.DecoderVTable)) = .{ size, ver };
+        try testing.expectError(error.InvalidArgument, video.registerDecoder(@ptrCast(&hdr)));
+    }
+    for ([_]u32{ 0, video.decoder_abi_version + 1, 99 }) |ver| {
+        var hdr: [2]u32 align(@alignOf(video.DecoderVTable)) = .{ @sizeOf(video.DecoderVTable), ver };
+        try testing.expectError(error.UnsupportedVersion, video.registerDecoder(@ptrCast(&hdr)));
+    }
+
+    // Minimal fake non-FFmpeg decoder (zero FFmpeg) proving the seam and bounds checks.
+    const Fake = struct {
+        var mode: u8 = 0;
+        var opens: usize = 0;
+        var closes: usize = 0;
+        var last_crop: image.Region = .{ .width = 0, .height = 0 };
+        var pixels: [16 * 4]u8 = @splat(0x7f);
+        var serial: u64 = 1;
+        var dummy: u8 = 0;
+
+        fn open(_: [*:0]const u8, _: *const video.OtvLimits, out_dec: *?*video.Decoder, out_info: *video.Info, _: [*]u8, _: u32) callconv(.c) i32 {
+            opens += 1;
+            out_dec.* = @ptrCast(&dummy);
+            out_info.* = .{
+                .duration_us = 1_000_000,
+                .width = if (mode == 1) 0 else 4,
+                .height = if (mode == 5) 0 else 4,
+                .fps_num = if (mode == 11) 1 else 24,
+                .fps_den = if (mode == 11) std.math.maxInt(u32) else 1,
+                .has_audio = if (mode == 11) 0 else 1,
+                .audio_sample_rate = if (mode == 2) 44_100 else video.audio_sample_rate,
+                .audio_channels = if (mode == 6) 1 else 2,
+                .reserved = if (mode == 7) 1 else 0,
+            };
+            return if (mode == 8) -1 else 0;
+        }
+        fn close(dec: *?*video.Decoder) callconv(.c) void {
+            if (dec.* != null) {
+                closes += 1;
+                dec.* = null;
+            }
+        }
+        fn seek(_: *video.Decoder, _: i64, _: i64) callconv(.c) i32 {
+            return 0;
+        }
+        fn setOutputSize(_: *video.Decoder, _: u32, _: u32, _: u32, crop: ?*const image.Region) callconv(.c) i32 {
+            last_crop = if (crop) |r| r.* else .{ .width = 0, .height = 0 };
+            return 0;
+        }
+        fn decodeFrame(_: *video.Decoder, pts: i64, out_rgba: *?[*]const u8, w: *u32, h: *u32, s: *u32, p: *i64, ser: *u64) callconv(.c) i32 {
+            out_rgba.* = &pixels;
+            w.* = if (mode == 9) 0 else 4;
+            h.* = 4;
+            s.* = if (mode == 3) 8 else if (mode == 10) std.math.maxInt(u32) else 16;
+            p.* = pts;
+            ser.* = serial;
+            serial += 1;
+            return 0;
+        }
+        fn readAudio(_: *video.Decoder, _: ?[*]f32, cap: u32, out_frames: *u32) callconv(.c) i32 {
+            out_frames.* = if (mode == 4) cap + 1 else 0;
+            return 0;
+        }
+        fn lastError(_: *const video.Decoder) callconv(.c) ?[*:0]const u8 {
+            return null;
+        }
+        fn streamError(_: *const video.Decoder, _: u32) callconv(.c) ?[*:0]const u8 {
+            return null;
+        }
+        fn decodedFrames(_: *const video.Decoder) callconv(.c) u64 {
+            return serial - 1;
+        }
+        fn cancel(_: *video.Decoder, _: u32) callconv(.c) void {}
+    };
+
+    const valid: video.DecoderVTable = .{
+        .open = Fake.open,
+        .close = Fake.close,
+        .seek = Fake.seek,
+        .set_output_size = Fake.setOutputSize,
+        .decode_frame = Fake.decodeFrame,
+        .read_audio = Fake.readAudio,
+        .last_error = Fake.lastError,
+        .stream_error = Fake.streamError,
+        .decoded_frames = Fake.decodedFrames,
+        .cancel = Fake.cancel,
+    };
+
+    try video.registerDecoder(&valid);
+
+    // Every single NULL callback slot is rejected while leaving the active decoder installed.
+    var slot: usize = 8;
+    while (slot < @sizeOf(video.DecoderVTable)) : (slot += @sizeOf(usize)) {
+        var copy: video.DecoderVTable = valid;
+        @memset(std.mem.asBytes(&copy)[slot .. slot + @sizeOf(usize)], 0);
+        try testing.expectError(error.InvalidArgument, video.registerDecoder(&copy));
+        try testing.expect(video.activeDecoder() != null);
+    }
+
+    // Invalid metadata and nonzero open returning a non-null decoder are rejected and closed cleanly.
+    for ([_]u8{ 1, 2, 5, 6, 7, 8 }) |bad_mode| {
+        Fake.mode = bad_mode;
+        try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, "fake://bad", true, &detail));
+    }
+
+    // Valid fake decoder opens, decodes a frame, passes crop by pointer, rejects bad stride/audio count,
+    // and continues cleanly after the global decoder is cleared.
+    Fake.mode = 0;
+    const player = try video.Video.open(testing.allocator, "fake://ok", true, &detail);
+    try video.registerDecoder(null);
+    try testing.expectError(error.OpenFailed, video.Video.open(testing.allocator, "fake://after-clear", true, &detail));
+    try testing.expect(try player.configureOutput(4, 4, false, .{ .left = 1, .top = 2, .width = 2, .height = 2 }));
+    try testing.expectEqual(@as(u32, 1), Fake.last_crop.left);
+    try testing.expectEqual(@as(u32, 2), Fake.last_crop.top);
+    try testing.expect(try player.update(0));
+    try testing.expectEqual(@as(u32, 1), player.getState().has_frame);
+    for ([_]u8{ 3, 9, 10 }) |bad_frame| {
+        Fake.mode = bad_frame;
+        try player.seek(100_000);
+        try testing.expectError(error.DecodeFailed, player.update(100_000));
+        try testing.expectEqualStrings("", player.lastError());
+    }
+    Fake.mode = 4;
+    var pcm: [8]f32 = @splat(0);
+    try testing.expectError(error.DecodeFailed, player.readAudio(&pcm, 4));
+    player.deinit();
+
+    // Tiny fps_num / fps_den clamps Player.intervalUs to u32 without float-to-int overflow.
+    try video.registerDecoder(&valid);
+    Fake.mode = 11;
+    const slow = try video.Player.open(testing.allocator, "fake://slow", false, &detail);
+    defer slow.deinit();
+    try slow.play();
+    slow.cost_frame = 0;
+    slow.observeFrameCost(1, 1_000);
+    try testing.expectEqual(Fake.opens, Fake.closes + 1);
 }

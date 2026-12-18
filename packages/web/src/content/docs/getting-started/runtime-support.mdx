@@ -135,6 +135,7 @@ Read [Environment variables](/docs/reference/env-vars#otui_asset_root) for the e
 | `@opentui/qrcode` | Core, with optional React or Solid peers for their adapters | No dedicated Node.js CI lane                                                              |
 | `@opentui/three`  | Three 0.177.0, `bun-webgpu` 0.1.7, Rapier, and Planck       | Bun-only                                                                                  |
 | `@opentui/ssh`    | `ssh2` `^1.16.0`, plus its Core peer                        | Packed Node.js lane on Linux x64 with packed Core and native packages                     |
+| `@opentui/video`  | Exact `@opentui/core` peer and optional platform binary     | Release smoke packs and runs it on Node.js 26.4+; uses Core's `node:ffi` adapter          |
 
 The Three package marks `bun-webgpu`, Rapier, and Planck as optional dependencies, but its root statically imports all
 three. Do not omit optional dependencies from a Three installation.

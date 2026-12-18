@@ -381,15 +381,14 @@ fn ffmpegTargetName(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8
     return b.fmt("{s}-{s}", .{ arch, platform });
 }
 
-fn addVideoDependencies(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, macos_sdk_path: ?[]const u8) void {
-    const base_flags: []const []const u8 = switch (target.result.os.tag) {
-        .macos => &.{ "-std=c11", "-fvisibility=hidden", "-isysroot", macos_sdk_path.? },
-        else => &.{ "-std=c11", "-fvisibility=hidden" },
-    };
-    const unavailable_flags = appendCFlags(b, base_flags, &.{"-DOTV_NO_FFMPEG"});
-    const target_name = (if (video_enabled) ffmpegTargetName(b, target) else null) orelse {
-        module.addCSourceFile(.{ .file = b.path("src/video-shim.c"), .flags = unavailable_flags });
-        return;
+fn resolveFfmpegPrefix(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
+    if (!video_enabled) return null;
+    const target_name = ffmpegTargetName(b, target) orelse {
+        if (require_video) {
+            std.debug.print("error: -Drequire-video is not supported for target {s}\n", .{target.result.zigTriple(b.allocator) catch "unknown"});
+            std.process.exit(1);
+        }
+        return null;
     };
     const prefix = b.root.joinString(b.allocator, b.fmt(".cache/ffmpeg/prefix/{s}", .{target_name})) catch @panic("OOM");
     // scripts/build-ffmpeg.ts writes this marker after a complete install. Its
@@ -406,16 +405,31 @@ fn addVideoDependencies(b: *std.Build, module: *std.Build.Module, target: std.Bu
         if (!video_unavailable_warned.contains(target_name)) {
             video_unavailable_warned.put(b.allocator, target_name, {}) catch @panic("OOM");
             std.debug.print(
-                "warning: FFmpeg for {s} is missing or built by another Zig version; building without video. Run `bun scripts/build-ffmpeg.ts --target={s}` in packages/native.\n",
+                "warning: FFmpeg for {s} is missing or built by another Zig version; skipping opentui-video. Run `bun scripts/build-ffmpeg.ts --target={s}` in packages/native.\n",
                 .{ target_name, target_name },
             );
         }
-        module.addCSourceFile(.{ .file = b.path("src/video-shim.c"), .flags = unavailable_flags });
-        return;
+        return null;
     }
+    return prefix;
+}
+
+fn addFfmpegSources(
+    b: *std.Build,
+    module: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    prefix: []const u8,
+    macos_sdk_path: ?[]const u8,
+    static_export: bool,
+) void {
+    const base_flags: []const []const u8 = switch (target.result.os.tag) {
+        .macos => &.{ "-std=c11", "-fvisibility=hidden", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c11", "-fvisibility=hidden" },
+    };
+    const flags = if (static_export) appendCFlags(b, base_flags, &.{"-DOTV_STATIC_EXPORT"}) else base_flags;
+    module.addIncludePath(b.path("include"));
     module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
-    module.addCSourceFile(.{ .file = b.path("src/video-shim.c"), .flags = base_flags });
-    // Objects, not archives: a static libopentui would store archives as nested members other linkers cannot read.
+    module.addCSourceFile(.{ .file = b.path("src/video-shim.c"), .flags = flags });
     const objects = std.Io.Dir.cwd().readFileAlloc(b.graph.io, b.pathJoin(&.{ prefix, "objects.txt" }), b.allocator, .limited(1 << 20)) catch |err| {
         std.debug.print("error: cannot read the FFmpeg object list in {s}: {s}\n", .{ prefix, @errorName(err) });
         std.process.exit(1);
@@ -427,6 +441,7 @@ fn addVideoDependencies(b: *std.Build, module: *std.Build.Module, target: std.Bu
         // pkg-config.BAT fails and fails the compile step.
         .windows => module.linkSystemLibrary("bcrypt", .{ .use_pkg_config = .no }),
         .macos => {
+            module.linkFramework("CoreFoundation", .{});
             module.linkFramework("VideoToolbox", .{});
             module.linkFramework("CoreMedia", .{});
             module.linkFramework("CoreVideo", .{});
@@ -437,6 +452,53 @@ fn addVideoDependencies(b: *std.Build, module: *std.Build.Module, target: std.Bu
     }
 }
 
+fn createVideoLibrary(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    macos_sdk_path: ?[]const u8,
+) ?*std.Build.Step.Compile {
+    const prefix = resolveFfmpegPrefix(b, target) orelse return null;
+    const module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = false,
+        .pic = true,
+    });
+    addFfmpegSources(b, module, target, prefix, macos_sdk_path, false);
+    switch (target.result.os.tag) {
+        .macos => {
+            module.linkSystemLibrary("pthread", .{});
+            addMacOSSDKSearchPaths(b, module, macos_sdk_path.?);
+        },
+        .linux => {
+            module.linkSystemLibrary("pthread", .{});
+            module.linkSystemLibrary("m", .{});
+        },
+        else => {},
+    }
+    const shared = b.addLibrary(.{
+        .name = "opentui-video",
+        .root_module = module,
+        .linkage = .dynamic,
+    });
+    if (target.result.os.tag == .linux and optimize != .debug) shared.build_id = .sha1;
+    // Initialize MinGW CRT state (atexit table used by strtod in FFmpeg).
+    if (target.result.os.tag == .windows and target.result.abi == .gnu) {
+        shared.entry = .{ .symbol_name = "DllMainCRTStartup" };
+    }
+    shared.installHeader(b.path("include/opentui-video.h"), "opentui-video.h");
+    return shared;
+}
+
+fn makeBuildOptions(b: *std.Build, gpa_safe_stats: bool, video_ffmpeg_builtin: bool) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "gpa_safe_stats", gpa_safe_stats);
+    options.addOption(bool, "video_ffmpeg_builtin", video_ffmpeg_builtin);
+    return options;
+}
+
 fn addNativeAudioDependencies(
     b: *std.Build,
     module: *std.Build.Module,
@@ -445,7 +507,6 @@ fn addNativeAudioDependencies(
 ) void {
     addMiniaudioShim(b, module, target, macos_sdk_path);
     addImageShim(b, module, target, macos_sdk_path);
-    addVideoDependencies(b, module, target, macos_sdk_path);
 
     switch (target.result.os.tag) {
         .macos => addMacOSSystemLibraries(b, module, macos_sdk_path.?),
@@ -623,15 +684,14 @@ pub fn build(b: *std.Build) void {
     const target_option = b.option([]const u8, "library-target", "Build static/shared libraries for a specific target (e.g., 'x86_64-linux-gnu.2.17').");
     const build_all = b.option(bool, "all", "Build for all supported targets") orelse false;
     const gpa_safe_stats = b.option(bool, "gpa-safe-stats", "Enable GPA safety checks for trustworthy allocator stats") orelse false;
-    require_video = b.option(bool, "require-video", "Fail when a target's FFmpeg prefix is missing instead of building without video") orelse false;
-    video_enabled = b.option(bool, "video", "Enable FFmpeg video decoding when available") orelse true;
+    require_video = b.option(bool, "require-video", "Fail when a target's FFmpeg prefix is missing instead of skipping opentui-video") orelse false;
+    video_enabled = b.option(bool, "video", "Build the optional FFmpeg opentui-video decoder library when available") orelse true;
     if (require_video and !video_enabled) {
         std.debug.print("error: -Drequire-video conflicts with -Dvideo=false\n", .{});
         std.process.exit(1);
     }
     const macos_sdk_path = resolveMacOSSDKPath(b);
-    const build_options = b.addOptions();
-    build_options.addOption(bool, "gpa_safe_stats", gpa_safe_stats);
+    const build_options = makeBuildOptions(b, gpa_safe_stats, false);
 
     const module_target = b.standardTargetOptions(.{});
     const opentui_module = b.addModule("opentui", .{
@@ -671,19 +731,21 @@ pub fn build(b: *std.Build) void {
         .target = native_target,
         .optimize = test_optimize,
     });
-    applyDependencies(b, test_mod, test_optimize, native_target, build_options);
+    if (native_target.result.os.tag == .macos and macos_sdk_path == null) {
+        printMissingMacOSSDK("native macOS tests");
+        std.process.exit(1);
+    }
+    const test_ffmpeg_prefix = resolveFfmpegPrefix(b, native_target);
+    const test_options = makeBuildOptions(b, gpa_safe_stats, test_ffmpeg_prefix != null);
+    applyDependencies(b, test_mod, test_optimize, native_target, test_options);
     addTestFixtures(b, test_mod);
     const test_artifact = b.addTest(.{
         .root_module = test_mod,
         .filters = if (b.option([]const u8, "test-filter", "Skip tests that do not match filter")) |f| &.{f} else &.{},
         .use_llvm = debug_use_llvm,
     });
-
-    if (native_target.result.os.tag == .macos and macos_sdk_path == null) {
-        printMissingMacOSSDK("native macOS tests");
-        std.process.exit(1);
-    }
     addNativeAudioDependencies(b, test_mod, native_target, macos_sdk_path);
+    if (test_ffmpeg_prefix) |prefix| addFfmpegSources(b, test_mod, native_target, prefix, macos_sdk_path, true);
     addYogaDependencies(b, test_mod, true);
 
     const run_test = b.addRunArtifact(test_artifact);
@@ -712,7 +774,8 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
         .fuzz = true,
     });
-    applyDependencies(b, cov_mod, .debug, native_target, build_options);
+    const cov_options = makeBuildOptions(b, gpa_safe_stats, test_ffmpeg_prefix != null);
+    applyDependencies(b, cov_mod, .debug, native_target, cov_options);
     addTestFixtures(b, cov_mod);
     const cov_artifact = b.addTest(.{
         .name = "test-cov",
@@ -722,6 +785,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     addNativeAudioDependencies(b, cov_mod, native_target, macos_sdk_path);
+    if (test_ffmpeg_prefix) |prefix| addFfmpegSources(b, cov_mod, native_target, prefix, macos_sdk_path, true);
     addYogaDependencies(b, cov_mod, true);
     const install_cov = b.addInstallArtifact(cov_artifact, .{});
     cov_step.dependOn(&install_cov.step);
@@ -759,8 +823,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const lifetime_step = b.step("test-lifetime", "Run measurement lifetime tests with GPA leak accounting");
-    const lifetime_options = b.addOptions();
-    lifetime_options.addOption(bool, "gpa_safe_stats", true);
+    const lifetime_options = makeBuildOptions(b, true, false);
     const lifetime_mod = b.createModule(.{
         .root_source_file = b.path("src/test.zig"),
         .target = native_target,
@@ -980,6 +1043,19 @@ fn buildTarget(
         build_step.dependOn(&install_dir.step);
         b.getInstallStep().dependOn(&install_dir.step);
     }
+    if (createVideoLibrary(b, target, optimize, macos_sdk_path)) |video_lib| {
+        const install_video = b.addInstallArtifact(video_lib, .{
+            .dest_dir = .{ .override = .{ .custom = install_path } },
+            .h_dir = .{ .override = .{ .custom = install_path } },
+            .implib_dir = .disabled,
+            .pdb_dir = if (optimize == .debug) .default else if (video_lib.producesPdbFile())
+                .{ .override = .{ .custom = install_path } }
+            else
+                .disabled,
+        });
+        build_step.dependOn(&install_video.step);
+        b.getInstallStep().dependOn(&install_video.step);
+    }
 }
 
 var bundle_tools: [2]?*std.Build.Step.Compile = .{ null, null };
@@ -1038,5 +1114,7 @@ fn createLibraries(
     });
     shared.installHeader(b.path("include/opentui.h"), "opentui.h");
     static.installHeader(b.path("include/opentui.h"), "opentui.h");
+    shared.installHeader(b.path("include/opentui-video.h"), "opentui-video.h");
+    static.installHeader(b.path("include/opentui-video.h"), "opentui-video.h");
     return .{ shared, static };
 }

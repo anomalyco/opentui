@@ -13,12 +13,17 @@ static int library_tls(struct dl_phdr_info *info, size_t size, void *total) {
 #endif
 
 #include "opentui.h"
+#include "opentui-video.h"
 #include <assert.h>
 #include <math.h>
 #include <string.h>
 
 /* The ABI generator checks every record layout with the C compiler. */
 _Static_assert(sizeof(uintptr_t) == 8, "framebuffer addresses require 64-bit targets");
+_Static_assert(sizeof(otv_info) == 40, "otv_info size mismatch");
+_Static_assert(sizeof(otv_limits) == 16, "otv_limits size mismatch");
+_Static_assert(sizeof(otv_region) == 16, "otv_region size mismatch");
+_Static_assert(sizeof(ot_video_decoder_vtable) == 88, "ot_video_decoder_vtable size mismatch");
 
 #ifdef _WIN32
 #include <windows.h>
@@ -308,6 +313,94 @@ static void audio(ot_context *context, ot_context *foreign) {
     assert(ot_audio_start(context, &other, OT_AUDIO_START_NO_DEVICE) == OT_OK);
 }
 
+static int fake_video_opens = 0;
+static int fake_video_closes = 0;
+static uint8_t fake_video_rgba[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+static uint8_t fake_video_token = 0;
+
+static int32_t fake_v_open(const char *path, const otv_limits *limits, otv_decoder **out_dec, otv_info *out_info,
+                           char *err, uint32_t err_cap) {
+    (void)path; (void)limits; (void)err; (void)err_cap;
+    fake_video_opens++;
+    *out_dec = (otv_decoder *)&fake_video_token;
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->duration_us = 2000000;
+    out_info->width = 2;
+    out_info->height = 2;
+    out_info->fps_num = 10;
+    out_info->fps_den = 1;
+    return OTV_OK;
+}
+static void fake_v_close(otv_decoder **dec) { if (dec && *dec) { fake_video_closes++; *dec = NULL; } }
+static int32_t fake_v_seek(otv_decoder *dec, int64_t t, int64_t vt) { (void)dec; (void)t; (void)vt; return OTV_OK; }
+static int32_t fake_v_size(otv_decoder *dec, uint32_t w, uint32_t h, uint32_t cover, const otv_region *crop) {
+    (void)dec; (void)w; (void)h; (void)cover; (void)crop; return OTV_OK;
+}
+static int32_t fake_v_decode(otv_decoder *dec, int64_t t, const uint8_t **rgba, uint32_t *w, uint32_t *h,
+                             uint32_t *s, int64_t *pts, uint64_t *ser) {
+    (void)dec; *rgba = fake_video_rgba; *w = 2; *h = 2; *s = 8; *pts = t; *ser = 1; return OTV_OK;
+}
+static int32_t fake_v_audio(otv_decoder *dec, float *pcm, uint32_t cap, uint32_t *out) {
+    (void)dec; (void)pcm; (void)cap; *out = 0; return OTV_OK;
+}
+static const char *fake_v_err(const otv_decoder *dec) { (void)dec; return ""; }
+static const char *fake_v_serr(const otv_decoder *dec, uint32_t a) { (void)dec; (void)a; return ""; }
+static uint64_t fake_v_count(const otv_decoder *dec) { (void)dec; return 1; }
+static void fake_v_cancel(otv_decoder *dec, uint32_t c) { (void)dec; (void)c; }
+
+static void video_decoder(ot_context *context) {
+    const ot_session_options opts = {
+        .struct_size = sizeof(opts), .abi_version = OT_CONTEXT_ABI_VERSION,
+        .chunk_size = 4096, .span_capacity = 2, .max_bytes = 8192,
+    };
+    const ot_session_renderer_options renderer = {
+        .struct_size = sizeof(renderer), .abi_version = OT_CONTEXT_ABI_VERSION,
+        .width = 4, .height = 2,
+    };
+    ot_handle session = {0, 0, 0}, root = {0, 0, 0}, node = {0, 0, 0};
+    assert(ot_session_create(context, &opts, &session) == OT_OK);
+    assert(ot_session_attach_renderer(context, &session, &renderer) == OT_OK);
+    assert(ot_scene_create_node(context, &session, OT_SCENE_ROOT, 899, &root) == OT_OK);
+    assert(ot_scene_create_node(context, &session, OT_SCENE_VIDEO, 900, &node) == OT_OK);
+    assert(ot_scene_set_video(context, &node, OT_IMAGE_FIT, NULL) == OT_OK);
+    ot_video_info info;
+    const uint8_t path[] = "fake.mp4";
+    assert(ot_video_open(context, &node, path, 8, 0, &info) == OT_VIDEO_FAILED);
+    uint8_t err[256] = {0};
+    uint32_t err_len = 0;
+    assert(ot_video_get_error(context, &node, err, sizeof(err) - 1, &err_len) == OT_OK);
+    assert(strstr((const char *)err, "unavailable") != NULL);
+
+    ot_video_decoder_vtable vt = {
+        sizeof(vt), OT_VIDEO_DECODER_ABI_VERSION,
+        fake_v_open, fake_v_close, fake_v_seek, fake_v_size, fake_v_decode,
+        fake_v_audio, fake_v_err, fake_v_serr, fake_v_count, fake_v_cancel,
+    };
+    vt.abi_version++;
+    assert(ot_video_register_decoder(&vt) == OT_UNSUPPORTED_VERSION);
+    vt.abi_version = OT_VIDEO_DECODER_ABI_VERSION;
+    vt.struct_size--;
+    assert(ot_video_register_decoder(&vt) == OT_INVALID_ARGUMENT);
+    vt.struct_size = sizeof(vt);
+    assert(ot_video_register_decoder(&vt) == OT_OK);
+    assert(ot_video_load_decoder(NULL, 1) == OT_INVALID_ARGUMENT);
+    assert(ot_video_load_decoder(path, 0) == OT_INVALID_ARGUMENT);
+    assert(ot_video_load_decoder((const uint8_t *)"/no/such/opentui-video", 22) == OT_VIDEO_FAILED);
+
+    assert(ot_video_open(context, &node, path, 8, 0, &info) == OT_OK);
+    assert(info.width == 2 && info.height == 2 && info.duration_us == 2000000);
+    assert(ot_video_seek(context, &node, 500000) == OT_OK);
+    ot_video_state st;
+    assert(ot_video_get_state(context, &node, &st) == OT_OK && st.current_time_us == 500000);
+    assert(ot_video_register_decoder(NULL) == OT_OK);
+    assert(ot_video_get_state(context, &node, &st) == OT_OK);
+    assert(ot_video_open(context, &node, path, 8, 0, &info) == OT_VIDEO_FAILED);
+    assert(ot_scene_destroy_node(context, &node) == OT_OK);
+    assert(ot_scene_destroy_node(context, &root) == OT_OK);
+    assert(ot_session_destroy(context, &session) == OT_OK);
+    assert(fake_video_opens == 1 && fake_video_closes == 1);
+}
+
 int main(void) {
     const ot_context_options valid = {
         .struct_size = sizeof(valid), .abi_version = OT_CONTEXT_ABI_VERSION,
@@ -356,6 +449,7 @@ int main(void) {
     input_events(first);
     terminal_scrollbar(first);
     audio(first, second);
+    video_decoder(first);
     assert(ot_context_destroy(first) == OT_OK);
     assert(ot_context_destroy(second) == OT_OK);
     return 0;

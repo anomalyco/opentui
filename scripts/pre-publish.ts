@@ -10,6 +10,7 @@ interface PackageJson {
   version: string
   dependencies?: Record<string, string>
   optionalDependencies?: Record<string, string>
+  peerDependencies?: Record<string, string>
 }
 
 interface VersionMismatch {
@@ -117,14 +118,18 @@ async function validatePackage(config: ReleasePackage): Promise<void> {
 
   await checkPublishedState(config.distDir, packageJson.name, packageJson.version)
 
-  // For core package, check optional dependencies versions
-  if (config.name === "@opentui/core") {
+  // Check per-platform native optional dependencies versions for packages that ship them.
+  if (config.name === "@opentui/core" || config.name === "@opentui/video") {
     const mismatches: VersionMismatch[] = []
+    const prefix = `${config.name}-`
 
+    const nativeDeps = Object.keys(distPackageJson.optionalDependencies ?? {}).filter((x) => x.startsWith(prefix))
+    if (nativeDeps.length === 0) {
+      console.error(`ERROR: ${config.name} dist/package.json is missing ${prefix}* optionalDependencies`)
+      process.exit(1)
+    }
     if (distPackageJson.optionalDependencies) {
-      for (const depName of Object.keys(distPackageJson.optionalDependencies).filter((x) =>
-        x.startsWith("@opentui/core"),
-      )) {
+      for (const depName of nativeDeps) {
         const nativeDir = join(config.rootDir, "node_modules", depName)
         if (!existsSync(nativeDir)) {
           console.error(`ERROR: Native package directory not found: ${nativeDir}`)
@@ -155,6 +160,13 @@ async function validatePackage(config: ReleasePackage): Promise<void> {
       process.exit(1)
     }
     console.log(`SUCCESS: All optional dependencies versions match`)
+  }
+
+  if (config.name === "@opentui/video" && distPackageJson.peerDependencies?.["@opentui/core"] !== packageJson.version) {
+    console.error(`ERROR: @opentui/core peerDependency version mismatch in dist for ${config.name}`)
+    console.error(`  Expected: ${packageJson.version}`)
+    console.error(`  Found: ${distPackageJson.peerDependencies?.["@opentui/core"]}`)
+    process.exit(1)
   }
 
   // For packages that publish an @opentui/core dependency, check the version.

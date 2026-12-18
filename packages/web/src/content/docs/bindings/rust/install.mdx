@@ -112,7 +112,7 @@ By default the crates link OpenTUI statically: `libopentui.a` on Linux and macOS
 The executable then needs no OpenTUI file at run time.
 
 - **Linux:** the static library carries its own private libc++, so the program needs only libc. Other C++ code in the program keeps its own C++ runtime.
-- **macOS:** the crates also link the system frameworks OpenTUI uses for the clipboard, audio, and video.
+- **macOS:** the crates also link the system frameworks OpenTUI uses for the clipboard and audio.
 - **Windows MSVC:** the static library is built with MinGW and carries the parts of MinGW's runtime it needs, libc++ among them, so other C++ code keeps MSVC's runtime. Build with `RUSTFLAGS='-C target-feature=+crt-static'` and the `.exe` needs no Visual C++ runtime DLL either. It is then the only file you ship.
 - **Windows GNU:** these targets always link `opentui.dll`, with or without the `static` feature, because their MinGW runtime is not the one the library was built with.
 
@@ -126,31 +126,18 @@ A shared library must be found at run time:
 
 ## Video and licenses
 
-The native library includes FFmpeg, which `VideoView` uses to play video.
-The release archives include it.
-In a checkout, `bun run build` prepares FFmpeg for the host platform. Without it, the native build warns and leaves video out.
-
-FFmpeg is licensed under LGPL-2.1-or-later. The default native library includes it even if your app never uses `VideoView`.
-The Rust code is MIT-licensed.
-`opentui-sys` ships `LICENSE-FFMPEG` and `FFMPEG-SOURCE.md`, and the library carries code under these other notices:
+The Rust crates, `libopentui`, and `opentui-native-*` release archives are MIT-licensed and contain no FFmpeg code.
+`opentui-sys` ships copies of the core library's runtime notices:
 
 - Yoga (`LICENSE-YOGA`)
 - Zig's runtime (`LICENSE-ZIG`)
 - on Linux and Windows, LLVM's libc++, libc++abi, and libunwind (`LICENSE-LLVM`)
 - on Windows, the MinGW-w64 runtime (`LICENSE-MINGW-W64`) and its gdtoa code (`LICENSE-GDTOA`)
-- FFmpeg's zlib code (`LICENSE-ZLIB`)
 
 Ship these notices with an app that links OpenTUI statically, or with `opentui.dll`.
 Each release archive also includes them, along with the notices for the library's other bundled code.
 
-To build the native library without FFmpeg, run these in the native workspace of a checkout:
-
-```sh
-sh scripts/prepare-zig-deps.sh
-zig build -Dvideo=false -Doptimize=ReleaseFast
-```
-
-Then set `OPENTUI_LIB_DIR` to the absolute path of the resulting `lib/<artifact directory>` when you run Cargo.
+To play video with `VideoView`, download the matching `opentui-video-v<version>-<platform>.zip` archive (licensed `LGPL-2.1-or-later` for FFmpeg; ship its `LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-ZLIB`, and bundled runtime `LICENSE-*` files) and load its shared library at runtime with `unsafe { opentui::load_video_decoder(path) }`, or register a custom decoder matching `opentui-video.h` via `opentui::register_video_decoder`. (Statically linked musl binaries with `crt-static` cannot call `dlopen` at runtime.)
 
 ## Windows consoles
 

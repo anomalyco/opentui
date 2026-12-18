@@ -17,6 +17,7 @@ if [ "$1" != pull_request ]; then
     echo qrcode=true
     echo three=true
     echo ssh=true
+    echo video=true
     exit 0
 fi
 # --no-renames lists both paths of a moved file, and needs no file contents in a blob-less clone. Unquoted paths keep
@@ -53,6 +54,7 @@ solid=$shared
 keymap=$shared
 qrcode=$shared
 ssh=$shared
+video=$shared
 if printf '%s\n' "$files" | grep -Eq '^packages/react/'; then
     react=true
     keymap=true
@@ -74,6 +76,11 @@ fi
 if printf '%s\n' "$files" | grep -Eq '^packages/ssh/'; then
     ssh=true
 fi
+if printf '%s\n' "$files" | grep -Eq '^packages/video/'; then
+    video=true
+    react=true
+    solid=true
+fi
 echo "rust=$rust"
 echo "rust_only=$rust_only"
 echo "native=$native"
@@ -84,3 +91,4 @@ echo "keymap=$keymap"
 echo "qrcode=$qrcode"
 echo "three=$shared"
 echo "ssh=$ssh"
+echo "video=$video"

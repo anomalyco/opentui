@@ -1,7 +1,7 @@
 // Generated from packages/native/include/opentui.h and scripts/native-abi-pointers.ts.
 // Run `bun run generate:abi` in packages/core. Do not edit.
 // Inspect audit input: bun scripts/native-abi.ts --audit
-// ABI audit SHA-256: e239383dd2acd60063a080fbdf98ba77e9b07478208d4c782d13e764edd39d05
+// ABI audit SHA-256: 3b0bdefe63413ab4d8f872056835c70172d94b1f6f7bda32df634f13451cd932
 
 export const OT_CONTEXT_ABI_VERSION = 2
 export const OT_OK = 0
@@ -573,6 +573,7 @@ export const OT_VIDEO_BUFFERING = 4
 export const OT_VIDEO_AUDIO = 8
 export const OT_VIDEO_HAS_FRAME = 16
 export const OT_VIDEO_ERROR = 32
+export const OT_VIDEO_DECODER_ABI_VERSION = 1
 export const OT_AUDIO_START_NO_DEVICE = 1
 export const OT_TEXT_VIEW_WRAP_WIDTH = 0
 export const OT_TEXT_VIEW_WRAP_MODE = 1
@@ -1045,6 +1046,8 @@ export const nativeSymbols = {
   ot_video_set_max_fps: { args: ["ptr", "buffer", "u32"], returns: "i32" },
   ot_video_get_state: { args: ["ptr", "buffer", "buffer"], returns: "i32" },
   ot_video_get_error: { args: ["ptr", "buffer", "ptr", "u32", "buffer"], returns: "i32" },
+  ot_video_register_decoder: { args: ["ptr"], returns: "i32" },
+  ot_video_load_decoder: { args: ["ptr", "u32"], returns: "i32" },
   ot_audio_create: { args: ["ptr", "buffer"], returns: "i32" },
   ot_audio_destroy: { args: ["ptr", "buffer"], returns: "i32" },
   ot_audio_start: { args: ["ptr", "buffer", "u32"], returns: "i32" },
@@ -3152,6 +3155,7 @@ export const nativeConstants = {
   OT_VIDEO_AUDIO: 8,
   OT_VIDEO_HAS_FRAME: 16,
   OT_VIDEO_ERROR: 32,
+  OT_VIDEO_DECODER_ABI_VERSION: 1,
   OT_AUDIO_START_NO_DEVICE: 1,
   OT_TEXT_VIEW_WRAP_WIDTH: 0,
   OT_TEXT_VIEW_WRAP_MODE: 1,

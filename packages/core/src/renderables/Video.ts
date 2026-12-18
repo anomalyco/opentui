@@ -474,7 +474,11 @@ export class VideoRenderable extends Renderable {
   private errorDetail(fallback: string): string {
     try {
       const native = this.native()
-      return native.lib.videoGetError(native.context, native.node) || fallback
+      const detail = native.lib.videoGetError(native.context, native.node) || fallback
+      if (detail === "video decoding is unavailable: no video decoder is registered") {
+        return `${detail} (install @opentui/video and call enableVideo(), or set OPENTUI_VIDEO_LIB_PATH)`
+      }
+      return detail
     } catch {
       return fallback
     }

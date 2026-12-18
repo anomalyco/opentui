@@ -97,12 +97,13 @@ dump by itself.
 
 ## Build-time and startup values
 
-| Variable                       | Type     | Default      | Required timing                            | Purpose                             |
-| ------------------------------ | -------- | ------------ | ------------------------------------------ | ----------------------------------- |
-| `OPENTUI_LIBC`                 | `string` | unset, glibc | Before the first Core import               | Select `glibc` or `musl` on Linux   |
-| `OPENTUI_LIB_PATH`             | `string` | `""`         | Before the first Core import               | Load the native library from a file |
-| `OTUI_ASSET_ROOT`              | `string` | `""`         | Before bundled Core code executes          | Relocate OpenTUI runtime assets     |
-| `OTUI_TREE_SITTER_WORKER_PATH` | `string` | `""`         | Before the first Tree-sitter worker starts | Override the parser worker entry    |
+| Variable                       | Type     | Default      | Required timing                               | Purpose                                            |
+| ------------------------------ | -------- | ------------ | --------------------------------------------- | -------------------------------------------------- |
+| `OPENTUI_LIBC`                 | `string` | unset, glibc | Before the first Core import                  | Select `glibc` or `musl` on Linux                  |
+| `OPENTUI_LIB_PATH`             | `string` | `""`         | Before the first Core import                  | Load the native library from a file                |
+| `OPENTUI_VIDEO_LIB_PATH`       | `string` | `""`         | Before the first Core import or `enableVideo` | Load an optional video decoder library from a file |
+| `OTUI_ASSET_ROOT`              | `string` | `""`         | Before bundled Core code executes             | Relocate OpenTUI runtime assets                    |
+| `OTUI_TREE_SITTER_WORKER_PATH` | `string` | `""`         | Before the first Tree-sitter worker starts    | Override the parser worker entry                   |
 
 ### `OPENTUI_LIBC`
 
@@ -119,10 +120,21 @@ package or the `OTUI_ASSET_ROOT` copy. A relative path resolves against the work
 variable. A missing file, or a file that cannot be loaded on this platform, makes `resolveRenderLib()` throw an error
 that names the variable. A library built for a different context ABI version also throws.
 
+### `OPENTUI_VIDEO_LIB_PATH`
+
+`OPENTUI_VIDEO_LIB_PATH` names a shared video decoder library (such as `libopentui-video`) exporting
+`ot_video_decoder_vtable_get`. Core snapshots the variable at import and loads it when initializing the native library
+unless `registerVideoDecoder()` or `loadVideoDecoder()` has already been called. `@opentui/video` checks it at call
+time before `OTUI_ASSET_ROOT` and the platform package; an explicit `enableVideo(path)` argument takes precedence. A
+relative path resolves against the working directory. An empty value is unset. A missing or invalid file throws an error
+naming the variable.
+
 ### `OTUI_ASSET_ROOT`
 
-`OTUI_ASSET_ROOT` relocates the native library, parser worker, default parser assets, and Tree-sitter WASM. The value
-must be an absolute directory. Put every file beneath it with the exact key from `getNodeAssets()`.
+`OTUI_ASSET_ROOT` relocates the native library, parser worker, default parser assets, Tree-sitter WASM, and (when using
+`@opentui/video`) the optional `@opentui/video-<target>/<fileName>` library. The value must be an absolute directory.
+Put every Core file beneath it with the exact key from `getNodeAssets()` (and add the video decoder key when using
+`@opentui/video`, or override it with `OPENTUI_VIDEO_LIB_PATH` or `enableVideo(path)`).
 
 Set the variable before importing or executing bundled Core code. An empty value is unset. When a nonempty root is
 set, every requested asset must exist beneath it. A missing asset throws, and OpenTUI does not use a package-relative

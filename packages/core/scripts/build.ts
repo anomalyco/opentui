@@ -193,7 +193,7 @@ if (buildNative) {
 
   const zigArgs = ["build", `-Doptimize=${isDev ? "Debug" : "ReleaseFast"}`]
   if (buildAll) {
-    // Release builds must never fall back to building without video.
+    // Release builds must never skip the optional opentui-video decoder library.
     zigArgs.push("-Dall", "-Drequire-video")
   }
   if (gpaSafeStats) {
@@ -201,7 +201,7 @@ if (buildNative) {
   }
 
   if (!skipZig) {
-    // Native video statically links FFmpeg; prepare:zig builds only the host prefixes.
+    // The separate opentui-video library links FFmpeg; prepare:zig builds only the host prefixes.
     if (buildAll) runCommand("bun", ["scripts/build-ffmpeg.ts", "--all"], nativeRoot, "Error: FFmpeg build failed")
     runCommand("zig", zigArgs, nativeRoot, "Error: Zig build failed")
   }
@@ -250,6 +250,15 @@ if (buildNative) {
       throw new Error(`${libDir}/opentui.h (${headerHash}) is not include/opentui.h (${sourceHash}); rebuild native`)
     }
     writeFileSync(join(nativeDir, "opentui.h"), header)
+    const videoHeader = readFileSync(join(libDir, "opentui-video.h"))
+    const videoHeaderHash = fnv1a64(videoHeader)
+    const videoSourceHash = fnv1a64(readFileSync(join(nativeRoot, "include", "opentui-video.h")))
+    if (videoHeaderHash !== videoSourceHash) {
+      throw new Error(
+        `${libDir}/opentui-video.h (${videoHeaderHash}) is not include/opentui-video.h (${videoSourceHash}); rebuild native`,
+      )
+    }
+    writeFileSync(join(nativeDir, "opentui-video.h"), videoHeader)
     // A Windows host links the DLL through its import library.
     if (platform === "win32") copyFileSync(join(libDir, "opentui.lib"), join(nativeDir, "opentui.lib"))
 
@@ -292,8 +301,7 @@ export default module.default
           main: "index.js",
           module: "index.js",
           types: "index.d.ts",
-          // The binaries statically link LGPL FFmpeg.
-          license: `${packageJson.license} AND LGPL-2.1-or-later`,
+          license: packageJson.license,
           author: packageJson.author,
           homepage: packageJson.homepage,
           repository: packageJson.repository,
@@ -336,9 +344,7 @@ export default module.default
       [join(nativeRoot, "src", "vendor", "libwebp", "PATENTS"), "PATENTS-LIBWEBP"],
       [join(nativeRoot, "src", "vendor", "libwebp", "AUTHORS"), "AUTHORS-LIBWEBP"],
       [join(nativeRoot, "src", "vendor", "lcms2", "LICENSE"), "LICENSE-LCMS2"],
-      [join(nativeRoot, "src", "vendor", "ffmpeg", "COPYING.LGPLv2.1"), "LICENSE-FFMPEG"],
-      [join(nativeRoot, "src", "vendor", "ffmpeg", "README.md"), "FFMPEG-SOURCE.md"],
-      [join(nativeRoot, "src", "vendor", "ffmpeg", "LICENSE-ZLIB"), "LICENSE-ZLIB"],
+
       [join(nativeRoot, "THIRD_PARTY_LICENSES", "YOGA"), "LICENSE-YOGA"],
       [join(nativeRoot, "THIRD_PARTY_LICENSES", "ZIG"), "LICENSE-ZIG"],
       [join(nativeRoot, "THIRD_PARTY_LICENSES", "LLVM"), "LICENSE-LLVM"],

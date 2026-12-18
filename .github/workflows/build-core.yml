@@ -113,6 +113,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Upload video decoder artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: video-libraries
+          path: packages/video/node_modules/@opentui/video-*/**
+          if-no-files-found: error
+          retention-days: 1
+
   # The pull request pass: compile and run the quick suites on one Linux runner. It runs the same core code as the
   # cross-OS matrix, without the native tests and the other two operating systems. A pull request that changes native
   # inputs runs the matrix instead, because only a host build tests those.
@@ -405,6 +413,13 @@ jobs:
           name: native-libraries
           path: packages/core/node_modules/@opentui/
 
+      - name: Download video decoder artifacts
+        if: steps.bottle.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: video-libraries
+          path: packages/video/node_modules/@opentui/
+
       # Package workflows restore this runner's library instead of building it.
       - name: Save native host bottle
         if: steps.bottle.outputs.cache-hit != 'true'
@@ -565,12 +580,20 @@ jobs:
           name: native-libraries
           path: packages/core/node_modules/@opentui/
 
+      - name: Download video decoder artifacts
+        if: steps.bottle.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: video-libraries
+          path: packages/video/node_modules/@opentui/
+
       - name: Build packages
         id: build
         run: |
           (cd packages/core && bun run build:lib)
           for package in react solid keymap; do (cd "packages/$package" && bun run build --ci); done
           for package in qrcode ssh; do (cd "packages/$package" && bun run build); done
+          (cd packages/video && bun run build:lib)
 
       # Run every package's tests even when an earlier package fails.
       - name: Typecheck SSH
@@ -601,6 +624,11 @@ jobs:
       - name: Test SSH
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: packages/ssh
+        run: bun run test
+
+      - name: Test Video
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: packages/video
         run: bun run test
 
   bun-1-compat:

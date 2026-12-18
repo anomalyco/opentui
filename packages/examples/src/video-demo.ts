@@ -125,6 +125,7 @@ function choose(option: SelectOption | null): void {
 }
 
 export async function run(renderer: CliRenderer): Promise<void> {
+  await import("@opentui/video").then((m) => m.enableVideo()).catch(() => {})
   rendererDestroyHandler = () => destroy(renderer)
   renderer.on(CliRenderEvents.DESTROY, rendererDestroyHandler)
   renderer.start()

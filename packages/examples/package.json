@@ -24,6 +24,7 @@
     "@opentui/keymap": "workspace:*",
     "@opentui/qrcode": "workspace:*",
     "@opentui/three": "workspace:*",
+    "@opentui/video": "workspace:*",
     "bun-webgpu": "0.1.7",
     "fft.js": "^4.0.4",
     "planck": "^1.4.2",
