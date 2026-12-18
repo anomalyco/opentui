@@ -33,6 +33,7 @@ const defaultTabSelectKeybindings: TabSelectKeyBinding[] = [
   { name: "right", action: "move-right" },
   { name: "]", action: "move-right" },
   { name: "return", action: "select-current" },
+  { name: "kpenter", action: "select-current" },
   { name: "linefeed", action: "select-current" },
 ]
 
