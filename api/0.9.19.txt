@@ -1,0 +1,47 @@
+base 0.9.18
+- @opentui/core/node-assets: type NodeAssetTarget = { readonly platform: "darwin" | "linux" | "win32"; readonly arch: "arm64" | "x64"; readonly libc?: "glibc" | "musl"; }
++ @opentui/core/node-assets: type NodeAssetTarget = { readonly platform: "darwin" | "linux" | "win32" | "freebsd"; readonly arch: "arm64" | "x64"; readonly libc?: "glibc" | "musl"; }
++ @opentui/core: interface NativeSceneBoxSides
++ @opentui/core: protected method EmbeddedTerminalRenderable.onUpdate(deltaTime: number): void
++ @opentui/core: method EmbeddedTerminalRenderable.setDefaultColors(colors: Partial<TerminalColors>): void
++ @opentui/core: method FFIRenderLib.contextEmbeddedTerminalSetDefaultColors(context: NativeContextHandle, terminal: ContextEmbeddedTerminalHandle, palette: readonly (string | null)[], foreground: string | null | undefined, background: string | null | undefined): void
++ @opentui/core: method FFIRenderLib.sceneSetBoxSides(context: NativeContextHandle, node: SceneNodeHandle, sides: NativeSceneBoxSides): void
++ @opentui/core: property BoxOptions.borderBottomColor?: ColorInput | undefined
++ @opentui/core: property BoxOptions.borderBottomStyle?: BorderStyle | undefined
++ @opentui/core: property BoxOptions.borderLeftColor?: ColorInput | undefined
++ @opentui/core: property BoxOptions.borderLeftStyle?: BorderStyle | undefined
++ @opentui/core: property BoxOptions.borderRightColor?: ColorInput | undefined
++ @opentui/core: property BoxOptions.borderRightStyle?: BorderStyle | undefined
++ @opentui/core: property BoxOptions.borderTopColor?: ColorInput | undefined
++ @opentui/core: property BoxOptions.borderTopStyle?: BorderStyle | undefined
++ @opentui/core: property BoxRenderable.borderBottomColor: RGBA | undefined
++ @opentui/core: property BoxRenderable.borderBottomStyle: BorderStyle | undefined
++ @opentui/core: property BoxRenderable.borderLeftColor: RGBA | undefined
++ @opentui/core: property BoxRenderable.borderLeftStyle: BorderStyle | undefined
++ @opentui/core: property BoxRenderable.borderRightColor: RGBA | undefined
++ @opentui/core: property BoxRenderable.borderRightStyle: BorderStyle | undefined
++ @opentui/core: property BoxRenderable.borderTopColor: RGBA | undefined
++ @opentui/core: property BoxRenderable.borderTopStyle: BorderStyle | undefined
++ @opentui/core: property NativeSceneBoxSides.colors: readonly (RGBA | undefined)[]
++ @opentui/core: property NativeSceneBoxSides.styles: readonly (NativeScenePaint["borderStyle"] | undefined)[]
++ @opentui/keymap/react: index UseBindingsLayer[key: string]: unknown
+- @opentui/keymap/react: interface UseBindingsLayer<TRenderable extends Renderable = Renderable> extends Omit<Layer<Renderable, KeyEvent>, "target" | "targetMode">
++ @opentui/keymap/react: interface UseBindingsLayer<TRenderable extends Renderable = Renderable> extends LayerInput<Renderable, KeyEvent>
++ @opentui/keymap/solid: index UseBindingsLayer[key: string]: unknown
+- @opentui/keymap/solid: interface UseBindingsLayer<TRenderable extends Renderable = Renderable> extends Omit<Layer<Renderable, KeyEvent>, "target" | "targetMode">
++ @opentui/keymap/solid: interface UseBindingsLayer<TRenderable extends Renderable = Renderable> extends LayerInput<Renderable, KeyEvent>
++ opentui.h: const OT_EMBEDDED_TERMINAL_DEFAULT_COLOR = 16777216
++ opentui.h: field ot_scene_box_sides.abi_version: uint32_t, offset 4
++ opentui.h: field ot_scene_box_sides.bottom_color: uint16_t[4], offset 40
++ opentui.h: field ot_scene_box_sides.color_sides: uint32_t, offset 12
++ opentui.h: field ot_scene_box_sides.left_color: uint16_t[4], offset 32
++ opentui.h: field ot_scene_box_sides.right_color: uint16_t[4], offset 48
++ opentui.h: field ot_scene_box_sides.struct_size: uint32_t, offset 0
++ opentui.h: field ot_scene_box_sides.style_sides: uint32_t, offset 8
++ opentui.h: field ot_scene_box_sides.styles: uint32_t[4], offset 16
++ opentui.h: field ot_scene_box_sides.top_color: uint16_t[4], offset 56
++ opentui.h: function ot_embedded_terminal_set_default_colors(ot_context *, const ot_handle *terminal, const uint32_t *palette, uint32_t color_count, uint32_t foreground, uint32_t background): ot_status
+- opentui.h: function ot_embedded_terminal_set_selection(ot_context *, const ot_handle *terminal, uint32_t start_x, uint32_t start_y, uint32_t end_x, uint32_t end_y): ot_status
++ opentui.h: function ot_embedded_terminal_set_selection(ot_context *, const ot_handle *terminal, uint32_t start_x, int32_t start_y, uint32_t end_x, int32_t end_y): ot_status
++ opentui.h: function ot_scene_set_box_sides(ot_context *, const ot_handle *node, const ot_scene_box_sides *): ot_status
++ opentui.h: struct ot_scene_box_sides
