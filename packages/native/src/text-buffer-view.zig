@@ -1124,46 +1124,19 @@ pub const UnifiedTextBufferView = struct {
 
     pub fn setLocalSelectionStyle(self: *Self, anchorX: i32, anchorY: i32, focusX: i32, focusY: i32, style: SelectionStyle, behavior: SelectionBehavior) bool {
         self.updateVirtualLines();
-        if (self.truncate and self.viewport != null) {
-            self.ensureTruncation();
-        }
+        if (self.truncate and self.viewport != null) self.ensureTruncation();
 
-        const anchor_above = anchorY < 0;
-        const focus_above = focusY < 0;
-        const max_y = @as(i32, @intCast(self.virtual_lines.items.len)) - 1;
-        const anchor_below = anchorY > max_y;
-        const focus_below = focusY > max_y;
-
-        if ((anchor_above and focus_above) or (anchor_below and focus_below)) {
+        const min_y = @min(anchorY, focusY);
+        const y_offset: i64 = if (self.viewport) |vp| vp.y else 0;
+        if (@max(anchorY, focusY) < 0 or (min_y >= 0 and @as(i64, min_y) + y_offset >= self.virtual_lines.items.len)) {
             const had_selection = self.selection != null;
             self.resetSelection();
             return had_selection;
         }
 
         const text_end_offset = self.getTextEndOffset();
-
-        // Vertical clamping takes precedence when a point is below and left.
-        const anchor_offset = if (anchor_below)
-            text_end_offset
-        else if (anchor_above or anchorX < 0)
-            0
-        else
-            self.coordsToCharOffset(anchorX, anchorY) orelse {
-                const had_selection = self.selection != null;
-                self.resetSelection();
-                return had_selection;
-            };
-
-        const focus_offset = if (focus_below)
-            text_end_offset
-        else if (focus_above or focusX < 0)
-            0
-        else
-            self.coordsToCharOffset(focusX, focusY) orelse {
-                const had_selection = self.selection != null;
-                self.resetSelection();
-                return had_selection;
-            };
+        const anchor_offset = self.coordsToCharOffset(anchorX, anchorY, text_end_offset);
+        const focus_offset = self.coordsToCharOffset(focusX, focusY, text_end_offset);
 
         self.selection_endpoints = .{ .anchor = anchor_offset, .focus = focus_offset };
         self.selection_behavior = behavior;
@@ -1201,30 +1174,16 @@ pub const UnifiedTextBufferView = struct {
 
     fn updateLocalSelectionFocusOnly(self: *Self, focusX: i32, focusY: i32, style: SelectionStyle, behavior: SelectionBehavior) bool {
         const endpoints = self.selection_endpoints orelse return false;
-        const anchor_offset = endpoints.anchor;
-
         self.updateVirtualLines();
-        if (self.truncate and self.viewport != null) {
-            self.ensureTruncation();
-        }
-
-        const focus_above = focusY < 0;
-        const max_y = @as(i32, @intCast(self.virtual_lines.items.len)) - 1;
-        const focus_below = focusY > max_y;
+        if (self.truncate and self.viewport != null) self.ensureTruncation();
 
         const text_end_offset = self.getTextEndOffset();
+        const focus_offset = self.coordsToCharOffset(focusX, focusY, text_end_offset);
 
-        const focus_col_offset = if (focus_below)
-            text_end_offset
-        else if (focus_above or focusX < 0)
-            0
-        else
-            self.coordsToCharOffset(focusX, focusY) orelse return false;
-
-        self.selection_endpoints.?.focus = focus_col_offset;
+        self.selection_endpoints.?.focus = focus_offset;
         self.selection_behavior = behavior;
 
-        const range = self.expandSelectionRange(anchor_offset, focus_col_offset, text_end_offset, behavior) orelse return false;
+        const range = self.expandSelectionRange(endpoints.anchor, focus_offset, text_end_offset, behavior) orelse return false;
         self.selection = selectionFromStyle(range.start, range.end, style);
 
         return true;
@@ -1505,51 +1464,29 @@ pub const UnifiedTextBufferView = struct {
         return vline.width_cols;
     }
 
-    fn coordsToCharOffset(self: *Self, x: i32, y: i32) ?u32 {
-        self.updateVirtualLines();
-        if (self.truncate and self.viewport != null) {
-            self.ensureTruncation();
-        }
+    /// Maps a view-local selection point to a document cell offset (requires prepared virtual lines).
+    fn coordsToCharOffset(self: *Self, x: i32, y: i32, text_end_offset: u32) u32 {
+        if (y < 0) return 0;
+        const y_offset: i64 = if (self.viewport) |vp| vp.y else 0;
+        const abs_y = @as(i64, y) + y_offset;
+        if (abs_y >= self.virtual_lines.items.len) return text_end_offset;
 
-        const y_offset: i32 = if (self.viewport) |vp| @intCast(vp.y) else 0;
-        const x_offset: i32 = if (self.viewport) |vp|
-            (if (self.wrap_mode == .none) @intCast(vp.x) else 0)
-        else
-            0;
-
-        if (self.virtual_lines.items.len == 0) {
-            return 0;
-        }
-
-        const abs_y = y + y_offset;
-        const abs_x = x + x_offset;
-
-        const clamped_y = @max(0, @min(abs_y, @as(i32, @intCast(self.virtual_lines.items.len)) - 1));
-
-        const vline_idx: usize = @intCast(clamped_y);
+        const vline_idx: usize = @intCast(abs_y);
         const vline = &self.virtual_lines.items[vline_idx];
         const lineStart = vline.document_cell_offset;
+        const x_offset: i64 = if (self.viewport) |vp| (if (self.wrap_mode == .none) vp.x else 0) else 0;
         const max_local_x = self.maxLocalXOnVisualLine(self.virtual_lines.items, vline_idx);
-
-        // Undo the draw-time alignment offset so clicks map to the painted character.
-        const align_pad: i32 = @intCast(self.getLineAlignmentPad(vline_idx, vline.width_cols));
-        const aligned_abs_x = abs_x - align_pad;
-
-        var localX = @max(0, @min(aligned_abs_x, @as(i32, @intCast(max_local_x))));
+        const align_pad: i64 = self.getLineAlignmentPad(vline_idx, vline.width_cols);
+        var localX: u32 = @intCast(@max(0, @min(@as(i64, @max(0, x)) + x_offset - align_pad, @as(i64, max_local_x))));
 
         if (vline.is_truncated) {
             const ellipsis_width: u32 = 3;
-            const localX_u32: u32 = @intCast(localX);
-
-            if (localX_u32 >= vline.ellipsis_col and localX_u32 < vline.ellipsis_col + ellipsis_width) {
-                localX = @intCast(vline.ellipsis_col);
-            } else if (localX_u32 >= vline.ellipsis_col + ellipsis_width) {
-                const suffix_offset = localX_u32 - vline.ellipsis_col - ellipsis_width;
-                localX = @intCast(vline.truncation_suffix_col_start + suffix_offset);
+            if (localX >= vline.ellipsis_col and localX < vline.ellipsis_col + ellipsis_width) {
+                localX = vline.ellipsis_col;
+            } else if (localX >= vline.ellipsis_col + ellipsis_width) {
+                localX = vline.truncation_suffix_col_start + (localX - vline.ellipsis_col - ellipsis_width);
             }
-        }
-
-        if (!vline.is_truncated and localX == @as(i32, @intCast(vline.width_cols))) {
+        } else if (localX == vline.width_cols) {
             const rendered_source_end = vline.source_col_start + vline.width_cols;
             const next_idx = vline_idx + 1;
             const has_next_same_source = next_idx < self.virtual_lines.items.len and
@@ -1567,9 +1504,7 @@ pub const UnifiedTextBufferView = struct {
             }
         }
 
-        const result = lineStart + @as(u32, @intCast(localX));
-
-        return result;
+        return lineStart + localX;
     }
 
     /// A grapheme the view draws: the byte where it starts in the UTF-8 the text was set with, and the local columns
