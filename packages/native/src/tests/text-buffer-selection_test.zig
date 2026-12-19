@@ -1330,32 +1330,32 @@ test "occupancy - offset selection clears stored endpoints" {
 test "Selection - vertical bounds take precedence over negative x" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
-
     var tb = try TextBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .unicode);
     defer tb.deinit();
     var view = try TextBufferView.init(std.testing.allocator, tb);
     defer view.deinit();
-
     try tb.setText("Line 1\nLine 2\nLine 3");
 
-    _ = view.setLocalSelection(2, 0, -3, 5, null, null);
-    var range = occupancyPacked(view);
-    try std.testing.expectEqual(@as(u32, 2), range.start);
-    try std.testing.expectEqual(@as(u32, 20), range.end);
-
-    _ = view.setLocalSelection(-3, 5, 2, 0, null, null);
-    range = occupancyPacked(view);
-    try std.testing.expectEqual(@as(u32, 2), range.start);
-    try std.testing.expectEqual(@as(u32, 20), range.end);
-
-    _ = view.setLocalSelection(2, 0, 2, 0, null, null);
-    _ = view.updateLocalSelection(2, 0, -3, 5, null, null);
-    range = occupancyPacked(view);
-    try std.testing.expectEqual(@as(u32, 2), range.start);
-    try std.testing.expectEqual(@as(u32, 20), range.end);
-
-    _ = view.setLocalSelection(5, 1, -2, 1, null, null);
-    range = occupancyPacked(view);
-    try std.testing.expectEqual(@as(u32, 0), range.start);
-    try std.testing.expectEqual(@as(u32, 13), range.end);
+    const cases = [_]struct { vp: ?text_buffer_view.Viewport = null, update: bool = false, a: [2]i32, f: [2]i32, range: [2]u32 }{
+        .{ .a = .{ 2, 0 }, .f = .{ -3, 5 }, .range = .{ 2, 20 } },
+        .{ .a = .{ -3, 5 }, .f = .{ 2, 0 }, .range = .{ 2, 20 } },
+        .{ .update = true, .a = .{ 2, 0 }, .f = .{ -3, 5 }, .range = .{ 2, 20 } },
+        .{ .a = .{ 5, 1 }, .f = .{ -2, 1 }, .range = .{ 7, 13 } },
+        .{ .a = .{ -2, 1 }, .f = .{ 5, 1 }, .range = .{ 7, 13 } },
+        .{ .update = true, .a = .{ 5, 1 }, .f = .{ -2, 1 }, .range = .{ 7, 13 } },
+        .{ .vp = .{ .x = 2, .y = 1, .width = 10, .height = 2 }, .a = .{ 3, 1 }, .f = .{ -2, 1 }, .range = .{ 16, 20 } },
+        .{ .vp = .{ .x = 2, .y = 1, .width = 10, .height = 2 }, .a = .{ 0, 0 }, .f = .{ -2, 2 }, .range = .{ 9, 20 } },
+        .{ .vp = .{ .x = 0, .y = 5, .width = 10, .height = 2 }, .a = .{ 0, -1 }, .f = .{ 0, 1 }, .range = .{ 0, 20 } },
+    };
+    for (cases) |c| {
+        view.setViewport(c.vp);
+        if (c.update) {
+            _ = view.setLocalSelection(c.a[0], c.a[1], c.a[0], c.a[1], null, null);
+            _ = view.updateLocalSelection(c.a[0], c.a[1], c.f[0], c.f[1], null, null);
+        } else {
+            _ = view.setLocalSelection(c.a[0], c.a[1], c.f[0], c.f[1], null, null);
+        }
+        const range = occupancyPacked(view);
+        try std.testing.expectEqual(c.range, [2]u32{ range.start, range.end });
+    }
 }
