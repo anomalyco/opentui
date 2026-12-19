@@ -195,9 +195,7 @@ pub const EditorView = struct {
 
             if (target_visual_row < self.text_buffer_view.virtual_lines.items.len) {
                 // Use the column Up and Down remember, but remember none of the scroll's own.
-                const desired_visual_col = self.desired_visual_col;
-                self.moveToVisualRow(vcursor, target_visual_row);
-                self.desired_visual_col = desired_visual_col;
+                self.moveToVisualRow(vcursor, target_visual_row, false);
             }
         }
     }
@@ -701,7 +699,7 @@ pub const EditorView = struct {
         self.settle();
         const vcursor = self.getPrimaryVisualCursorAbsolute();
         if (vcursor.visual_row == 0) return;
-        self.moveToVisualRow(vcursor, vcursor.visual_row - 1);
+        self.moveToVisualRow(vcursor, vcursor.visual_row - 1, true);
         self.ensureCursorVisible(vcursor.visual_row - 1);
     }
 
@@ -709,16 +707,16 @@ pub const EditorView = struct {
         self.settle();
         const vcursor = self.getPrimaryVisualCursorAbsolute();
         if (self.placeholder_active or vcursor.visual_row + 1 >= self.text_buffer_view.virtual_lines.items.len) return;
-        self.moveToVisualRow(vcursor, vcursor.visual_row + 1);
+        self.moveToVisualRow(vcursor, vcursor.visual_row + 1, true);
         self.ensureCursorVisible(vcursor.visual_row + 1);
     }
 
-    fn moveToVisualRow(self: *EditorView, vcursor: VisualCursor, target_visual_row: u32) void {
+    fn moveToVisualRow(self: *EditorView, vcursor: VisualCursor, target_visual_row: u32, remember_col: bool) void {
         // This persists across empty/narrow lines to restore column when possible
         // The unsnapped column is on the cursor's virtual line: a unit never spans two of them.
-        const desired_visual_col = self.desired_visual_col orelse
+        const saved_visual_col = self.desired_visual_col;
+        const desired_visual_col = saved_visual_col orelse
             vcursor.visual_col + (self.edit_buffer.unsnappedColumn() - vcursor.logical_col);
-        self.desired_visual_col = desired_visual_col;
         const vlines = self.text_buffer_view.virtual_lines.items;
         const boundary = self.text_buffer_view.getSelectionOccupancy() == .boundary;
         const target_visual_col = if (boundary)
@@ -729,14 +727,20 @@ pub const EditorView = struct {
         const new_vcursor = self.visualToLogicalCursor(target_visual_row, target_visual_col) orelse return;
         // A unit never spans two virtual lines, so its start stays on the target row.
         const col = self.edit_buffer.snapColumn(new_vcursor.logical_row, new_vcursor.logical_col);
-        self.edit_buffer.cursor = .{
+        const new_cursor = eb.Cursor{
             .row = new_vcursor.logical_row,
             .col = col,
             .desired_col = new_vcursor.logical_col,
             .offset = iter_mod.coordsToOffset(self.edit_buffer.tb.rope(), new_vcursor.logical_row, col) orelse 0,
         };
-        self.cursor_visual_affinity = null;
-        if (boundary) self.setCursorAffinityForAbsoluteRow(target_visual_row);
+        const was_follow_pending = self.follow_pending;
+        self.edit_buffer.cursor = new_cursor;
+        if (boundary) self.setCursorAffinityForAbsoluteRow(target_visual_row) else self.cursor_visual_affinity = null;
+        self.edit_buffer.publishCursor(false);
+        if (std.meta.eql(self.edit_buffer.getPrimaryCursor(), new_cursor)) {
+            self.desired_visual_col = if (remember_col) desired_visual_col else saved_visual_col;
+            self.follow_pending = was_follow_pending;
+        }
     }
 
     pub fn deleteSelectedText(self: *EditorView) !void {
