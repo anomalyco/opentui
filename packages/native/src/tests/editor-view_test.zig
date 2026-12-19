@@ -751,38 +751,40 @@ test "EditorView - small viewport accepts empty buffers and zero dimensions" {
 test "EditorView - horizontal movement resets desired visual column" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();
-
-    var eb = try EditBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .wcwidth, null);
+    var cursor_events: usize = 0;
+    const onEvent = struct {
+        fn receive(ctx: ?*anyopaque, event: edit_buffer.NativeEvent) void {
+            if (event == .cursor_changed) @as(*usize, @ptrCast(@alignCast(ctx.?))).* += 1;
+        }
+    }.receive;
+    var eb = try EditBuffer.init(std.testing.allocator, &pools.graphemes, &pools.links, .wcwidth, .{ .callback = onEvent, .userdata = &cursor_events });
     defer eb.deinit();
-
     var ev = try EditorView.init(std.testing.allocator, eb, 80, 10);
     defer ev.deinit();
+    var peer = try EditorView.init(std.testing.allocator, eb, 80, 10);
+    defer peer.deinit();
 
     try eb.setText("Line with some text\n\nAnother line with text");
-
     try eb.setCursor(0, 10);
-
-    const vcursor_initial = ev.getVisualCursor();
-    try std.testing.expectEqual(@as(u32, 10), vcursor_initial.visual_col);
+    peer.settle();
+    cursor_events = 0;
+    try std.testing.expectEqual(@as(u32, 10), ev.getVisualCursor().visual_col);
 
     ev.moveDownVisual();
+    try std.testing.expect(peer.follow_pending);
+    peer.settle();
     ev.moveDownVisual();
-
-    const vcursor_after = ev.getVisualCursor();
-    try std.testing.expectEqual(@as(u32, 2), vcursor_after.logical_row);
-    try std.testing.expectEqual(@as(u32, 10), vcursor_after.visual_col);
+    try std.testing.expectEqual([2]u32{ 2, 10 }, .{ ev.getVisualCursor().logical_row, ev.getVisualCursor().visual_col });
+    try std.testing.expectEqual(@as(usize, 2), cursor_events);
+    try std.testing.expect(peer.follow_pending);
 
     eb.moveRight();
-
-    const vcursor_after_right = ev.getVisualCursor();
-    try std.testing.expectEqual(@as(u32, 11), vcursor_after_right.visual_col);
+    try std.testing.expectEqual(@as(u32, 11), ev.getVisualCursor().visual_col);
 
     ev.moveUpVisual();
     ev.moveUpVisual();
-
-    const vcursor_final = ev.getVisualCursor();
-    try std.testing.expectEqual(@as(u32, 0), vcursor_final.logical_row);
-    try std.testing.expectEqual(@as(u32, 11), vcursor_final.visual_col);
+    try std.testing.expectEqual([2]u32{ 0, 11 }, .{ ev.getVisualCursor().logical_row, ev.getVisualCursor().visual_col });
+    try std.testing.expectEqual(@as(usize, 5), cursor_events);
 }
 
 test "EditorView - inserting newlines maintains rope integrity" {

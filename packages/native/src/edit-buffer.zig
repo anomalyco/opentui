@@ -275,7 +275,7 @@ pub const EditBuffer = struct {
     }
 
     /// Runs the synchronous cursor listeners (editor views) before notifying the Context.
-    fn publishCursor(self: *EditBuffer, content_changed: bool) void {
+    pub fn publishCursor(self: *EditBuffer, content_changed: bool) void {
         self.events.emit(.cursorChanged);
         self.emitNativeEvent(.cursor_changed);
         if (content_changed) self.emitNativeEvent(.content_changed);

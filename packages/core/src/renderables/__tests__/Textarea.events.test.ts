@@ -101,21 +101,18 @@ describe("Textarea - Event Handlers Tests", () => {
         })
 
         editor.focus()
-        const initialCount = cursorEventCount
 
-        currentMockInput.pressArrow("right")
-        await new Promise((resolve) => setTimeout(resolve, 10))
-
-        expect(cursorEventCount).toBeGreaterThan(initialCount)
-        expect(lastCursorEvent).not.toBe(null)
-        expect(lastCursorEvent!.visualColumn).toBe(1)
-
-        const beforeDown = cursorEventCount
-        currentMockInput.pressArrow("down")
-        await new Promise((resolve) => setTimeout(resolve, 20))
-
-        expect(cursorEventCount).toBeGreaterThanOrEqual(beforeDown)
-        expect(lastCursorEvent).not.toBe(null)
+        for (const [dir, line, visualColumn] of [
+          ["right", 0, 1],
+          ["down", 1, 1],
+          ["up", 0, 1],
+        ] as const) {
+          const before = cursorEventCount
+          currentMockInput.pressArrow(dir)
+          await new Promise((resolve) => setTimeout(resolve, 20))
+          expect(cursorEventCount).toBeGreaterThan(before)
+          expect(lastCursorEvent).toEqual({ line, visualColumn })
+        }
       })
 
       it("should fire onCursorChange when using gotoLine", async () => {
