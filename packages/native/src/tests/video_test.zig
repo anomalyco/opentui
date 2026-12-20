@@ -936,6 +936,24 @@ test "video consecutive preparation steps one source frame at a time" {
     }
 }
 
+test "video preparation crosses a frame gap longer than its step" {
+    var detail: [256]u8 = undefined;
+    // Frames 0.958 s to 1.25 s are missing, far more than the step from the 21 fps average.
+    const value = try video.Video.open(testing.allocator, "../core/src/tests/fixtures/video/gap-160x90-24fps-2s.mp4", true, &detail);
+    defer value.deinit();
+    try testing.expect(try value.update(0));
+    var shown_after_gap = false;
+    var time_us: i64 = 0;
+    while (time_us <= 1_500_000) : (time_us += 10_000) {
+        try value.schedule(time_us, frame_us);
+        if (value.state.frame_pts_us == 1_250_000) shown_after_gap = true;
+        if (value.state.prepared_pts_us < 0) _ = try value.prepareNext(frame_us);
+        try value.drainPreparation();
+    }
+    try testing.expect(shown_after_gap);
+    try testing.expect(value.state.frame_pts_us > 1_400_000);
+}
+
 test "video audio underrun holds the clock and recovers" {
     const value = try openAsset(false);
     defer value.deinit();
