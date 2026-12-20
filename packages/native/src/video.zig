@@ -238,8 +238,9 @@ pub const Video = struct {
     prepared_serial: u64 = 0,
     last_produced_pts_us: i64 = -1,
     // Set when the media position no longer follows production stepping
-    // (start, seek, reconfiguration, or a late frame); the next
-    // preparation then re-anchors to the clock instead of stepping.
+    // (start, seek, reconfiguration, a late frame, or a step that found no
+    // new frame); the next preparation then re-anchors to the clock instead
+    // of stepping.
     resync_pending: bool = true,
     preparation_latency: LatencyWindow = .{},
     // Recent renderer frame costs from frame start until its output was
@@ -584,7 +585,12 @@ pub const Video = struct {
             self.captureVideoError();
             return err;
         }
-        const frame = value.frame orelse return;
+        // No frame newer than the known ones lies within the step, as across a gap
+        // in the source: production re-anchors to the clock until it passes the gap.
+        const frame = value.frame orelse {
+            self.resync_pending = true;
+            return;
+        };
         self.preparation_latency.add(value.elapsed_us);
         self.updateSyncLead();
         self.clearPrepared();
@@ -653,7 +659,7 @@ pub const Video = struct {
         // presentation step per produced frame, independent of scheduling
         // jitter. The half-step margin makes the at-or-before frame selection
         // reach the next frame across timestamp rounding. Only a resync
-        // (start, seek, reconfiguration, dropped frame) consults the clock.
+        // (start, seek, reconfiguration, dropped frame, gap) consults the clock.
         const interval: i64 = presentation_interval_us;
         const source_interval: i64 = if (self.info.fps_num > 0)
             @intCast((@as(u64, 1_000_000) * self.info.fps_den + self.info.fps_num - 1) / self.info.fps_num)

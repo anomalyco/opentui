@@ -69,3 +69,14 @@ Generated with ffmpeg 9.0:
 ffmpeg -f lavfi -i "testsrc2=size=170x96:rate=24:duration=0.25" -c:v libx264 -preset veryslow -crf 40 \
   -pix_fmt yuv420p -bf 0 -map_metadata -1 -fflags +bitexact -flags:v +bitexact -movflags +faststart odd-width-170x96.mp4
 ```
+
+`gap-160x90-24fps-2s.mp4` is a two-second 160x90 24 fps H.264 video without audio whose frames from 1 s to 1.25 s are
+missing, so the stream averages 21 fps and has one 292 ms gap between frames. It contains only generated content.
+
+Generated with ffmpeg 9.1:
+
+```sh
+ffmpeg -f lavfi -i "testsrc2=size=160x90:rate=24:duration=2" -vf "select='not(between(n,24,29))'" -fps_mode passthrough \
+  -c:v libx264 -preset veryslow -crf 40 -pix_fmt yuv420p -g 24 -bf 0 -video_track_timescale 24000 \
+  -map_metadata -1 -fflags +bitexact -flags:v +bitexact -movflags +faststart gap-160x90-24fps-2s.mp4
+```
