@@ -716,6 +716,24 @@ test "audio - start requires playback device" {
     try testing.expect(!engine.has_device);
 }
 
+test "audio - WASAPI rejects a restart without playback clients" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const c = @import("miniaudio");
+
+    const backend: c.ma_backend = c.ma_backend_wasapi;
+    var context: c.ma_context = undefined;
+    try testing.expectEqual(c.MA_SUCCESS, c.ma_context_init(&backend, 1, null, &context));
+    defer _ = c.ma_context_uninit(&context);
+
+    // A failed reroute leaves the lock intact but releases the playback clients.
+    var device: c.ma_device = .{ .pContext = &context, .type = c.ma_device_type_playback };
+    const lock = &device.unnamed_0.wasapi.rerouteLock;
+    try testing.expectEqual(c.MA_SUCCESS, c.ma_mutex_init(lock));
+    defer c.ma_mutex_uninit(lock);
+
+    try testing.expectEqual(c.MA_FAILED_TO_START_BACKEND_DEVICE, context.callbacks.onDeviceStart.?(&device));
+}
+
 test "audio - startMixer enables mixing without playback device" {
     const engine = try createEngine(null);
     defer audio.destroy(engine);
