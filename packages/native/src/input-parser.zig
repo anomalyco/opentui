@@ -894,6 +894,8 @@ pub const InputParser = struct {
         if (introducer == '[' and b == '<') return .recover_sgr;
         // Confirmed Kitty terminals send keys, replies, and focus this way, but no SS3 or X10 mouse; it is no second key.
         if (self.expect.escape_prefix) return if (std.mem.indexOfScalar(u8, "0123456789?>ABCDEFHIOPQS", b) != null) .{ .csi = .{ .alt = false, .deferred = false, .recovered = true } } else null;
+        // A focus report whose ESC ended a read can arrive as `[I` or `[O`; recover it rather than typing the bytes.
+        if (introducer == '[' and (b == 'I' or b == 'O')) return .{ .csi = .{ .alt = false, .deferred = false, .recovered = true } };
         if (introducer == '[' and b == 'M') return .{ .x10 = .{ .alt = false, .recovered = true } };
         if (introducer == '[' and b == '?' and self.expect.kitty_query and self.batch_left >= 2) return heldUnit('[');
         if (!self.expect.sentinel or !beginsReply(introducer, b)) return null;

@@ -1357,6 +1357,21 @@ test "input parser times out partial units unless they may be mouse reports, Kit
     try expectGot("", &.{frag("\x1bO")}, try harness.wait(0));
 }
 
+test "input parser recovers focus reports split after a timed-out Escape" {
+    // ConPTY and slow links can end a read after ESC, then deliver `[I` or `[O` together.
+    // Recovery keeps the focus report from being typed as `[I` or `[O` text.
+    for ([_]ip.Expectations{
+        .{},
+        .{ .replies = true, .sentinel = true },
+        .{ .replies = true, .sentinel = true, .kitty_keyboard = true },
+    }) |expect| {
+        try checkTimed(expect, "\x1b", 1, "[I", &.{ k(K.escape, NONE), focus(true) });
+        try checkTimed(expect, "\x1b", 1, "[O", &.{ k(K.escape, NONE), focus(false) });
+        // Other CSI finals after a timed-out Escape are still typed text.
+        try checkTimed(expect, "\x1b", 1, "[x", &([_]Expect{k(K.escape, NONE)} ++ typed("[x")));
+    }
+}
+
 test "input parser types no reply byte at any cut or pause while a sentinel is out" {
     // Confirmed Kitty too: its lone Escape is a key at once instead of at the timeout.
     for ([_]ip.Expectations{
