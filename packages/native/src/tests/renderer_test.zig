@@ -873,6 +873,37 @@ test "renderer preserves wide grapheme when continuation and next cell colors ma
     }
 }
 
+test "renderer keeps the cursor in place on a color change only after ASCII" {
+    var pools = TestPools.init(std.testing.allocator);
+    defer pools.deinit();
+    // OpenTUI gives the ZWJ sequence two cells. A terminal without mode 2027 gives it four, so "a" needs its own move.
+    const rows = [_]struct { []const u8, usize }{ .{ "xyab", 1 }, .{ "\u{1F469}\u{200D}\u{1F680}ab", 2 } };
+    for (rows) |row| {
+        var test_renderer = try TestRenderer.create(std.testing.allocator, 6, 1, &pools.graphemes, &pools.links);
+        defer test_renderer.deinit();
+        const next = test_renderer.renderer.getNextBuffer();
+        try next.drawText(row[0], 0, 0, ansi.rgbColor(255, 255, 255, 255), ansi.rgbColor(0, 0, 0, 255), 0);
+        for (2..4) |x| {
+            var cell = next.get(@intCast(x), 0).?;
+            cell.fg = ansi.rgbColor(@intCast(x), 0, 0, 255);
+            next.setRaw(@intCast(x), 0, cell);
+        }
+        _ = test_renderer.render(false);
+        const output = test_renderer.lastOutput();
+        const text = output[0..std.mem.findScalar(u8, output, 'b').?];
+        try std.testing.expectEqual(row[1], std.mem.count(u8, text, "\x1b[1;"));
+
+        var terminal: ghostty_vt.vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 6, .rows = 1 });
+        defer terminal.deinit(std.testing.allocator);
+        var stream = terminal.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(output);
+        const cell = terminal.screens.active.pages.getCell(.{ .active = .{ .x = 3 } }).?;
+        try std.testing.expectEqual(@as(u21, 'b'), cell.cell.codepoint());
+        try std.testing.expectEqual(@as(u8, 3), cell.style().fg_color.rgb.r);
+    }
+}
+
 test "renderer updates text after a default-ignorable code point where Ghostty shows it" {
     var pools = TestPools.init(std.testing.allocator);
     defer pools.deinit();

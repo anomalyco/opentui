@@ -1720,7 +1720,7 @@ fn expectMinimums(name: []const u8, mode: presets.OutputMode, total: Stats) !voi
     }
     try testing.expect(total.presented > 0 and total.commits >= total.presented);
     // Frames that span several writes or tickets occur. A writer copy holds a whole 64 KiB
-    // chunk, so only seeds with 4 KiB chunks split frames: the named presets' six have some.
+    // chunk, so only seeds with 2 KiB chunks split frames: the named presets' six have some.
     if (mode != .writer or total.runs >= 6) try testing.expect(total.multi_ticket_frames > 0);
     if (env.faults.len != 0 and env.faults[0].kind == .eio) {
         // Every run hangs up, inside a frame in some, and the Session fails at once (I10).
