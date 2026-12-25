@@ -2746,6 +2746,10 @@ pub const CliRenderer = struct {
 
             self.encode_work.rows_diffed += 1;
             var runLength: u32 = 0;
+            // Whether the cursor is sure to be at x. Terminals disagree on the width of text other
+            // than printable ASCII, such as ZWJ emoji, so the next style change after such text must
+            // move the cursor, which corrects any drift.
+            var cursorCertain = false;
             const cells_updated_before_row = cellsUpdated;
 
             for (0..self.width) |ux| {
@@ -2816,6 +2820,7 @@ pub const CliRenderer = struct {
                 if (cell_type == gp.CHAR_FLAG_CONTINUATION) {
                     // A continuation has no bytes to emit. Starting a run here can
                     // position the next printable cell inside the wide grapheme.
+                    cursorCertain = false;
                     self.currentRenderBuffer.syncCell(x, y, cell);
                     cellsUpdated += 1;
                     continue;
@@ -2848,7 +2853,13 @@ pub const CliRenderer = struct {
                     }
                 }
 
-                if (!sameAttributes or runLength == 0) {
+                if (runLength > 0 and cursorCertain and cell.attributes == currentAttributes.?) {
+                    // The cursor and the attributes are already right, so send only a changed color.
+                    if (!fgMatch) self.emitColor(writer, cell.fg, false);
+                    if (!bgMatch) self.emitColor(writer, cell.bg, true);
+                    currentFg = cell.fg;
+                    currentBg = cell.bg;
+                } else if (!sameAttributes or runLength == 0) {
                     if (runLength > 0) {
                         writer.writeAll(ansi.ANSI.reset) catch {};
                     }
@@ -2860,12 +2871,16 @@ pub const CliRenderer = struct {
                     currentAttributes = cell.attributes;
 
                     ansi.ANSI.moveToOutput(writer, x + 1, y + 1 + self.renderOffset) catch {};
+                    cursorCertain = true;
 
                     self.emitColor(writer, cell.fg, false);
                     self.emitColor(writer, cell.bg, true);
 
                     ansi.TextAttributes.applyAttributesOutputWriter(writer, cell.attributes) catch {};
                 }
+
+                // Graphemes and image cells have flag bits set, so they are not ASCII here.
+                if (cell.char < 32 or cell.char > 126) cursorCertain = false;
 
                 // Handle grapheme characters
                 switch (cell_type) {

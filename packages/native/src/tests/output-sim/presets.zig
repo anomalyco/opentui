@@ -78,7 +78,8 @@ pub const Env = struct {
     /// The writer "thread" stops picking up copies from this time on: a thread that never runs.
     writer_stops_ns: ?u64 = null,
     /// The Session's output chunk size. The driver's default is 64 KiB; half the seeds use
-    /// 4 KiB, which splits frames into several tickets.
+    /// 2 KiB, which splits frames into several tickets. It must stay below the largest simulated
+    /// frame: if frames shrink to fit in one chunk, none splits and `expectMinimums` fails.
     chunk_size: u32 = 65_536,
 };
 
@@ -104,7 +105,7 @@ pub const named = [_]Preset{
     .{ .name = "local_fast", .env = .{ .rate_bps = null } },
     .{ .name = "ssh_slow", .env = ssh_link },
     // EIO or EPIPE inside a multi-ticket frame, once the link is congested.
-    .{ .name = "hangup_mid_frame", .env = with(ssh_link, .{ .chunk_size = 4096, .faults = &[_]Fault{.{ .at = .{ .byte_offset = 130_000 }, .kind = .eio }} }) },
+    .{ .name = "hangup_mid_frame", .env = with(ssh_link, .{ .chunk_size = 2048, .faults = &[_]Fault{.{ .at = .{ .byte_offset = 130_000 }, .kind = .eio }} }) },
 };
 
 // Setup byte counts move D3 between seeds (it shows in about one in five): seven keep one in the CI set.
@@ -185,6 +186,6 @@ pub fn jitter(env: Env, random: std.Random, faults: []Fault) Env {
         if (fault.kind == .eio and random.boolean()) moved.kind = .epipe;
     }
     result.faults = faults[0..env.faults.len];
-    if (random.boolean()) result.chunk_size = 4096;
+    if (random.boolean()) result.chunk_size = 2048;
     return result;
 }
