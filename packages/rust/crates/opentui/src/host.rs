@@ -660,13 +660,14 @@ impl Host {
     /// Delivers output and waits for input, a signal, a wakeup, or `deadline`, then appends events in arrival order.
     /// `None` waits until something happens.
     pub fn poll(&mut self, deadline: Option<Instant>, events: &mut Vec<Event>) -> Result<()> {
+        let was_blocked = self.output_blocked;
         self.flush()?;
         // A transport chosen since the last turn arms its timer before the wait, as Core's setter does.
         self.poll_kitty(Instant::now())?;
         let reported = events.len();
         self.apply_resize(events)?;
-        // A footer height change reported here must not wait for input.
-        let timeout = if events.len() > reported {
+        // A footer height change or output unblocked here must not wait for input.
+        let timeout = if events.len() > reported || (was_blocked && !self.output_blocked) {
             Some(Duration::ZERO)
         } else {
             self.next_wakeup(deadline).map(|until| until.saturating_duration_since(Instant::now()))
@@ -1455,5 +1456,26 @@ mod tests {
         }
         drop(capture.stop());
         assert!(captured, "stderr written after a worker panic escaped the capture");
+    }
+
+    #[test]
+    fn a_poll_that_unblocks_output_returns() {
+        let (terminal, link) = RemoteTerminal::new(RemoteOptions::default(), || {}).unwrap();
+        let options = HostOptions { capability_window: Duration::ZERO, ..HostOptions::default() };
+        let mut host = Host::start_remote(terminal, options).unwrap();
+        let mut events = Vec::new();
+        loop {
+            let started = Instant::now();
+            host.poll(Some(started + Duration::from_millis(20)), &mut events).unwrap();
+            link.take_output(usize::MAX);
+            if started.elapsed() >= Duration::from_millis(15) {
+                break;
+            }
+        }
+        host.output_blocked = true;
+        let started = Instant::now();
+        host.poll(Some(started + Duration::from_secs(5)), &mut events).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "poll waited past its unblocked flush");
+        assert!(!host.output_blocked);
     }
 }
