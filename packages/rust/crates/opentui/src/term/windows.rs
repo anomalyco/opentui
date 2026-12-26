@@ -148,18 +148,31 @@ static PENDING_SURROGATE: AtomicU32 = AtomicU32::new(0);
 
 /// Reads available console input as bytes: the virtual terminal sequences the console produces, in UTF-8. Window
 /// size changes become [`Signal::Resize`]. Returns `Ok(None)` when no input is ready; console input never ends.
+///
+/// Reads until the console is empty or `bytes` may lack room for another batch. A terminal reply left half read
+/// would time out in the parser while the app is busy, and its rest would arrive as typed text.
 pub fn read(bytes: &mut [u8]) -> io::Result<Option<usize>> {
     let input = std_handle(STD_INPUT_HANDLE);
-    let mut available = 0;
-    check(unsafe { GetNumberOfConsoleInputEvents(input, &mut available) })?;
-    if available == 0 {
-        return Ok(None);
-    }
     let mut records = [INPUT_RECORD::default(); RECORDS_MAX];
-    let mut count = 0;
-    check(unsafe { ReadConsoleInputW(input, records.as_mut_ptr(), available.min(RECORDS_MAX as u32), &mut count) })?;
-    let written = decode_records(&records[..count as usize], bytes);
-    Ok((written > 0).then_some(written))
+    let mut total = 0;
+    loop {
+        let mut available = 0;
+        check(unsafe { GetNumberOfConsoleInputEvents(input, &mut available) })?;
+        if available == 0 {
+            break;
+        }
+        let mut count = 0;
+        check(unsafe {
+            ReadConsoleInputW(input, records.as_mut_ptr(), available.min(RECORDS_MAX as u32), &mut count)
+        })?;
+        let written = decode_records(&records[..count as usize], &mut bytes[total..]);
+        total += written;
+        // Three bytes per record, and per surrogate pending from the last batch.
+        if bytes.len() - total < 3 * (RECORDS_MAX + 1) {
+            break;
+        }
+    }
+    Ok((total > 0).then_some(total))
 }
 
 /// Turns input records into UTF-8 in `bytes` and returns the length. Characters past the room `bytes` has are
@@ -472,7 +485,9 @@ impl Waker {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use windows_sys::Win32::System::Console::{KEY_EVENT_RECORD, WINDOW_BUFFER_SIZE_RECORD};
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, FlushConsoleInputBuffer, KEY_EVENT_RECORD, WINDOW_BUFFER_SIZE_RECORD, WriteConsoleInputW,
+    };
 
     /// Writes straight to the process's standard error handle.
     pub(crate) fn write_stderr(bytes: &[u8]) {
@@ -528,6 +543,30 @@ pub(crate) mod tests {
         assert_eq!(decode(&[key(true, low, 0, 1)]), "😀".as_bytes());
         // A lone low surrogate is replaced.
         assert_eq!(decode(&[key(true, low, 0, 1)]), "\u{fffd}".as_bytes());
+    }
+
+    // Expected: one read takes everything the console holds. The rest of a terminal reply left for a later read times
+    // out in the parser while the app is busy, and arrives as typed text.
+    // Actual: a read stopped after 256 records.
+    #[test]
+    fn one_read_takes_all_waiting_input() -> io::Result<()> {
+        let _guard = DECODE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Fails where the process already has a console, which is as good.
+        unsafe { AllocConsole() };
+        let console = std::fs::File::options().read(true).write(true).open("CONIN$")?;
+        let saved = std_handle(STD_INPUT_HANDLE);
+        let records = vec![key(true, 'x' as u16, 0, 1); 2 * RECORDS_MAX + 1];
+        let mut sent = 0;
+        let mut bytes = vec![0; 64 * 1024];
+        check(unsafe { FlushConsoleInputBuffer(console.as_raw_handle()) })?;
+        check(unsafe {
+            WriteConsoleInputW(console.as_raw_handle(), records.as_ptr(), records.len() as u32, &mut sent)
+        })?;
+        check(unsafe { SetStdHandle(STD_INPUT_HANDLE, console.as_raw_handle()) })?;
+        let count = read(&mut bytes);
+        check(unsafe { SetStdHandle(STD_INPUT_HANDLE, saved) })?;
+        assert_eq!((sent as usize, count?), (records.len(), Some(records.len())));
+        Ok(())
     }
 
     #[test]
