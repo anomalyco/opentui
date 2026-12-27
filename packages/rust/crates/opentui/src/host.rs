@@ -660,13 +660,14 @@ impl Host {
     /// Delivers output and waits for input, a signal, a wakeup, or `deadline`, then appends events in arrival order.
     /// `None` waits until something happens.
     pub fn poll(&mut self, deadline: Option<Instant>, events: &mut Vec<Event>) -> Result<()> {
+        let was_blocked = self.output_blocked;
         self.flush()?;
         // A transport chosen since the last turn arms its timer before the wait, as Core's setter does.
         self.poll_kitty(Instant::now())?;
         let reported = events.len();
         self.apply_resize(events)?;
-        // A footer height change reported here must not wait for input.
-        let timeout = if events.len() > reported {
+        // A footer height change or output unblocked here must not wait for input.
+        let timeout = if events.len() > reported || (was_blocked && !self.output_blocked) {
             Some(Duration::ZERO)
         } else {
             self.next_wakeup(deadline).map(|until| until.saturating_duration_since(Instant::now()))
@@ -675,7 +676,7 @@ impl Host {
         // The terminal paces waits for room as it reads: a macOS pseudo-terminal holds about a kilobyte, a frame
         // takes several. Tests count the other returns.
         #[cfg(test)]
-        tests::POLL_RETURNS.set(tests::POLL_RETURNS.get() + u64::from(!self.output_blocked));
+        tests::POLL_RETURNS.set(tests::POLL_RETURNS.get() + u64::from(!(was_blocked || self.output_blocked)));
         if ready.wake && self.wake.drain() {
             events.push(Event::Wake);
         }
@@ -1229,6 +1230,10 @@ mod tests {
                     host.poll(Some(backstop), &mut events).unwrap();
                     assert!(Instant::now() < backstop, "poll slept through the first frame");
                 }
+                // Output that unblocks can finish a frame, and the loop then paints the next one.
+                host.output_blocked = true;
+                host.poll(Some(backstop), &mut events).unwrap();
+                assert!(Instant::now() < backstop, "poll slept after it unblocked output");
             }
         }
     }
