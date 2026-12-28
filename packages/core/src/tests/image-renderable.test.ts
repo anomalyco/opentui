@@ -159,6 +159,7 @@ describe("ImageRenderable image loading", () => {
     renderable.destroy()
     const secondRaw = second.takeRaw()
     secondRaw.dispose()
+    expect(() => Object.assign(renderable, { fit: "cover", protocol: "blocks", source: undefined })).not.toThrow()
   })
 
   test("reports disposed native image sources asynchronously", async () => {
