@@ -347,6 +347,7 @@ export class ImageRenderable extends Renderable {
     fit: ImageFit = this._fit,
     protocol: ImageRenderProtocol = this._protocol,
   ): void {
+    if (this.isDestroyed) return
     this._ctx.nativeScene.setImage(this, image, fit, protocol, this.buffered ? this.frameBuffer : null)
   }
 
