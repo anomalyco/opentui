@@ -512,6 +512,20 @@ inline fn charWidth(byte: u8, codepoint: u21, tab_width: u8, control_display: Co
     return if (w > 0) @intCast(w) else 0;
 }
 
+/// charWidth as wcwidth(3) measures, and as terminals that draw code points draw: a spacing mark (Mc), such
+/// as Devanagari U+093F or Telugu U+0C41, takes a cell of its own (two when East Asian wide), not none.
+inline fn wcwidthCharWidth(byte: u8, codepoint: u21, tab_width: u8, control_display: ControlDisplay) u32 {
+    const width = charWidth(byte, codepoint, tab_width, control_display);
+    return if (width == 0 and byte >= 0x80) wcwidthSpacingMark(codepoint) else width;
+}
+
+/// The cells wcwidth(3) gives a spacing mark (Mc), 0 for any other code point.
+inline fn wcwidthSpacingMark(cp: u21) u32 {
+    if (cp > 0x10FFFF or uucode.get(.general_category, cp) != .mark_spacing_combining) return 0;
+    const eaw = uucode.get(.east_asian_width, cp);
+    return if (eaw == .wide or eaw == .fullwidth) 2 else 1;
+}
+
 /// Check if a codepoint is valid for grapheme break detection
 inline fn isValidCodepoint(cp: u21) bool {
     return cp != 0xFFFD and cp <= 0x10FFFF;
@@ -543,7 +557,8 @@ const GraphemeWidthState = struct {
     width_method: WidthMethod,
 
     /// Initialize state with the first codepoint of a grapheme cluster
-    inline fn init(first_cp: u21, first_width: u32, width_method: WidthMethod) GraphemeWidthState {
+    inline fn init(first_cp: u21, cp_width: u32, width_method: WidthMethod) GraphemeWidthState {
+        const first_width = if (width_method == .wcwidth and cp_width == 0) wcwidthSpacingMark(first_cp) else cp_width;
         return .{
             .width = first_width,
             .has_width = (first_width > 0),
@@ -560,8 +575,9 @@ const GraphemeWidthState = struct {
         if (self.width_method == .wcwidth) {
             const eaw = uucode.get(.east_asian_width, cp);
             const w = eawToWidth(cp, eaw);
-            if (w > 0) {
-                self.width += @intCast(w);
+            const cells: u32 = if (w > 0) @intCast(w) else if (w == 0) wcwidthSpacingMark(cp) else 0;
+            if (cells > 0) {
+                self.width += cells;
                 self.has_width = true;
             }
             return;
@@ -907,7 +923,7 @@ fn findWrapPosByWidthWCWidth(
 
         if (pos + cp_len > text.len) break;
 
-        const cp_width = charWidth(b0, curr_cp, tab_width, control_display);
+        const cp_width = wcwidthCharWidth(b0, curr_cp, tab_width, control_display);
 
         // In wcwidth mode, stop if we've already used max_columns
         // (don't continue adding zero-width chars after reaching limit)
@@ -1127,7 +1143,7 @@ fn findPosByWidthWCWidth(
 
         if (pos + cp_len > text.len) break;
 
-        const cp_width = charWidth(b0, curr_cp, tab_width, control_display);
+        const cp_width = wcwidthCharWidth(b0, curr_cp, tab_width, control_display);
         const cp_start_col = columns_used;
         const cp_end_col = columns_used + cp_width;
 
@@ -1221,7 +1237,7 @@ fn getWidthAtWCWidth(text: []const u8, byte_offset: usize, tab_width: u8, contro
         break :blk dec.cp;
     };
 
-    const first_width = charWidth(b0, first_cp, tab_width, control_display);
+    const first_width = wcwidthCharWidth(b0, first_cp, tab_width, control_display);
     return first_width;
 }
 
@@ -1257,7 +1273,7 @@ fn getPrevGraphemeStartWCWidth(text: []const u8, byte_offset: usize, tab_width: 
             break :blk dec.cp;
         };
         const cp_len: usize = if (b < 0x80) 1 else decodeUtf8Unchecked(text, pos).len;
-        const cp_width = charWidth(b, curr_cp, tab_width, control_display);
+        const cp_width = wcwidthCharWidth(b, curr_cp, tab_width, control_display);
 
         if (cp_width > 0) {
             last_result = .{
@@ -1475,7 +1491,7 @@ fn calculateTextWidthWCWidth(text: []const u8, tab_width: u8, control_display: C
         };
         const cp_len: usize = if (b0 < 0x80) 1 else decodeUtf8Unchecked(text, pos).len;
 
-        const cp_width = charWidth(b0, curr_cp, tab_width, control_display);
+        const cp_width = wcwidthCharWidth(b0, curr_cp, tab_width, control_display);
         total_width_cols += cp_width;
 
         pos += cp_len;
@@ -2140,13 +2156,13 @@ fn findRenderClusterInfoWCWidth(
             cluster_start_col = col;
             cluster_is_tab = (b0 == '\t');
             cluster_is_multibyte = (cp_len != 1);
-            const cp_width = charWidth(b0, curr_cp, tab_width, control_display);
+            const cp_width = wcwidthCharWidth(b0, curr_cp, tab_width, control_display);
             cluster_width_state = GraphemeWidthState.init(curr_cp, cp_width, .wcwidth);
             cluster_started = true;
         } else {
             // Continuing cluster
             cluster_is_multibyte = cluster_is_multibyte or (cp_len != 1);
-            const cp_width = charWidth(b0, curr_cp, tab_width, control_display);
+            const cp_width = wcwidthCharWidth(b0, curr_cp, tab_width, control_display);
             cluster_width_state.addCodepoint(curr_cp, cp_width);
         }
 
