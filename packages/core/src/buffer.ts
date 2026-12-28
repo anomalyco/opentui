@@ -24,6 +24,8 @@ import type { NativeImage } from "./image.js"
 import type { ImageRenderProtocol } from "./types.js"
 import type { NativeScene } from "./NativeScene.js"
 
+const spanLineDecoder = new TextDecoder("utf-8", { ignoreBOM: true })
+
 function requireInteger(value: number, name: string, min: number, max: number): void {
   if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw new RangeError(`${name} must be an integer from ${min} to ${max}`)
@@ -431,54 +433,64 @@ export class OptimizedBuffer {
   public getSpanLines(): CapturedLine[] {
     return this.withResolvedChars({ addLineBreaks: false, cellLengths: true }, (bytes, cells, lengths) => {
       const { fg, bg, attributes, width, height } = cells
-      const lines: CapturedLine[] = []
-      const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+      const cellLengths = lengths!
+      const lines: CapturedLine[] = new Array(height)
       let offset = 0
 
       for (let y = 0; y < height; y++) {
         const spans: CapturedSpan[] = []
-        let currentSpan: CapturedSpan | null = null
+        const rowStart = y * width
+        let x = 0
 
-        for (let x = 0; x < width; x++) {
-          const i = y * width + x
-          const cellFg = RGBA.fromArray(fg.subarray(i * 4, i * 4 + 4))
-          const cellBg = RGBA.fromArray(bg.subarray(i * 4, i * 4 + 4))
-          const cellAttrs = getBaseAttributes(attributes[i])
+        while (x < width) {
+          const startIdx = rowStart + x
+          const base = startIdx * 4
+          const fg0 = fg[base]
+          const fg1 = fg[base + 1]
+          const fg2 = fg[base + 2]
+          const fg3 = fg[base + 3]
+          const bg0 = bg[base]
+          const bg1 = bg[base + 1]
+          const bg2 = bg[base + 2]
+          const bg3 = bg[base + 3]
+          const cellAttrs = getBaseAttributes(attributes[startIdx])
 
-          const end = offset + lengths![i]
-          const cellChar = decoder.decode(bytes.subarray(offset, end))
-          offset = end
+          const spanByteStart = offset
+          offset += cellLengths[startIdx]
+          let spanWidth = 1
+          x++
 
-          // Check if this cell continues the current span
-          if (
-            currentSpan &&
-            currentSpan.fg.equals(cellFg) &&
-            currentSpan.bg.equals(cellBg) &&
-            currentSpan.attributes === cellAttrs
-          ) {
-            currentSpan.text += cellChar
-            currentSpan.width += 1
-          } else {
-            // Start a new span
-            if (currentSpan) {
-              spans.push(currentSpan)
+          while (x < width) {
+            const i = rowStart + x
+            const b = i * 4
+            if (
+              getBaseAttributes(attributes[i]) !== cellAttrs ||
+              fg[b] !== fg0 ||
+              fg[b + 1] !== fg1 ||
+              fg[b + 2] !== fg2 ||
+              fg[b + 3] !== fg3 ||
+              bg[b] !== bg0 ||
+              bg[b + 1] !== bg1 ||
+              bg[b + 2] !== bg2 ||
+              bg[b + 3] !== bg3
+            ) {
+              break
             }
-            currentSpan = {
-              text: cellChar,
-              fg: cellFg,
-              bg: cellBg,
-              attributes: cellAttrs,
-              width: 1,
-            }
+            offset += cellLengths[i]
+            spanWidth++
+            x++
           }
+
+          spans.push({
+            text: spanLineDecoder.decode(bytes.subarray(spanByteStart, offset)),
+            fg: RGBA.fromArray(fg.subarray(base, base + 4)),
+            bg: RGBA.fromArray(bg.subarray(base, base + 4)),
+            attributes: cellAttrs,
+            width: spanWidth,
+          })
         }
 
-        // Push the last span
-        if (currentSpan) {
-          spans.push(currentSpan)
-        }
-
-        lines.push({ spans })
+        lines[y] = { spans }
       }
 
       return lines

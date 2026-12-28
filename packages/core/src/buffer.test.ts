@@ -438,4 +438,19 @@ describe("OptimizedBuffer", () => {
       }
     })
   })
+
+  it("merges contiguous styled cells and preserves multi-byte graphemes in getSpanLines", () => {
+    const black = RGBA.fromInts(0, 0, 0)
+    const red = RGBA.fromInts(255, 0, 0)
+    const indexed = RGBA.fromIndex(2)
+    buffer.clear(black)
+    buffer.drawText("hi漢", 0, 0, red, black, 1)
+    buffer.drawText("ok", 4, 0, indexed, black, 0)
+
+    const line = buffer.getSpanLines()[0]!
+    expect(line.spans).toHaveLength(3)
+    expect(line.spans[0]).toEqual({ text: "hi漢", fg: red, bg: black, attributes: 1, width: 4 })
+    expect(line.spans[1]).toEqual({ text: "ok", fg: indexed, bg: black, attributes: 0, width: 2 })
+    expect(line.spans[2]!.width).toBe(14)
+  })
 })
