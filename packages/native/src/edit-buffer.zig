@@ -553,8 +553,8 @@ pub const EditBuffer = struct {
         self.publishCursor(true);
     }
 
-    /// Replace an exclusive display-cell range, preserving delete-then-insert history and events.
-    /// All fallible work precedes deletion; after_delete runs between the accepted edits.
+    /// Replace an exclusive display-cell range as one history step while keeping delete-then-insert
+    /// events. All fallible work precedes deletion; after_delete runs between the accepted edits.
     pub fn replaceRange(
         self: *EditBuffer,
         start_offset: u32,
@@ -591,13 +591,12 @@ pub const EditBuffer = struct {
         const deleted_cursor = if (has_deletion) endCursor(start, 0, &deleted, deletedCursorOffset(deleted_span)) else start;
         const inserted_cursor = if (bytes.len > 0) endCursor(start, iter_mod.getLineCount(&inserted) - iter_mod.getLineCount(&deleted), &inserted, inserted_span.end) else start;
 
-        // Each store_undo allocates a node, a cursor-metadata buffer, and
-        // at most one redo branch. Reserve both stores before either can trim
-        // shared history. The backing bytes have the rope arena's lifetime.
+        // One store_undo records the state before both edits. Reserve its node, cursor metadata
+        // and at most one redo branch before either edit can trim shared history.
         const history_step_size = @sizeOf(UnifiedRope.UndoNode) + @alignOf(UnifiedRope.UndoNode) - 1 +
             64 + @sizeOf(UnifiedRope.UndoBranch) + @alignOf(UnifiedRope.UndoBranch) - 1;
-        const step_count = @as(usize, @intFromBool(has_deletion)) + @intFromBool(bytes.len > 0);
-        const history_storage = try self.tb.rope().allocator.alloc(u8, history_step_size * step_count);
+        const has_edit = has_deletion or bytes.len > 0;
+        const history_storage = try self.tb.rope().allocator.alloc(u8, if (has_edit) history_step_size else 0);
         var history_allocator = std.heap.FixedBufferAllocator.init(history_storage);
         // One splice byte for both steps: seeking the cell again in the deleted text can land
         // elsewhere when the deletion joined graphemes. Both mark versions precede publication.
@@ -606,13 +605,14 @@ pub const EditBuffer = struct {
         var splice = self.editSplice(if (takes_line_start) start.row else null, start.offset, true);
         const deleted_marks = if (has_deletion) try splice.nextMarks(self.tb.rope().allocator, &deleted) else 0;
         const inserted_marks = if (bytes.len > 0) try splice.nextMarks(self.tb.rope().allocator, &inserted) else 0;
+        var history_stored = false;
         if (has_deletion) {
-            self.publishReplacementStep(&deleted, deleted_cursor, history_allocator.allocator());
+            self.publishReplacementStep(&deleted, deleted_cursor, &history_stored, history_allocator.allocator());
             splice.deleted(self.tb, deleted_marks);
         }
         after_delete.handle(after_delete.ctx);
         if (bytes.len > 0) {
-            self.publishReplacementStep(&inserted, inserted_cursor, history_allocator.allocator());
+            self.publishReplacementStep(&inserted, inserted_cursor, &history_stored, history_allocator.allocator());
             splice.inserted(self.tb, inserted_marks);
         }
     }
@@ -682,12 +682,21 @@ pub const EditBuffer = struct {
         return .{ .active = true, .start_byte = start_byte, .byte_count = self.tb.getByteSize(), .marks = marks, .marks_byte_count = marks_byte_count, .marked = marks != 0 };
     }
 
-    fn publishReplacementStep(self: *EditBuffer, candidate: *const UnifiedRope, cursor: Cursor, history_allocator: Allocator) void {
+    fn publishReplacementStep(
+        self: *EditBuffer,
+        candidate: *const UnifiedRope,
+        cursor: Cursor,
+        history_stored: *bool,
+        history_allocator: Allocator,
+    ) void {
         const rope = self.tb.rope();
-        const allocator = rope.allocator;
-        rope.allocator = history_allocator;
-        self.autoStoreUndo() catch unreachable; // Reserved above, including alignment and redo branching.
-        rope.allocator = allocator;
+        if (!history_stored.*) {
+            const allocator = rope.allocator;
+            rope.allocator = history_allocator;
+            self.autoStoreUndo() catch unreachable; // Reserved above, including alignment and redo branching.
+            rope.allocator = allocator;
+            history_stored.* = true;
+        }
         rope.root = candidate.root;
         self.cursor = cursor;
         self.tb.markViewsDirty();

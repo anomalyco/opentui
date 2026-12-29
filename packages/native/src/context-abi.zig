@@ -3384,9 +3384,6 @@ test "Context editor transport copies styles selections positions history and li
     try std.testing.expectEqual(c.OT_OK, api.ot_edit_buffer_history(handle, &edit, 0, &bytes, bytes.len, &count));
     try std.testing.expect(count > 0);
     try std.testing.expectEqual(c.OT_OK, ot_edit_buffer_get_text(handle, &edit, &bytes, bytes.len, &count));
-    try std.testing.expectEqualStrings("cd\nxy", bytes[0..count]);
-    try std.testing.expectEqual(c.OT_OK, api.ot_edit_buffer_history(handle, &edit, 0, &bytes, bytes.len, &count));
-    try std.testing.expectEqual(c.OT_OK, ot_edit_buffer_get_text(handle, &edit, &bytes, bytes.len, &count));
     try std.testing.expectEqualStrings("abcd\nxy", bytes[0..count]);
     const highlight: c.ot_edit_highlight = .{ .start = 0, .end = 2, .style_id = style_id, .priority = 1, .ref = 7 };
     try std.testing.expectEqual(c.OT_OK, api.ot_edit_buffer_highlight(handle, &edit, c.OT_EDIT_HIGHLIGHT_ADD_LINE, 0, &highlight));
