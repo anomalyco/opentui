@@ -354,8 +354,7 @@ const Editor = struct {
         return list;
     }
 
-    /// Replaces cursor offsets start..end as a selection replacement does: the delete and the
-    /// insert are two history steps.
+    /// Replaces cursor offsets start..end as a selection replacement does: one history step.
     fn replace(self: *Editor, start: u32, end_offset: u32, bytes: []const u8) !void {
         var selection = std.mem.zeroes(ot.ot_editor_selection);
         selection.struct_size = @sizeOf(ot.ot_editor_selection);
@@ -477,11 +476,8 @@ const Harness = struct {
                 const ends = range(stops, value.at, value.len);
                 try e.command(ot.OT_EDIT_CURSOR_OFFSET, ends[0][1]);
                 try e.replace(ends[0][1], ends[1][1], inserts[value.text]);
-                if (ends[0][0] != ends[1][0]) {
-                    try m.storeUndo();
-                    m.publish(try m.deleteCells(ends[0][0], ends[1][0]));
-                }
                 try m.storeUndo();
+                if (ends[0][0] != ends[1][0]) m.publish(try m.deleteCells(ends[0][0], ends[1][0]));
                 m.publish(try m.insertCells(ends[0][0], inserts[value.text]));
             },
             .undo, .redo => {

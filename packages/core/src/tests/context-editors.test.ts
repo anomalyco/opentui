@@ -25,9 +25,9 @@ test("rejected selection replacement preserves text, selection and undo history"
     view._replaceSelectedText("X")
     assert.equal(edit.getText(), "abcXghi")
     edit.undo()
-    assert.equal(edit.getText(), "abcghi")
-    edit.undo()
     assert.equal(edit.getText(), "abcDEFghi")
+    edit.redo()
+    assert.equal(edit.getText(), "abcXghi")
   } finally {
     view.destroy()
     edit.destroy()
