@@ -199,6 +199,12 @@ for (const [piped, [columns, rows, requested, width, height]] of [false, true].f
       clock.advance(200)
       await renderer.idle()
       expect([renderer.width, renderer.height]).toEqual([90, 30])
+      // One with the size unchanged stands for a change and its return, merged: it repaints.
+      const settled = renderer.getStats().nativeFrameCount
+      process.emit("SIGWINCH")
+      clock.advance(200)
+      await renderer.idle()
+      expect(renderer.getStats().nativeFrameCount).toBe(settled + 1)
       // A resize signal after a hangup keeps the size and throws nothing.
       hungUp = true
       process.emit("SIGWINCH")
