@@ -1,4 +1,7 @@
 import { test, expect } from "bun:test"
+import os from "os"
+import path from "path"
+import { clearEnvCache } from "./env.js"
 import { DataPathsManager } from "./data-paths.js"
 
 test("DataPathsManager validates appName", () => {
@@ -131,3 +134,33 @@ test("DataPathsManager does not emit event when appName is set to same value", (
 
   expect(eventFired).toBe(false)
 })
+
+if (process.platform === "linux") {
+  test("DataPathsManager ignores relative XDG homes independently", () => {
+    const original = {
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    }
+    try {
+      process.env.XDG_CONFIG_HOME = "relative/config"
+      process.env.XDG_DATA_HOME = "/custom/data"
+      clearEnvCache()
+      const configFallback = new DataPathsManager()
+      expect(configFallback.globalConfigPath).toBe(path.join(os.homedir(), ".config", "opentui"))
+      expect(configFallback.globalDataPath).toBe("/custom/data/opentui")
+
+      process.env.XDG_CONFIG_HOME = "/custom/config"
+      process.env.XDG_DATA_HOME = "../data"
+      clearEnvCache()
+      const dataFallback = new DataPathsManager()
+      expect(dataFallback.globalConfigPath).toBe("/custom/config/opentui")
+      expect(dataFallback.globalDataPath).toBe(path.join(os.homedir(), ".local/share", "opentui"))
+    } finally {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      clearEnvCache()
+    }
+  })
+}
