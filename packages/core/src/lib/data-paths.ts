@@ -20,6 +20,11 @@ registerEnvVar({
   default: "",
 })
 
+function xdgHome(value: string | undefined, fallback: string): string {
+  if (value && (process.platform !== "linux" || path.isAbsolute(value))) return value
+  return path.join(os.homedir(), fallback)
+}
+
 export interface DataPaths {
   globalConfigPath: string
   globalConfigFile: string
@@ -62,9 +67,7 @@ export class DataPathsManager extends EventEmitter<DataPathsEvents> {
 
   get globalConfigPath(): string {
     if (this._globalConfigPath === undefined) {
-      const homeDir = os.homedir()
-      const xdgConfigHome = env.XDG_CONFIG_HOME
-      const baseConfigDir = xdgConfigHome || path.join(homeDir, ".config")
+      const baseConfigDir = xdgHome(env.XDG_CONFIG_HOME, ".config")
       this._globalConfigPath = path.join(baseConfigDir, this._appName)
     }
     return this._globalConfigPath
@@ -86,9 +89,7 @@ export class DataPathsManager extends EventEmitter<DataPathsEvents> {
 
   get globalDataPath(): string {
     if (this._globalDataPath === undefined) {
-      const homeDir = os.homedir()
-      const xdgDataHome = env.XDG_DATA_HOME
-      const baseDataDir = xdgDataHome || path.join(homeDir, ".local/share")
+      const baseDataDir = xdgHome(env.XDG_DATA_HOME, ".local/share")
       this._globalDataPath = path.join(baseDataDir, this._appName)
     }
     return this._globalDataPath
