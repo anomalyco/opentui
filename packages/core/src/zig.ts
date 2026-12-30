@@ -1637,6 +1637,51 @@ function createSceneLayoutRecord() {
   }
 }
 
+function createScenePaintSlotsRecord(slots: number) {
+  const output = new BigUint64Array((slots * nativeLayouts.ot_scene_paint_slot.size) / 8)
+  return {
+    output,
+    words: new Uint32Array(output.buffer),
+    values: new Float32Array(output.buffer),
+    coordinates: new Float64Array(output.buffer),
+  }
+}
+
+function createSessionRendererStateRecord() {
+  const layout = nativeLayouts.ot_session_renderer_state
+  const output = new BigUint64Array(layout.size / 8)
+  const words = new Uint32Array(output.buffer)
+  words[layout.fields.struct_size.offset / 4] = layout.size
+  words[layout.fields.abi_version.offset / 4] = nativeConstants.OT_CONTEXT_ABI_VERSION
+  return { output, words }
+}
+
+function createSceneStatsRecord() {
+  const layout = nativeLayouts.ot_scene_stats
+  const output = new BigUint64Array(layout.size / 8)
+  const words = new Uint32Array(output.buffer)
+  words[layout.fields.struct_size.offset / 4] = layout.size
+  words[layout.fields.abi_version.offset / 4] = nativeConstants.OT_CONTEXT_ABI_VERSION
+  return {
+    output,
+    words,
+    times: new Float64Array(output.buffer),
+  }
+}
+
+function createBufferLeaseSnapshotRecord() {
+  const layout = nativeLayouts.ot_buffer_lease_snapshot
+  const output = new BigUint64Array(layout.size / 8)
+  const words = new Uint32Array(output.buffer)
+  words[layout.fields.struct_size.offset / 4] = layout.size
+  words[layout.fields.abi_version.offset / 4] = nativeConstants.OT_CONTEXT_ABI_VERSION
+  return {
+    output,
+    words,
+    lease: new BigUint64Array(output.buffer, layout.fields.lease.offset, layout.fields.lease.size / 8),
+  }
+}
+
 function decodeSceneLayout(values: Float32Array, coordinates: Float64Array, offset = 0): NativeSceneLayout {
   const fields = nativeLayouts.ot_scene_layout.fields
   return {
@@ -3708,7 +3753,12 @@ export class FFIRenderLib {
   private bufferDrawRecord: ReturnType<typeof createBufferDrawRecord> | undefined
   private sceneLayoutRecord: ReturnType<typeof createSceneLayoutRecord> | undefined
   private sceneFrameRecord: ReturnType<typeof createSceneFrameRecord> | undefined = createSceneFrameRecord()
-  private scenePaintSlots = new BigUint64Array((nativeLayouts.ot_scene_paint_slot.size * 16) / 8)
+  private scenePaintSlots: ReturnType<typeof createScenePaintSlotsRecord> = createScenePaintSlotsRecord(16)
+  private readonly scenePaintSlotCount = new Uint32Array(1)
+  private readonly sceneFrameCommitOutput = new Uint32Array(1)
+  private readonly sessionRendererStateRecord = createSessionRendererStateRecord()
+  private readonly sceneStatsRecord = createSceneStatsRecord()
+  private readonly bufferLeaseSnapshotRecord = createBufferLeaseSnapshotRecord()
   private sceneCreateRecord: ReturnType<typeof createSceneNodeRecord> | undefined = createSceneNodeRecord()
   private sceneDestroyHandle: ReturnType<typeof createContextHandleRecord> | undefined = createContextHandleRecord()
   private sceneMoveRecord: ReturnType<typeof createSceneNodeRecord> | undefined = createSceneNodeRecord()
@@ -6946,10 +6996,7 @@ export class FFIRenderLib {
   public sessionGetRendererState(context: NativeContextHandle, session: SessionHandle): NativeSessionRendererState {
     const layout = nativeLayouts.ot_session_renderer_state
     const handle = encodeContextHandle(context, session)
-    const output = new BigUint64Array(layout.size / 8)
-    const words = new Uint32Array(output.buffer)
-    words[layout.fields.struct_size.offset / 4] = layout.size
-    words[layout.fields.abi_version.offset / 4] = nativeConstants.OT_CONTEXT_ABI_VERSION
+    const { output, words } = this.sessionRendererStateRecord
     const pointer = this.nativeContextPointer(context, "ot_session_get_renderer_state")
     nativeResult(
       "ot_session_get_renderer_state",
@@ -6992,13 +7039,21 @@ export class FFIRenderLib {
     frame?: NativeSceneFrameRequest,
   ): NativeContextBufferLease {
     const layout = nativeLayouts.ot_buffer_lease_snapshot
-    const handle = encodeContextHandle(context, target)
-    const ticket = frame === undefined ? null : encodeSceneFrameRequest(context, frame)
-    const output = new BigUint64Array(layout.size / 8)
-    const words = new Uint32Array(output.buffer)
-    const lease = new BigUint64Array(output.buffer, layout.fields.lease.offset, layout.fields.lease.size / 8)
-    words[layout.fields.struct_size.offset / 4] = layout.size
-    words[layout.fields.abi_version.offset / 4] = nativeConstants.OT_CONTEXT_ABI_VERSION
+    const { output, words, lease } = this.bufferLeaseSnapshotRecord
+    let releaseLease = false
+    let handle: Uint32Array | BigUint64Array
+    let ticket: BigUint64Array | null = null
+    const scratch = frame === undefined ? undefined : (this.sceneFrameRecord ?? createSceneFrameRecord())
+    if (scratch !== undefined) this.sceneFrameRecord = undefined
+    try {
+      handle =
+        scratch !== undefined
+          ? encodeContextHandle(context, target, scratch.handle.record, scratch.handle.words)
+          : encodeContextHandle(context, target)
+      if (scratch !== undefined) ticket = encodeSceneFrameRequest(context, frame!, scratch)
+    } finally {
+      if (scratch !== undefined) this.sceneFrameRecord ??= scratch
+    }
     const operation = ticket
       ? "ot_scene_frame_acquire_buffer_lease"
       : which === undefined
@@ -7019,6 +7074,7 @@ export class FFIRenderLib {
           ? this.opentui.symbols.ot_buffer_acquire_lease(pointer, handle, output)
           : this.opentui.symbols.ot_session_acquire_buffer_lease(pointer, handle, which === "current" ? 0 : 1, output),
     )
+    releaseLease = true
     try {
       return {
         handle: decodeContextHandle(context, lease),
@@ -8929,45 +8985,49 @@ export class FFIRenderLib {
     const layout = nativeLayouts.ot_scene_paint_slot
     const fields = layout.fields
     const node = nativeLayouts.ot_handle.fields
-    const handle = encodeContextHandle(context, session)
-    const ticket = encodeSceneFrameRequest(context, frame)
-    const count = new Uint32Array(1)
-    const pointer = this.nativeContextPointer(context, "ot_scene_frame_get_paint_slots")
-    let scratch = this.scenePaintSlots
-    for (;;) {
-      const capacity = scratch.byteLength / layout.size
-      nativeResult(
-        "ot_scene_frame_get_paint_slots",
-        this.opentui.symbols.ot_scene_frame_get_paint_slots(pointer, handle, ticket, scratch, capacity, count),
-      )
-      if (count[0] <= capacity) break
-      scratch = this.scenePaintSlots = new BigUint64Array((count[0] * layout.size) / 8)
-    }
-    const words = new Uint32Array(scratch.buffer)
-    const values = new Float32Array(scratch.buffer)
-    const coordinates = new Float64Array(scratch.buffer)
-    const slots: NativeScenePaintSlot[] = new Array(count[0])
-    for (let index = 0; index < count[0]; index++) {
-      const base = index * layout.size
-      const flags = words[(base + fields.flags.offset) / 4]
-      slots[index] = {
-        node: {
-          context,
-          contextId: scratch[(base + fields.node.offset + node.context_id.offset) / 8],
-          slot: words[(base + fields.node.offset + node.slot.offset) / 4],
-          generation: words[(base + fields.node.offset + node.generation.offset) / 4],
-        } as SceneNodeHandle,
-        num: words[(base + fields.num.offset) / 4],
-        hooks: words[(base + fields.hooks.offset) / 4],
-        opacity: values[(base + fields.opacity.offset) / 4],
-        paintLayout: decodeSceneLayout(values, coordinates, base + fields.paint.offset),
-        publicLayout:
-          flags & nativeConstants.OT_SCENE_GEOMETRY_PUBLIC
-            ? decodeSceneLayout(values, coordinates, base + fields.public_layout.offset)
-            : undefined,
+    const frameScratch = this.sceneFrameRecord ?? createSceneFrameRecord()
+    this.sceneFrameRecord = undefined
+    try {
+      const handle = encodeContextHandle(context, session, frameScratch.handle.record, frameScratch.handle.words)
+      const ticket = encodeSceneFrameRequest(context, frame, frameScratch)
+      const count = this.scenePaintSlotCount
+      const pointer = this.nativeContextPointer(context, "ot_scene_frame_get_paint_slots")
+      let scratch = this.scenePaintSlots
+      for (;;) {
+        const capacity = scratch.output.byteLength / layout.size
+        nativeResult(
+          "ot_scene_frame_get_paint_slots",
+          this.opentui.symbols.ot_scene_frame_get_paint_slots(pointer, handle, ticket, scratch.output, capacity, count),
+        )
+        if (count[0] <= capacity) break
+        scratch = this.scenePaintSlots = createScenePaintSlotsRecord(count[0])
       }
+      const { output, words, values, coordinates } = scratch
+      const slots: NativeScenePaintSlot[] = new Array(count[0])
+      for (let index = 0; index < count[0]; index++) {
+        const base = index * layout.size
+        const flags = words[(base + fields.flags.offset) / 4]
+        slots[index] = {
+          node: {
+            context,
+            contextId: output[(base + fields.node.offset + node.context_id.offset) / 8],
+            slot: words[(base + fields.node.offset + node.slot.offset) / 4],
+            generation: words[(base + fields.node.offset + node.generation.offset) / 4],
+          } as SceneNodeHandle,
+          num: words[(base + fields.num.offset) / 4],
+          hooks: words[(base + fields.hooks.offset) / 4],
+          opacity: values[(base + fields.opacity.offset) / 4],
+          paintLayout: decodeSceneLayout(values, coordinates, base + fields.paint.offset),
+          publicLayout:
+            flags & nativeConstants.OT_SCENE_GEOMETRY_PUBLIC
+              ? decodeSceneLayout(values, coordinates, base + fields.public_layout.offset)
+              : undefined,
+        }
+      }
+      return slots
+    } finally {
+      this.sceneFrameRecord ??= frameScratch
     }
-    return slots
   }
 
   public sceneFrameAcquireBufferLease(
@@ -8990,16 +9050,22 @@ export class FFIRenderLib {
     force: boolean,
   ): NativeSessionRenderStatus {
     this.getYogaHost().assertMutable()
-    const handle = encodeContextHandle(context, session)
-    const ticket = encodeSceneFrameRequest(context, frame)
-    const forceRender = toFFIBool(force, "Scene frame commit force")
-    const output = new Uint32Array(1)
-    const pointer = this.nativeContextPointer(context, "ot_scene_frame_commit")
-    nativeResult(
-      "ot_scene_frame_commit",
-      this.opentui.symbols.ot_scene_frame_commit(pointer, handle, ticket, forceRender, output),
-    )
-    return output[0]
+    const scratch = this.sceneFrameRecord ?? createSceneFrameRecord()
+    this.sceneFrameRecord = undefined
+    try {
+      const handle = encodeContextHandle(context, session, scratch.handle.record, scratch.handle.words)
+      const ticket = encodeSceneFrameRequest(context, frame, scratch)
+      const forceRender = toFFIBool(force, "Scene frame commit force")
+      const output = this.sceneFrameCommitOutput
+      const pointer = this.nativeContextPointer(context, "ot_scene_frame_commit")
+      nativeResult(
+        "ot_scene_frame_commit",
+        this.opentui.symbols.ot_scene_frame_commit(pointer, handle, ticket, forceRender, output),
+      )
+      return output[0]
+    } finally {
+      this.sceneFrameRecord ??= scratch
+    }
   }
 
   public sceneFrameCancel(context: NativeContextHandle, session: SessionHandle, frameId: bigint): void {
@@ -9043,11 +9109,7 @@ export class FFIRenderLib {
   public sceneGetStats(context: NativeContextHandle, session: SessionHandle): NativeRenderStats {
     const layout = nativeLayouts.ot_scene_stats
     const handle = encodeContextHandle(context, session)
-    const output = new BigUint64Array(layout.size / 8)
-    const words = new Uint32Array(output.buffer)
-    const times = new Float64Array(output.buffer)
-    words[layout.fields.struct_size.offset / 4] = layout.size
-    words[layout.fields.abi_version.offset / 4] = nativeConstants.OT_CONTEXT_ABI_VERSION
+    const { output, words, times } = this.sceneStatsRecord
     const pointer = this.nativeContextPointer(context, "ot_scene_get_stats")
     nativeResult("ot_scene_get_stats", this.opentui.symbols.ot_scene_get_stats(pointer, handle, output))
     return {
