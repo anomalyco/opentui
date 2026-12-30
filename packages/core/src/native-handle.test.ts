@@ -10,11 +10,13 @@ import { EditBuffer } from "./edit-buffer.js"
 import { EditorView } from "./editor-view.js"
 import { SyntaxStyle } from "./syntax-style.js"
 import { Config, Node } from "./yoga.js"
-import { nativeLayouts } from "./native-abi.generated.js"
+import { nativeConstants, nativeLayouts } from "./native-abi.generated.js"
 import {
   FFIRenderLib,
   LogLevel,
   NativeEditCommand,
+  NativeScenePaintPhase,
+  NativePaintRecorder,
   NativeStatus,
   resolveRenderLib,
   SceneStaging,
@@ -599,6 +601,127 @@ describe("scene measure target ownership", () => {
         expect(() => lib.sceneDestroyNode(context, node)).toThrow("StaleHandle")
       }
     } finally {
+      lib.destroyContext(context)
+    }
+  })
+
+  test("scene frame, paint slot, buffer lease, renderer state, and stats calls reuse FFI scratch buffers", () => {
+    const lib = resolveRenderLib() as FFIRenderLib
+    const symbols = (
+      lib as unknown as {
+        opentui: { symbols: Record<string, (...args: unknown[]) => unknown> }
+      }
+    ).opentui.symbols
+    const tracked = [
+      "ot_scene_frame_step_with_geometry",
+      "ot_scene_frame_get_paint_slots",
+      "ot_scene_frame_acquire_buffer_lease",
+      "ot_session_get_renderer_state",
+      "ot_scene_frame_commit",
+      "ot_scene_get_stats",
+    ] as const
+    const originals = new Map<string, (...args: unknown[]) => unknown>()
+    const seen = new Map<string, unknown[][]>()
+    for (const name of tracked) {
+      const original = symbols[name]!
+      originals.set(name, original)
+      const calls: unknown[][] = []
+      seen.set(name, calls)
+      symbols[name] = (...args: unknown[]) => {
+        calls.push(args)
+        return original(...args)
+      }
+    }
+
+    const context = lib.createContext({ objectCapacity: 16, renderCellsMax: 32 })
+    try {
+      const session = lib.createSession(context, { chunkSize: 1024, spanCapacity: 4, maxBytes: 4096n })
+      lib.sessionAttachRenderer(context, session, { width: 8, height: 4, remote: true })
+      const root = lib.sceneCreateNode(context, session, "root", 1)
+      const box = lib.sceneCreateNode(context, session, "box", 2)
+      lib.sceneMoveNode(context, box, root, 0)
+      lib.sceneSetHooks(context, box, nativeConstants.OT_SCENE_HOOK_RENDER_SELF, 1n, 4, 2)
+      const staging = new SceneStaging()
+      const options = {
+        background: RGBA.fromInts(0, 0, 0),
+        useMouse: false,
+        excludedHitNum: 0,
+        maxLayoutRounds: 8,
+        maxHostRequests: 64,
+      }
+
+      for (let round = 0; round < 3; round++) {
+        staging.stagePaint(context, box, {
+          zIndex: round + 1,
+          opacity: 1,
+          shouldFill: true,
+          backgroundColor: RGBA.fromInts(10 + round, 20, 30),
+        })
+        lib.sceneFlush(context, staging)
+        const recordFrame = lib.sceneFrameStep(context, session, null, options)
+        expect(recordFrame.kind).not.toBe(0)
+        const slots = lib.sceneFrameGetPaintSlots(context, session, recordFrame)
+        expect(slots.length).toBeGreaterThan(0)
+        const recorder = new NativePaintRecorder()
+        try {
+          recorder.begin(context)
+          recorder.slot(0, NativeScenePaintPhase.Self, 1)
+          recorder.draw({ operation: "clear", background: RGBA.fromInts(0, 0, 0) })
+          const recording = recorder.recording
+          recorder.end()
+          const frame = lib.sceneFrameStep(context, session, recordFrame, options, recording)
+          recorder.settle()
+          const lease = lib.sceneFrameAcquireBufferLease(context, session, frame, "next")
+          lib.contextReleaseBufferLease(context, lease.handle)
+          lib.sessionGetRendererState(context, session)
+          lib.sceneGetStats(context, session)
+          const status = lib.sceneFrameCommit(context, session, frame, true)
+          if (status === 1) {
+            const drain = new Uint8Array(4096)
+            for (;;) {
+              const ticket = lib.sessionReadOutput(context, session, drain)
+              if (ticket === null) break
+              lib.sessionCompleteOutput(context, session, ticket, true)
+            }
+          }
+        } finally {
+          recorder.settle()
+        }
+      }
+
+      const lastTwo = (name: (typeof tracked)[number]) => {
+        const calls = seen.get(name)!
+        expect(calls.length).toBeGreaterThanOrEqual(2)
+        return [calls[calls.length - 2]!, calls[calls.length - 1]!] as const
+      }
+
+      const [commitPrev, commitCurr] = lastTwo("ot_scene_frame_commit")
+      expect(commitCurr[1]).toBe(commitPrev[1])
+      expect(commitCurr[2]).toBe(commitPrev[2])
+      expect(commitCurr[4]).toBe(commitPrev[4])
+
+      const [slotsPrev, slotsCurr] = lastTwo("ot_scene_frame_get_paint_slots")
+      expect(slotsCurr[1]).toBe(slotsPrev[1])
+      expect(slotsCurr[2]).toBe(slotsPrev[2])
+      expect(slotsCurr[3]).toBe(slotsPrev[3])
+      expect(slotsCurr[5]).toBe(slotsPrev[5])
+
+      const [leasePrev, leaseCurr] = lastTwo("ot_scene_frame_acquire_buffer_lease")
+      expect(leaseCurr[1]).toBe(leasePrev[1])
+      expect(leaseCurr[2]).toBe(leasePrev[2])
+      expect(leaseCurr[4]).toBe(leasePrev[4])
+
+      const [statePrev, stateCurr] = lastTwo("ot_session_get_renderer_state")
+      expect(stateCurr[2]).toBe(statePrev[2])
+      const [statsPrev, statsCurr] = lastTwo("ot_scene_get_stats")
+      expect(statsCurr[2]).toBe(statsPrev[2])
+
+      // Shared frame scratch is reused across step -> slots -> lease -> commit.
+      const [stepPrev] = lastTwo("ot_scene_frame_step_with_geometry")
+      expect(commitCurr[1]).toBe(stepPrev[1])
+      expect(commitCurr[2]).toBe(stepPrev[6])
+    } finally {
+      for (const [name, original] of originals) symbols[name] = original
       lib.destroyContext(context)
     }
   })
