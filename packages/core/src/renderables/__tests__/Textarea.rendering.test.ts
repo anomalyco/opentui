@@ -37,6 +37,34 @@ describe("Textarea - Rendering Tests", () => {
   })
 
   describe("Wrapping", () => {
+    it("wraps Bangla conjuncts inside borders without splitting them", async () => {
+      await using setup = await createTestRenderer({
+        width: 80,
+        height: 24,
+        remote: false,
+        forwardEnvKeys: [],
+        environment: { WT_SESSION: "fixture" },
+      })
+      const box = new BoxRenderable(setup.renderer, { border: true, width: 6, height: 5 })
+      setup.renderer.root.add(box)
+      const editor = new TextareaRenderable(setup.renderer, {
+        initialValue: "কিক্ষজ্ঞক্ট্র",
+        width: 4,
+        height: 3,
+        wrapMode: "char",
+      })
+      box.add(editor)
+      await setup.renderOnce()
+
+      expect(
+        setup
+          .captureCharFrame()
+          .split("\n")
+          .slice(0, 5)
+          .map((line) => line.trimEnd()),
+      ).toEqual(["┌────┐", "│কিক্ষ│", "│জ্ঞক্ট্র│", "│    │", "└────┘"])
+    })
+
     it("fills textarea bounds with indexed background color", async () => {
       const surface = RGBA.fromIndex(254)
       await createTextareaRenderable(currentRenderer, renderOnce, {

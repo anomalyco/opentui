@@ -1281,7 +1281,7 @@ fn applyKnownGraphicsIdentity(self: *Terminal) void {
 }
 
 /// What a terminal's identity says about its widths, before or beside its DECRPM 2027 reply.
-const WidthIdentity = enum { unknown, wcwidth, graphemes, ghostty };
+const WidthIdentity = enum { unknown, wcwidth, graphemes, ghostty, windows_terminal };
 
 /// Chooses the width method from the strongest evidence: an OPENTUI_FORCE_* variable (applied over
 /// SSH too: it configures the app, not the terminal), the multiplexer that draws the cells, the
@@ -1311,11 +1311,11 @@ fn selectWidthMethod(self: *Terminal) WidthMethod {
     const mode = self.mode_2027 orelse return switch (identity) {
         .unknown, .graphemes => .unicode,
         .wcwidth => .wcwidth,
-        .ghostty => .unicode_wide,
+        .ghostty, .windows_terminal => .unicode_wide,
     };
     // kitty and iTerm2 cluster graphemes without mode 2027; other terminals that lack it draw code points.
     if ((mode == 0 or mode == 4) and identity != .graphemes) return .wcwidth;
-    return if (identity == .ghostty) .unicode_wide else .unicode;
+    return if (identity == .ghostty or identity == .windows_terminal) .unicode_wide else .unicode;
 }
 
 /// The environment that may describe the terminal: not a remote client's forwarded map in auto mode.
@@ -1349,6 +1349,8 @@ fn envWidthIdentity(self: *const Terminal, env: *const std.process.Environ.Map) 
     if (std.mem.eql(u8, program, "vscode") or std.mem.eql(u8, program, "Apple_Terminal")) return .wcwidth;
     if (program.len != 0 or env.get("KONSOLE_VERSION") != null) return .unknown;
     if (env.get("VTE_VERSION") != null or env.get("XTERM_VERSION") != null or env.get("ALACRITTY_SOCKET") != null or env.get("ALACRITTY_LOG") != null) return .wcwidth;
+    // Windows Terminal's grapheme measurement counts visible bases and spacing vowel signs, capped at two cells.
+    if (env.get("WT_SESSION") != null) return .windows_terminal;
     return .unknown;
 }
 

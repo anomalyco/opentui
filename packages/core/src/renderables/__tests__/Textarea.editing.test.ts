@@ -55,6 +55,39 @@ describe("Textarea - Editing Tests", () => {
   })
 
   describe("Text Insertion via Methods", () => {
+    it("keeps Windows Terminal Bangla graphemes atomic during input and editing", async () => {
+      await using setup = await createTestRenderer({
+        width: 8,
+        height: 3,
+        remote: false,
+        forwardEnvKeys: [],
+        environment: { WT_SESSION: "fixture" },
+      })
+      expect(setup.renderer.widthMethod).toBe("unicode-wide")
+      const { textarea: editor } = await createTextareaRenderable(setup.renderer, setup.renderOnce, {
+        width: 8,
+        height: 3,
+        wrapMode: "char",
+      })
+      editor.focus()
+      for (const cluster of ["কি", "কে", "কৈ", "কো", "কা", "ক্ষ", "জ্ঞ", "ক্ট্র", "ষ্ণ", "হ্ম", "ক্\u200dষ"]) {
+        // IMEs can commit the base, linker and following consonant separately.
+        for (const codePoint of cluster) await setup.mockInput.typeText(codePoint)
+        expect(editor.plainText).toBe(cluster)
+        expect(editor.logicalCursor.col).toBe(2)
+        setup.mockInput.pressArrow("left")
+        expect(editor.logicalCursor.col).toBe(0)
+        setup.mockInput.pressArrow("right")
+        expect(editor.logicalCursor.col).toBe(2)
+        setup.mockInput.pressBackspace()
+        expect(editor.plainText).toBe("")
+        await setup.mockInput.pasteBracketedText(cluster)
+        setup.mockInput.pressArrow("left")
+        setup.mockInput.pressKey("DELETE")
+        expect(editor.plainText).toBe("")
+      }
+    })
+
     it("should insert single character", async () => {
       const { textarea: editor } = await createTextareaRenderable(currentRenderer, renderOnce, {
         initialValue: "Hello",
