@@ -614,7 +614,7 @@
     [
       "width method: Windows Terminal, DECRPM 2027 permanently set",
       ["\u001b[?2027;3$y"],
-      ["width=unicode"],
+      ["width=unicode_wide"],
       { "env": { "WT_SESSION": "fixture" }, "mode": "auto" }
     ],
     [
