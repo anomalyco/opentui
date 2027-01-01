@@ -55,6 +55,57 @@ describe("Textarea - Editing Tests", () => {
   })
 
   describe("Text Insertion via Methods", () => {
+    it("keeps Windows Terminal Indic graphemes atomic during input and editing", async () => {
+      await using setup = await createTestRenderer({
+        width: 8,
+        height: 3,
+        remote: false,
+        forwardEnvKeys: [],
+        environment: { WT_SESSION: "fixture" },
+      })
+      expect(setup.renderer.widthMethod).toBe("unicode-wide")
+      const { textarea: editor } = await createTextareaRenderable(setup.renderer, setup.renderOnce, {
+        width: 8,
+        height: 3,
+        wrapMode: "char",
+      })
+      editor.focus()
+      for (const [cluster, columns] of [
+        ["কি", 2],
+        ["কে", 2],
+        ["কৈ", 2],
+        ["কো", 2],
+        ["কা", 2],
+        ["ক্ষ", 2],
+        ["জ্ঞ", 2],
+        ["ক্ট্র", 2],
+        ["ষ্ণ", 2],
+        ["হ্ম", 2],
+        ["ক্\u200dষ", 2],
+        ["कि", 2],
+        ["हि", 2],
+        ["क्ष", 2],
+        ["மி", 2],
+        ["நி", 2],
+        ["తె", 1],
+      ] as const) {
+        // IMEs can commit the base, linker and following consonant separately.
+        for (const codePoint of cluster) await setup.mockInput.typeText(codePoint)
+        expect(editor.plainText).toBe(cluster)
+        expect(editor.logicalCursor.col).toBe(columns)
+        setup.mockInput.pressArrow("left")
+        expect(editor.logicalCursor.col).toBe(0)
+        setup.mockInput.pressArrow("right")
+        expect(editor.logicalCursor.col).toBe(columns)
+        setup.mockInput.pressBackspace()
+        expect(editor.plainText).toBe("")
+        await setup.mockInput.pasteBracketedText(cluster)
+        setup.mockInput.pressArrow("left")
+        setup.mockInput.pressKey("DELETE")
+        expect(editor.plainText).toBe("")
+      }
+    })
+
     it("should insert single character", async () => {
       const { textarea: editor } = await createTextareaRenderable(currentRenderer, renderOnce, {
         initialValue: "Hello",
