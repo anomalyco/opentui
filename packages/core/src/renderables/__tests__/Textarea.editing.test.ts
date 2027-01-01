@@ -55,7 +55,7 @@ describe("Textarea - Editing Tests", () => {
   })
 
   describe("Text Insertion via Methods", () => {
-    it("keeps Windows Terminal Bangla graphemes atomic during input and editing", async () => {
+    it("keeps Windows Terminal Indic graphemes atomic during input and editing", async () => {
       await using setup = await createTestRenderer({
         width: 8,
         height: 3,
@@ -70,15 +70,33 @@ describe("Textarea - Editing Tests", () => {
         wrapMode: "char",
       })
       editor.focus()
-      for (const cluster of ["কি", "কে", "কৈ", "কো", "কা", "ক্ষ", "জ্ঞ", "ক্ট্র", "ষ্ণ", "হ্ম", "ক্\u200dষ"]) {
+      for (const [cluster, columns] of [
+        ["কি", 2],
+        ["কে", 2],
+        ["কৈ", 2],
+        ["কো", 2],
+        ["কা", 2],
+        ["ক্ষ", 2],
+        ["জ্ঞ", 2],
+        ["ক্ট্র", 2],
+        ["ষ্ণ", 2],
+        ["হ্ম", 2],
+        ["ক্\u200dষ", 2],
+        ["कि", 2],
+        ["हि", 2],
+        ["क्ष", 2],
+        ["மி", 2],
+        ["நி", 2],
+        ["తె", 1],
+      ] as const) {
         // IMEs can commit the base, linker and following consonant separately.
         for (const codePoint of cluster) await setup.mockInput.typeText(codePoint)
         expect(editor.plainText).toBe(cluster)
-        expect(editor.logicalCursor.col).toBe(2)
+        expect(editor.logicalCursor.col).toBe(columns)
         setup.mockInput.pressArrow("left")
         expect(editor.logicalCursor.col).toBe(0)
         setup.mockInput.pressArrow("right")
-        expect(editor.logicalCursor.col).toBe(2)
+        expect(editor.logicalCursor.col).toBe(columns)
         setup.mockInput.pressBackspace()
         expect(editor.plainText).toBe("")
         await setup.mockInput.pasteBracketedText(cluster)
